@@ -1,0 +1,51 @@
+// Device Tree Overlay: USB0 (Type-C) as software-switched OTG for CarPlay iPhone emulation.
+// Built by Armbian as a user overlay; enabled via user_overlays=sun50i-h616-opi-zero2-carplay-otg
+// in /boot/armbianEnv.txt (customize-image.sh does this).
+//
+// The Orange Pi Zero 2 Type-C has no CC / ID line wired, so ID and VBUS detection GPIOs are left
+// out and the role is forced from userspace (musb "mode" attr / usb_role class).
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "xunlong,orangepi-zero2", "allwinner,sun50i-h616";
+
+	fragment@0 {
+		target = <&usbotg>;               /* usb@5100000 (musb-hdrc) */
+		__overlay__ {
+			dr_mode = "otg";
+			usb-role-switch;
+			role-switch-default-mode = "peripheral";
+			status = "okay";
+		};
+	};
+
+	fragment@1 {
+		target = <&usbphy>;               /* phy@5100400 */
+		__overlay__ {
+			/* No usb0_id_det-gpios / usb0_vbus_det-gpios: software role control only.
+			 * No usb0_vbus-supply: the head unit (or laptop) powers us via VBUS in both roles. */
+			status = "okay";
+		};
+	};
+
+	fragment@2 {
+		target = <&ehci0>;                /* usb@5101000: host side of USB0 after role switch */
+		__overlay__ { status = "okay"; };
+	};
+
+	fragment@3 {
+		target = <&ohci0>;                /* usb@5101400 */
+		__overlay__ { status = "okay"; };
+	};
+
+	fragment@4 {
+		target = <&ehci1>;                /* USB-A: Android Auto wired (AOA2) */
+		__overlay__ { status = "okay"; };
+	};
+
+	fragment@5 {
+		target = <&ohci1>;
+		__overlay__ { status = "okay"; };
+	};
+};

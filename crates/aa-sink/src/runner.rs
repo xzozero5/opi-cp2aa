@@ -1,0 +1,783 @@
+//! Background Android Auto Sink orchestrator (`AaBridge`):
+//! - Polls the Orange Pi Zero 2 USB-A host port (excluding USB0 CarPlay!) via [`UsbProber`]
+//! - Listens on TCP `0.0.0.0:5288` for wireless/Wi-Fi Android Auto connections (and supports
+//!   outbound TCP connect to `<phone_ip>:5277` for Android Auto Head Unit Server mode)
+//! - Streams zero-copy H.264 `AVCC` frames into [`VideoRing`] and forwards MG3 touch + night mode
+
+use crate::aoa::AccessoryIdentity;
+use crate::bt_wireless::spawn_bt_wireless;
+use crate::proto::CH_MEDIA_AUDIO;
+use crate::session::{AaConfig, AaEvent, AaPhase, AaSession, AaVideoConverter};
+use crate::tls::{AaIdentity, AaTlsClient};
+use crate::usb::{Accessory, ProbeOutcome, UsbProber};
+use bridge_core::ring::{VideoRing, VideoSource};
+use bridge_core::AudioRing;
+use serde::Serialize;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_WIRELESS_AA_PORT: u16 = 5288;
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AaStatus {
+    pub state: String,
+    pub cert_installed: bool,
+    pub cert_source: Option<String>,
+    pub transport: Option<String>,
+    pub phone_name: Option<String>,
+    pub frames_forwarded: u64,
+    pub audio_chunks_forwarded: u64,
+    pub mic_chunks_forwarded: u64,
+    pub last_error: Option<String>,
+    pub bt_ready: bool,
+    pub bt_connected_device: Option<String>,
+    pub wireless_stage: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AaInputCmd {
+    Touch {
+        down: bool,
+        x: u32,
+        y: u32,
+        max_x: u32,
+        max_y: u32,
+    },
+    ClearTouch,
+    NightMode(bool),
+    MediaKey {
+        usage_page: u16,
+        usage: u16,
+        down: bool,
+    },
+    RequestKeyframe,
+    ConnectTcp(SocketAddr),
+}
+
+#[derive(Clone)]
+pub struct AaBridgeHandle {
+    status: Arc<Mutex<AaStatus>>,
+    streaming: Arc<AtomicBool>,
+    active_tx: Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>>,
+    dial_tx: mpsc::Sender<SocketAddr>,
+    cert_dir: PathBuf,
+}
+
+enum ConnMsg {
+    Rx(Vec<u8>),
+    RxClosed(Option<String>),
+    Input(AaInputCmd),
+}
+
+impl AaBridgeHandle {
+    pub fn status(&self) -> AaStatus {
+        let mut s = self.status.lock().unwrap().clone();
+        if let Ok(id) = AaIdentity::discover(Some(&self.cert_dir)) {
+            s.cert_installed = true;
+            s.cert_source = Some(id.source.display().to_string());
+            if s.state == "waiting_for_cert" || s.state.is_empty() {
+                s.state = "waiting_for_phone".into();
+            }
+        } else {
+            s.cert_installed = false;
+            s.cert_source = None;
+            if !self.streaming.load(Ordering::Relaxed) {
+                s.state = "waiting_for_cert".into();
+            }
+        }
+        s
+    }
+
+    pub fn is_streaming(&self) -> bool {
+        self.streaming.load(Ordering::Relaxed)
+    }
+
+    pub fn cert_dir(&self) -> &std::path::Path {
+        &self.cert_dir
+    }
+
+    pub fn send_input(&self, cmd: AaInputCmd) {
+        if let AaInputCmd::ConnectTcp(addr) = cmd {
+            let _ = self.dial_tx.send(addr);
+            return;
+        }
+        if let Some(tx) = self.active_tx.lock().unwrap().as_ref() {
+            let _ = tx.try_send(ConnMsg::Input(cmd));
+        }
+    }
+}
+
+pub fn spawn_aa_bridge(
+    cert_dir: PathBuf,
+    cfg: Arc<Mutex<AaConfig>>,
+    ring: VideoRing,
+    audio_ring: AudioRing,
+    stop: Arc<AtomicBool>,
+) -> AaBridgeHandle {
+    // Auto-provision `/data/aa` from `/boot/CP2AA-AA` if user copied cert files onto SD boot FAT.
+    let boot_aa = PathBuf::from("/boot/CP2AA-AA");
+    if !cert_dir.join("headunit.crt").exists() && boot_aa.join("headunit.crt").exists() {
+        if let (Ok(crt), Ok(key)) = (
+            std::fs::read(boot_aa.join("headunit.crt")),
+            std::fs::read(boot_aa.join("headunit.key")),
+        ) {
+            match AaIdentity::install_pem(&cert_dir, &crt, &key) {
+                Ok(_) => tracing::info!(
+                    "aa: provisioned headunit cert from /boot/CP2AA-AA -> {}",
+                    cert_dir.display()
+                ),
+                Err(e) => tracing::warn!("aa: /boot/CP2AA-AA cert invalid: {e:#}"),
+            }
+        }
+    }
+
+    let initial_cert = AaIdentity::discover(Some(&cert_dir)).ok();
+    let status = Arc::new(Mutex::new(AaStatus {
+        state: if initial_cert.is_some() {
+            "waiting_for_phone".into()
+        } else {
+            "waiting_for_cert".into()
+        },
+        cert_installed: initial_cert.is_some(),
+        cert_source: initial_cert.map(|id| id.source.display().to_string()),
+        ..Default::default()
+    }));
+    let streaming = Arc::new(AtomicBool::new(false));
+    let active_tx: Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>> = Arc::new(Mutex::new(None));
+    let (dial_tx, dial_rx) = mpsc::channel::<SocketAddr>();
+    let (tcp_conn_tx, tcp_conn_rx) = mpsc::sync_channel::<(TcpStream, String)>(2);
+
+    spawn_bt_wireless(status.clone(), streaming.clone(), stop.clone());
+
+    // TCP listener on 0.0.0.0:5288 for Wireless Android Auto projection
+    {
+        let stop_tcp = stop.clone();
+        let tx = tcp_conn_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("cp2aa-aa-tcp".into())
+            .spawn(move || {
+                let bind_addr = SocketAddr::from(([0, 0, 0, 0], DEFAULT_WIRELESS_AA_PORT));
+                let Ok(listener) = TcpListener::bind(bind_addr) else {
+                    tracing::warn!("aa: could not bind TCP {bind_addr}");
+                    return;
+                };
+                let _ = listener.set_nonblocking(true);
+                tracing::info!("aa: listening for wireless AA on {bind_addr}");
+                while !stop_tcp.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, peer)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_nodelay(true);
+                            let _ = tx.try_send((stream, format!("tcp:{peer}")));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(500)),
+                    }
+                }
+            });
+    }
+
+    // Main AA coordinator thread (USB-A AOA2 + TCP sessions)
+    {
+        let status = status.clone();
+        let streaming = streaming.clone();
+        let active_tx = active_tx.clone();
+        let cert_dir = cert_dir.clone();
+        let _ = std::thread::Builder::new()
+            .name("cp2aa-aa".into())
+            .spawn(move || {
+                let mut prober = UsbProber::default();
+                let aoa_id = AccessoryIdentity::default();
+                let mut logged_missing_cert = false;
+
+                while !stop.load(Ordering::Relaxed) {
+                    let identity = match AaIdentity::discover(Some(&cert_dir)) {
+                        Ok(id) => {
+                            logged_missing_cert = false;
+                            let mut st = status.lock().unwrap();
+                            st.cert_installed = true;
+                            st.cert_source = Some(id.source.display().to_string());
+                            if st.state == "starting" || st.state == "waiting_for_cert" {
+                                st.state = "waiting_for_phone".into();
+                            }
+                            drop(st);
+                            id
+                        }
+                        Err(e) => {
+                            if !logged_missing_cert {
+                                tracing::warn!(
+                                    "aa: waiting for headunit.crt + headunit.key in {}: {e}",
+                                    cert_dir.display()
+                                );
+                                logged_missing_cert = true;
+                            }
+                            {
+                                let mut st = status.lock().unwrap();
+                                st.cert_installed = false;
+                                st.cert_source = None;
+                                st.state = "waiting_for_cert".into();
+                            }
+                            for _ in 0..10 {
+                                drain_pending_without_cert(&dial_rx, &tcp_conn_rx, &status);
+                                if stop.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(200));
+                            }
+                            continue;
+                        }
+                    };
+
+                    // 1. Outbound TCP dial request (e.g. phone Head Unit Server :5277)
+                    if let Ok(addr) = dial_rx.try_recv() {
+                        tracing::info!("aa: dialing phone head-unit server at {addr}");
+                        match TcpStream::connect_timeout(&addr, Duration::from_secs(4)) {
+                            Ok(stream) => {
+                                let _ = stream.set_nodelay(true);
+                                let cur_cfg = cfg.lock().unwrap().clone();
+                                run_tcp_session(
+                                    stream,
+                                    format!("tcp:{addr}"),
+                                    &identity,
+                                    cur_cfg,
+                                    &ring,
+                                    &audio_ring,
+                                    &status,
+                                    &streaming,
+                                    &active_tx,
+                                    &stop,
+                                );
+                                continue;
+                            }
+                            Err(e) => {
+                                status.lock().unwrap().last_error =
+                                    Some(format!("dial {addr}: {e}"));
+                            }
+                        }
+                    }
+
+                    // 2. Inbound Wireless AA TCP connection (:5288)
+                    if let Ok((stream, label)) = tcp_conn_rx.try_recv() {
+                        let cur_cfg = cfg.lock().unwrap().clone();
+                        run_tcp_session(
+                            stream,
+                            label,
+                            &identity,
+                            cur_cfg,
+                            &ring,
+                            &audio_ring,
+                            &status,
+                            &streaming,
+                            &active_tx,
+                            &stop,
+                        );
+                        continue;
+                    }
+
+                    // 3. Wired USB-A AOA2 phone detection
+                    match prober.poll(&aoa_id) {
+                        Ok(ProbeOutcome::AccessoryOpen(acc)) => {
+                            let cur_cfg = cfg.lock().unwrap().clone();
+                            run_usb_session(
+                                acc,
+                                &identity,
+                                cur_cfg,
+                                &ring,
+                                &audio_ring,
+                                &status,
+                                &streaming,
+                                &active_tx,
+                                &stop,
+                            );
+                        }
+                        Ok(ProbeOutcome::SwitchingToAccessory) => {
+                            status.lock().unwrap().state = "switching_aoa".into();
+                            std::thread::sleep(Duration::from_millis(1200));
+                        }
+                        Ok(ProbeOutcome::NoPhone) => {
+                            status.lock().unwrap().state = "waiting_for_phone".into();
+                            std::thread::sleep(Duration::from_millis(800));
+                        }
+                        Err(e) => {
+                            tracing::debug!("aa: usb poll transient: {e}");
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                    }
+                }
+            });
+    }
+
+    AaBridgeHandle {
+        status,
+        streaming,
+        active_tx,
+        dial_tx,
+        cert_dir,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_usb_session(
+    acc: Accessory,
+    identity: &AaIdentity,
+    cfg: AaConfig,
+    ring: &VideoRing,
+    audio_ring: &AudioRing,
+    status: &Arc<Mutex<AaStatus>>,
+    streaming: &Arc<AtomicBool>,
+    active_tx: &Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>>,
+    stop: &Arc<AtomicBool>,
+) {
+    let desc = acc.describe().to_string();
+    tracing::info!("aa: opened Android accessory {desc}");
+    let (tx, rx) = mpsc::sync_channel::<ConnMsg>(64);
+    let reader_acc = acc.clone();
+    let reader_stop = Arc::new(AtomicBool::new(false));
+    let r_stop = reader_stop.clone();
+    let r_tx = tx.clone();
+    let _ = std::thread::Builder::new()
+        .name("cp2aa-aa-rx".into())
+        .spawn(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            while !r_stop.load(Ordering::Relaxed) {
+                match reader_acc.read(&mut buf, Duration::from_secs(10)) {
+                    Ok(0) => continue,
+                    Ok(n) => {
+                        if r_tx.send(ConnMsg::Rx(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = r_tx.send(ConnMsg::RxClosed(Some(e.to_string())));
+                        break;
+                    }
+                }
+            }
+        });
+
+    drive_session(
+        desc,
+        identity,
+        cfg,
+        ring,
+        audio_ring,
+        status,
+        streaming,
+        active_tx,
+        stop,
+        tx,
+        rx,
+        |wire| acc.write(wire).map_err(anyhow::Error::from),
+    );
+    reader_stop.store(true, Ordering::Relaxed);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tcp_session(
+    mut stream: TcpStream,
+    label: String,
+    identity: &AaIdentity,
+    cfg: AaConfig,
+    ring: &VideoRing,
+    audio_ring: &AudioRing,
+    status: &Arc<Mutex<AaStatus>>,
+    streaming: &Arc<AtomicBool>,
+    active_tx: &Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>>,
+    stop: &Arc<AtomicBool>,
+) {
+    tracing::info!("aa: starting TCP Android Auto session on {label}");
+    let Ok(mut reader_sock) = stream.try_clone() else {
+        return;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let (tx, rx) = mpsc::sync_channel::<ConnMsg>(64);
+    let reader_stop = Arc::new(AtomicBool::new(false));
+    let r_stop = reader_stop.clone();
+    let r_tx = tx.clone();
+    let _ = std::thread::Builder::new()
+        .name("cp2aa-aa-tcprx".into())
+        .spawn(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            while !r_stop.load(Ordering::Relaxed) {
+                match reader_sock.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = r_tx.send(ConnMsg::RxClosed(None));
+                        break;
+                    }
+                    Ok(n) => {
+                        if r_tx.send(ConnMsg::Rx(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = r_tx.send(ConnMsg::RxClosed(Some(e.to_string())));
+                        break;
+                    }
+                }
+            }
+        });
+
+    drive_session(
+        label,
+        identity,
+        cfg,
+        ring,
+        audio_ring,
+        status,
+        streaming,
+        active_tx,
+        stop,
+        tx,
+        rx,
+        |wire| stream.write_all(wire).map_err(anyhow::Error::from),
+    );
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    reader_stop.store(true, Ordering::Relaxed);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_session(
+    transport_label: String,
+    identity: &AaIdentity,
+    cfg: AaConfig,
+    ring: &VideoRing,
+    audio_ring: &AudioRing,
+    status: &Arc<Mutex<AaStatus>>,
+    streaming: &Arc<AtomicBool>,
+    active_tx: &Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>>,
+    stop: &Arc<AtomicBool>,
+    tx: mpsc::SyncSender<ConnMsg>,
+    rx: mpsc::Receiver<ConnMsg>,
+    mut write_fn: impl FnMut(&[u8]) -> anyhow::Result<()>,
+) {
+    audio_ring.clear();
+    let tls = match AaTlsClient::new(identity) {
+        Ok(t) => t,
+        Err(e) => {
+            status.lock().unwrap().last_error = Some(format!("TLS init: {e}"));
+            return;
+        }
+    };
+    let mut session = AaSession::new(cfg, Box::new(tls));
+    let mut converter = AaVideoConverter::default();
+    {
+        let mut st = status.lock().unwrap();
+        st.state = "handshaking".into();
+        st.transport = Some(transport_label.clone());
+        st.phone_name = None;
+    }
+    *active_tx.lock().unwrap() = Some(tx);
+
+    let mut apply_events = |evs: Vec<AaEvent>| -> anyhow::Result<bool> {
+        for ev in evs {
+            match ev {
+                AaEvent::Write(wire) => write_fn(&wire)?,
+                AaEvent::Phase(p) => {
+                    let mut st = status.lock().unwrap();
+                    st.state = match p {
+                        AaPhase::Version | AaPhase::TlsHandshake | AaPhase::ServiceDiscovery => {
+                            "handshaking".into()
+                        }
+                        AaPhase::Streaming => {
+                            if transport_label.starts_with("tcp:") {
+                                st.wireless_stage = Some("streaming".into());
+                            }
+                            "connected".into()
+                        }
+                        AaPhase::Closed => "waiting_for_phone".into(),
+                    };
+                }
+                AaEvent::PhoneIdentified { name, model_label } => {
+                    let full = if model_label.is_empty() || model_label == name {
+                        name
+                    } else {
+                        format!("{name} ({model_label})")
+                    };
+                    status.lock().unwrap().phone_name = Some(full);
+                }
+                AaEvent::VideoStarted => {
+                    ring.set_active_source(VideoSource::AndroidAuto);
+                    streaming.store(true, Ordering::Relaxed);
+                    status.lock().unwrap().state = "streaming".into();
+                    tracing::info!("aa: live H.264 projection started on {transport_label}");
+                }
+                AaEvent::VideoStopped => {
+                    streaming.store(false, Ordering::Relaxed);
+                }
+                AaEvent::VideoCodecConfig(bytes) => {
+                    converter.on_codec_config(&bytes);
+                }
+                AaEvent::VideoFrame {
+                    timestamp_us,
+                    annexb,
+                } => {
+                    if let Some(frame) = converter.on_video_frame(timestamp_us, annexb) {
+                        if !streaming.swap(true, Ordering::Relaxed)
+                            || ring.active_source() != VideoSource::AndroidAuto
+                        {
+                            ring.set_active_source(VideoSource::AndroidAuto);
+                        }
+                        ring.push_from(VideoSource::AndroidAuto, frame);
+                        let mut st = status.lock().unwrap();
+                        st.frames_forwarded += 1;
+                        st.state = "streaming".into();
+                    }
+                }
+                AaEvent::AudioPcm { channel, pcm_s16le } => {
+                    if forward_audio_event(channel, &pcm_s16le, ring, audio_ring) {
+                        status.lock().unwrap().audio_chunks_forwarded += 1;
+                    }
+                }
+                AaEvent::MicRequested(open) => {
+                    audio_ring.set_mic_requested(open);
+                }
+                AaEvent::Closed(reason) => {
+                    status.lock().unwrap().last_error = Some(reason);
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    };
+
+    if let Err(e) = session.start().and_then(&mut apply_events) {
+        status.lock().unwrap().last_error = Some(format!("start: {e}"));
+        streaming.store(false, Ordering::Relaxed);
+        audio_ring.set_mic_requested(false);
+        *active_tx.lock().unwrap() = None;
+        return;
+    }
+
+    let mut last_mic_tx = Instant::now();
+    let mic_silence_20ms = [0u8; 640]; // 320 samples @ 16 kHz mono s16le
+
+    while !stop.load(Ordering::Relaxed) {
+        let poll_wait = if audio_ring.is_mic_requested() {
+            Duration::from_millis(15)
+        } else {
+            Duration::from_millis(250)
+        };
+        match rx.recv_timeout(poll_wait) {
+            Ok(ConnMsg::Rx(bytes)) => match session.on_bytes(&bytes).and_then(&mut apply_events) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    tracing::warn!("aa: session error on {transport_label}: {e:#}");
+                    status.lock().unwrap().last_error = Some(e.to_string());
+                    break;
+                }
+            },
+            Ok(ConnMsg::RxClosed(err)) => {
+                if let Some(e) = err {
+                    tracing::info!("aa: link closed on {transport_label}: {e}");
+                }
+                break;
+            }
+            Ok(ConnMsg::Input(cmd)) => {
+                let res = match cmd {
+                    AaInputCmd::Touch {
+                        down,
+                        x,
+                        y,
+                        max_x,
+                        max_y,
+                    } => session.on_car_touch(down, x, y, max_x, max_y, monotonic_ns()),
+                    AaInputCmd::ClearTouch => session.on_car_clear_touch(monotonic_ns()),
+                    AaInputCmd::NightMode(night) => session.on_car_night_mode(night),
+                    AaInputCmd::MediaKey {
+                        usage_page,
+                        usage,
+                        down,
+                    } => session.on_car_media_key(usage_page, usage, down, monotonic_ns()),
+                    AaInputCmd::RequestKeyframe => session.request_keyframe(),
+                    AaInputCmd::ConnectTcp(_) => Ok(Vec::new()),
+                };
+                match res.and_then(&mut apply_events) {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        if audio_ring.is_mic_requested() {
+            let mut sent_mic = false;
+            while let Some(pcm) = audio_ring.pull_mic_16k_mono_s16le(320) {
+                match session
+                    .on_car_mic_pcm(now_us(), &pcm)
+                    .and_then(&mut apply_events)
+                {
+                    Ok(true) => {
+                        sent_mic = true;
+                        last_mic_tx = Instant::now();
+                        status.lock().unwrap().mic_chunks_forwarded += 1;
+                    }
+                    _ => {
+                        audio_ring.set_mic_requested(false);
+                        break;
+                    }
+                }
+            }
+            // Keep Android Auto's voice recognizer smoothly clocked with 20 ms zero-PCM frames
+            // while CarPlay transitions its MainAudio stream to `input=true` (or if mic=off).
+            if !sent_mic
+                && last_mic_tx.elapsed() >= Duration::from_millis(45)
+                && matches!(
+                    session
+                        .on_car_mic_pcm(now_us(), &mic_silence_20ms)
+                        .and_then(&mut apply_events),
+                    Ok(true)
+                )
+            {
+                last_mic_tx = Instant::now();
+            }
+        }
+    }
+
+    audio_ring.set_mic_requested(false);
+
+    streaming.store(false, Ordering::Relaxed);
+    *active_tx.lock().unwrap() = None;
+    let mut st = status.lock().unwrap();
+    st.state = "waiting_for_phone".into();
+    st.transport = None;
+    st.phone_name = None;
+    st.wireless_stage = None;
+}
+
+fn drain_pending_without_cert(
+    dial_rx: &mpsc::Receiver<SocketAddr>,
+    tcp_conn_rx: &mpsc::Receiver<(TcpStream, String)>,
+    status: &Arc<Mutex<AaStatus>>,
+) {
+    while let Ok(addr) = dial_rx.try_recv() {
+        tracing::warn!("aa: cannot dial {addr}: waiting for headunit.crt + headunit.key");
+        status.lock().unwrap().last_error =
+            Some(format!("dial {addr}: missing headunit.crt + headunit.key"));
+    }
+    while let Ok((stream, label)) = tcp_conn_rx.try_recv() {
+        drop(stream);
+        tracing::warn!(
+            "aa: rejected inbound AA TCP {label}: waiting for headunit.crt + headunit.key"
+        );
+        status.lock().unwrap().last_error = Some(format!(
+            "inbound {label}: missing headunit.crt + headunit.key"
+        ));
+    }
+}
+
+fn forward_audio_event(
+    channel: u8,
+    pcm_s16le: &[u8],
+    ring: &VideoRing,
+    audio_ring: &AudioRing,
+) -> bool {
+    if channel == CH_MEDIA_AUDIO {
+        if ring.active_source() != VideoSource::AndroidAuto {
+            return false;
+        }
+        audio_ring.push_media_48k_stereo_s16le(pcm_s16le);
+    } else {
+        audio_ring.push_voice_16k_mono_s16le(pcm_s16le);
+    }
+    true
+}
+
+fn now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
+
+fn monotonic_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    1_000_000_000u64.saturating_add(EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monotonic_ns_advances_in_nanoseconds() {
+        let t1 = monotonic_ns();
+        std::thread::sleep(Duration::from_millis(2));
+        let t2 = monotonic_ns();
+        assert!(t1 >= 1_000_000_000);
+        assert!(t2 >= t1 + 1_000_000);
+    }
+
+    #[test]
+    fn aa_status_default_includes_bt_fields() {
+        let st = AaStatus::default();
+        assert!(!st.bt_ready);
+        assert!(st.bt_connected_device.is_none());
+        assert!(st.wireless_stage.is_none());
+    }
+
+    #[test]
+    fn waiting_for_cert_drains_dial_and_tcp_channels_with_last_error() {
+        let (dial_tx, dial_rx) = mpsc::channel::<SocketAddr>();
+        let (tcp_tx, tcp_rx) = mpsc::sync_channel::<(TcpStream, String)>(4);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client_conn = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server_stream, peer) = listener.accept().unwrap();
+
+        let status = Arc::new(Mutex::new(AaStatus {
+            state: "waiting_for_cert".into(),
+            ..Default::default()
+        }));
+
+        let dial_addr: SocketAddr = "192.168.50.35:5277".parse().unwrap();
+        dial_tx.send(dial_addr).unwrap();
+        drain_pending_without_cert(&dial_rx, &tcp_rx, &status);
+        assert_eq!(
+            status.lock().unwrap().last_error.as_deref(),
+            Some("dial 192.168.50.35:5277: missing headunit.crt + headunit.key")
+        );
+
+        tcp_tx.send((server_stream, format!("tcp:{peer}"))).unwrap();
+        drain_pending_without_cert(&dial_rx, &tcp_rx, &status);
+        let err = status.lock().unwrap().last_error.clone().unwrap();
+        assert!(err.contains("missing headunit.crt + headunit.key"));
+
+        // Dropping `server_stream` closed the peer socket rather than leaving it hanging.
+        let mut buf = [0u8; 8];
+        let _ = client_conn.set_read_timeout(Some(Duration::from_secs(1)));
+        assert_eq!((&client_conn).read(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn audio_ring_gates_media_pcm_on_active_video_source() {
+        let ring = VideoRing::new(8);
+        let audio_ring = AudioRing::new();
+        let pcm = [0x11u8, 0x22, 0x33, 0x44];
+
+        let mut out = Vec::new();
+        ring.set_active_source(VideoSource::DirectCast);
+        assert!(!forward_audio_event(
+            CH_MEDIA_AUDIO,
+            &pcm,
+            &ring,
+            &audio_ring
+        ));
+        assert!(!audio_ring.pull_s16be(1, 48_000, &mut out));
+
+        ring.set_active_source(VideoSource::AndroidAuto);
+        assert!(forward_audio_event(
+            CH_MEDIA_AUDIO,
+            &pcm,
+            &ring,
+            &audio_ring
+        ));
+        assert!(audio_ring.pull_s16be(1, 48_000, &mut out));
+    }
+}

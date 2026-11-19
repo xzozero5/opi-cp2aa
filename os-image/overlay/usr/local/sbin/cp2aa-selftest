@@ -1,0 +1,46 @@
+#!/bin/sh
+# One-shot boot diagnostics on journaled /data. Export to FAT only on an explicit request.
+set +e
+
+mkdir -p /data/logs
+OUT=/data/logs/CP2AA-DIAG.txt
+exec >"$OUT" 2>&1
+
+echo "===== OPi-CP2AA self-test  $(date -u '+%Y-%m-%dT%H:%M:%SZ') ====="
+echo "## uname";        uname -a
+echo "## uptime";       uptime
+echo "## thermal zones"; for z in /sys/class/thermal/thermal_zone*; do [ -e "$z/temp" ] && echo "$(basename "$z") ($(cat "$z/type" 2>/dev/null)): $(cat "$z/temp" 2>/dev/null)"; done
+echo "## cpufreq";      for p in /sys/devices/system/cpu/cpufreq/policy*; do [ -e "$p/scaling_cur_freq" ] && echo "$(basename "$p"): $(cat "$p/scaling_governor" 2>/dev/null) cur=$(cat "$p/scaling_cur_freq" 2>/dev/null) max=$(cat "$p/scaling_max_freq" 2>/dev/null)"; done
+echo "## filesystem space"; df -h / /boot /data /run /var/log 2>/dev/null
+echo "## filesystem mounts"; findmnt / /boot /data 2>/dev/null; cat /proc/mounts
+echo "## memory"; free -h 2>/dev/null
+echo "## mode (runtime / file)"; cat /run/cp2aa/usb-mode 2>/dev/null; sed -e 's/#.*//' /boot/cp2aa-mode.txt 2>/dev/null | awk 'NF{print;exit}'
+
+echo; echo "## net links"; ip -br link 2>/dev/null
+echo;  echo "## net addrs"; ip -br addr 2>/dev/null
+echo;  echo "## /sys/class/net"; ls -l /sys/class/net/ 2>/dev/null
+
+echo; echo "## rfkill"; rfkill list 2>/dev/null
+echo; echo "## iw dev"; iw dev 2>/dev/null
+echo; echo "## iw reg get"; iw reg get 2>/dev/null
+
+echo; echo "## loaded wifi modules"; lsmod 2>/dev/null | grep -iE 'sprd|uwe|cfg80211|mac80211|unisoc'
+echo; echo "## firmware files (sprd/uwe/wcn/sdio wifi)"
+ls -la /lib/firmware/ 2>/dev/null | grep -iE 'sprd|uwe|wcn|sc2355|aw85|ap6|bcm|unisoc'
+find /lib/firmware \( -iname '*sprd*' -o -iname '*wcn*' -o -iname '*uwe*' -o -iname '*unisoc*' -o -iname '*aw85*' \) 2>/dev/null
+
+echo; echo "## dmesg: wifi / sdio / firmware / regulatory"
+dmesg 2>/dev/null | grep -iE 'uwe5622|sprd|unisoc|wlan|wcn|cfg80211|regulatory|firmware|sdio|mmc[0-9]|nl80211' | tail -n 150
+
+echo; echo "## systemctl --failed"; systemctl --failed --no-pager 2>/dev/null
+for u in cp2aa-data cp2aa-wifi-ap hostapd@wlan0 dnsmasq-cp2aa@wlan0 cp2aa-usb-mode cp2aa-daemon systemd-networkd; do
+    echo; echo "## status: $u"; systemctl status "$u" --no-pager -l -n 25 2>/dev/null
+done
+
+echo; echo "## journal: hostapd@wlan0 (this boot)"; journalctl -b -u hostapd@wlan0 --no-pager -n 80 2>/dev/null
+echo; echo "## journal: cp2aa-wifi-ap (this boot)"; journalctl -b -u cp2aa-wifi-ap --no-pager -n 40 2>/dev/null
+echo; echo "## journal: errors (this boot)"; journalctl -b -p err --no-pager -n 100 2>/dev/null
+
+echo; echo "## merged hostapd conf"; cat /run/cp2aa/hostapd-wlan0.conf 2>/dev/null
+echo; echo "===== end ====="
+sync "$OUT" 2>/dev/null || sync

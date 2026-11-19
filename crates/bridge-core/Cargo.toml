@@ -1,0 +1,13 @@
+[package]
+name = "bridge-core"
+description = "Zero-copy H.264 NAL ring buffer, PCM router and CarPlay<->Android Auto input mapping"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+tracing.workspace = true
+serde.workspace = true
+carplay-target.workspace = true

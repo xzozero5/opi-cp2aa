@@ -1,0 +1,27 @@
+[package]
+name = "aa-sink"
+description = "Android Auto head-unit sink: AOA2 accessory switch + AA transport framing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+serde.workspace = true
+rusb.workspace = true
+rustls.workspace = true
+prost.workspace = true
+carplay-target.workspace = true
+bridge-core.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+tokio.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+rcgen = "0.13"

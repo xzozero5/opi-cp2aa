@@ -1,0 +1,30 @@
+#!/bin/sh
+# Picks the daemon binary: OTA (/data/ota) if present, else the image's copy.
+# Crash-loop guard: 3 starts within 60 s of an OTA binary -> roll back to .prev, then to the image.
+set -u
+OTA=/data/ota/cp2aa-daemon
+PREV=/data/ota/cp2aa-daemon.prev
+IMG=/usr/local/bin/cp2aa-daemon
+STAMP=/run/cp2aa/launch-times
+
+mkdir -p /run/cp2aa
+now=$(date +%s)
+echo "$now" >> "$STAMP"
+recent=$(awk -v n="$now" '$1 > n - 60' "$STAMP" | wc -l)
+tail -n 10 "$STAMP" > "$STAMP.tmp" && mv "$STAMP.tmp" "$STAMP"
+
+BIN=$IMG
+if [ -x "$OTA" ]; then
+    BIN=$OTA
+    if [ "$recent" -ge 3 ]; then
+        if [ -x "$PREV" ] && ! cmp -s "$OTA" "$PREV"; then
+            echo "cp2aa-daemon-launch: crash loop on OTA binary, rolling back to .prev" >&2
+            mv -f "$OTA" /data/ota/cp2aa-daemon.bad && cp -f "$PREV" "$OTA" && sync
+        else
+            echo "cp2aa-daemon-launch: crash loop, falling back to image binary" >&2
+            BIN=$IMG
+        fi
+        : > "$STAMP"
+    fi
+fi
+exec "$BIN" "$@"

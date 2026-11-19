@@ -1,0 +1,34 @@
+#!/bin/sh
+# Atomically installs freshly uploaded binaries in /data/ota, keeping the previous daemon as .prev.
+# Usage: cp2aa-ota-install <new-daemon> [<new-ctl>]
+set -eu
+NEW=$1
+CTL=${2:-}
+DIR=/data/ota
+mkdir -p "$DIR"
+
+# Must be an aarch64 ELF: magic 7f 45 4c 46, EI_CLASS=2 (64-bit), e_machine=0xB7 (bytes 18-19 LE)
+hdr=$(od -An -tx1 -N20 "$NEW" | tr -d ' \n')
+case "$hdr" in
+    7f454c4602*) ;;
+    *) echo "cp2aa-ota-install: $NEW is not a 64-bit ELF" >&2; exit 1 ;;
+esac
+[ "$(echo "$hdr" | cut -c37-40)" = "b700" ] || { echo "not aarch64" >&2; exit 1; }
+
+if [ "$NEW" != "$DIR/cp2aa-daemon" ]; then
+    cp -f "$NEW" "$DIR/cp2aa-daemon.new"
+else
+    mv -f "$NEW" "$DIR/cp2aa-daemon.new"
+fi
+chmod 0755 "$DIR/cp2aa-daemon.new"
+sync "$DIR/cp2aa-daemon.new" 2>/dev/null || sync
+[ -x "$DIR/cp2aa-daemon" ] && [ ! "$DIR/cp2aa-daemon" -ef "$DIR/cp2aa-daemon.new" ] && \
+    cp -f "$DIR/cp2aa-daemon" "$DIR/cp2aa-daemon.prev"
+mv -f "$DIR/cp2aa-daemon.new" "$DIR/cp2aa-daemon"
+if [ -n "$CTL" ] && [ -f "$CTL" ]; then
+    chmod 0755 "$CTL"
+    [ "$CTL" = "$DIR/cp2aa-ctl" ] || cp -f "$CTL" "$DIR/cp2aa-ctl"
+fi
+rm -rf "$DIR/upload"
+sync
+echo "cp2aa-ota-install: installed $(sha256sum "$DIR/cp2aa-daemon" | cut -c1-16)"

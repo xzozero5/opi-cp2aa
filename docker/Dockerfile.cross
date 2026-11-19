@@ -1,0 +1,17 @@
+# Cross toolchain: Rust stable + zig + cargo-zigbuild -> aarch64-unknown-linux-gnu (glibc 2.36)
+FROM rust:1.85-bookworm
+
+ARG ZIG_VERSION=0.13.0
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        xz-utils pkg-config cmake make ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && ARCH="$(uname -m)" \
+    && curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-${ARCH}-${ZIG_VERSION}.tar.xz" \
+        | tar -xJ -C /opt \
+    && ln -s /opt/zig-linux-${ARCH}-${ZIG_VERSION}/zig /usr/local/bin/zig \
+    && rustup target add aarch64-unknown-linux-gnu \
+    && rustup component add rustfmt clippy \
+    && cargo install --locked cargo-zigbuild@0.19.8
+
+ENV CARGO_TERM_COLOR=always
+WORKDIR /work

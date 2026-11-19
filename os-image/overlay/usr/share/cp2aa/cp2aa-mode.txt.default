@@ -1,0 +1,5 @@
+# OPi-CP2AA USB-C mode. One word:
+#   carplay  -> impersonate an iPhone towards the MG3 head unit (default)
+#   dev      -> single-cable desk mode: USB Ethernet 192.168.66.1 + serial console to your laptop
+# The Wi-Fi AP OPi-CP2AA (192.168.50.1) is ALWAYS on in both modes.
+carplay

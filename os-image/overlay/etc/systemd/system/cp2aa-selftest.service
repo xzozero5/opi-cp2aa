@@ -1,0 +1,14 @@
+[Unit]
+Description=OPi-CP2AA boot self-test (persist diagnostics on journaled /data)
+After=multi-user.target cp2aa-wifi-ap.service hostapd@wlan0.service cp2aa-daemon.service cp2aa-data.service
+Wants=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Let hostapd attempt (and the journal fill) before we snapshot state.
+ExecStartPre=/bin/sleep 20
+ExecStart=/usr/local/sbin/cp2aa-selftest
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,11 @@
+# dev-mode gadget NICs (NCM for macOS/Linux, RNDIS for Windows) are enslaved to br-dev.
+# u_ether reports driver "g_ether" for both functions; host-side cdc_ncm (CarPlay) does not match.
+[Match]
+Driver=g_ether
+
+[Network]
+Bridge=br-dev
+LinkLocalAddressing=no
+
+[Link]
+RequiredForOnline=no

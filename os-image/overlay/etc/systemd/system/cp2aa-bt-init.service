@@ -1,0 +1,12 @@
+[Unit]
+Description=CP2AA Bluetooth RFCOMM and HCI pre-init
+Before=bluetooth.service
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/cp2aa-bt-init
+
+[Install]
+WantedBy=multi-user.target

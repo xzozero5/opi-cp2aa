@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/carplay-target",
+    "crates/aa-sink",
+    "crates/bridge-core",
+    "crates/cp2aa-daemon",
+]
+
+[workspace.package]
+version = "0.7.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/opi-cp2aa/opi-cp2aa"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+bytes = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs", "signal", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+plist = "1"
+libc = "0.2"
+rusb = { version = "0.9", features = ["vendored"] }
+mdns-sd = "0.11"
+axum = { version = "0.7", features = ["ws", "multipart"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }
+prost = "0.13"
+qrcode = { version = "0.14", default-features = false }
+ab_glyph = "0.2"
+openh264 = "0.6"
+zbus = { version = "4", default-features = false, features = ["tokio"] }
+carplay-target = { path = "crates/carplay-target" }
+aa-sink = { path = "crates/aa-sink" }
+bridge-core = { path = "crates/bridge-core" }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

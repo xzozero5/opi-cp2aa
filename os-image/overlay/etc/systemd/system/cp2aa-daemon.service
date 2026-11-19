@@ -1,0 +1,22 @@
+[Unit]
+Description=OPi-CP2AA protocol bridge daemon (CarPlay target + AA sink + Web UI)
+After=cp2aa-usb-mode.service cp2aa-data.service
+Wants=cp2aa-data.service
+# NOTE: no dependency on hostapd/dnsmasq in either direction (GUARDRAIL 2 decoupling)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=-/data/daemon.env
+# Automatic logs live on journaled /data. Keep the boot FAT out of the live write path.
+ExecStartPre=-/bin/mount -o remount,ro /boot
+ExecStart=/usr/local/sbin/cp2aa-daemon-launch $CP2AA_ARGS
+Restart=always
+RestartSec=1
+KillMode=mixed
+TimeoutStopSec=5
+Nice=-5
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OPi-CP2AA</string>
+    <string name="accessibility_service_label">OPi-CP2AA Touch-Back</string>
+    <string name="accessibility_service_description">Allows head-unit touchscreen taps during Screen Mirror mode to control your phone screen.</string>
+</resources>

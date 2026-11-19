@@ -1,0 +1,45 @@
+# Rust / Cargo build outputs
+target/
+**/*.rs.bk
+
+# Cross-built binaries, OS images, local certs, and raw SD logs
+dist/
+
+# Private keys, TLS certificates, and device credentials (never commit)
+*.crt
+*.key
+*.pem
+*.der
+*.p12
+id_ed25519*
+id_rsa*
+ssh_host_*
+
+# Disk images, raw partition dumps, and runtime logs
+*.img
+*.img.xz
+*.img.xz.sha
+*.ext4
+*.iso
+*.log
+*.log.previous
+
+# Armbian builder scratch artifacts
+os-image/output/
+os-image/cache/
+
+# Android Companion build outputs & signing keystores (keep sources tracked)
+android-companion/.gradle/
+android-companion/**/build/
+android-companion/local.properties
+*.keystore
+*.jks
+
+# Local reference trees & OS/editor clutter
+.reference/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

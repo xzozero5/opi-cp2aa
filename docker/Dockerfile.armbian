@@ -1,0 +1,12 @@
+# Armbian build framework wrapper (needs --privileged for loop devices)
+FROM ubuntu:24.04
+
+ARG ARMBIAN_REF=v25.11.1
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git ca-certificates sudo curl uuid-runtime lsb-release gnupg \
+        dosfstools e2fsprogs parted kpartx udev xz-utils zstd rsync \
+    && rm -rf /var/lib/apt/lists/* \
+    && git clone --depth 1 --branch "${ARMBIAN_REF}" https://github.com/armbian/build /armbian
+
+WORKDIR /armbian

@@ -1,0 +1,13 @@
+[Unit]
+Description=dnsmasq DHCP for %i (cp2aa)
+After=systemd-networkd.service sys-subsystem-net-devices-%i.device
+BindsTo=sys-subsystem-net-devices-%i.device
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/etc/cp2aa/dnsmasq-%i.conf
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

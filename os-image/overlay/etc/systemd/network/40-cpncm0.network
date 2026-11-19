@@ -1,0 +1,6 @@
+# The CarPlay NCM link is configured by cp2aa-daemon (carplay-target::netif); networkd keeps out.
+[Match]
+Name=cpncm0
+
+[Link]
+Unmanaged=yes

@@ -1,0 +1,38 @@
+[package]
+name = "cp2aa-daemon"
+description = "OPi-CP2AA orchestrator daemon, axum Web UI/OTA, and the cp2aa-ctl CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+default-run = "cp2aa-daemon"
+
+[[bin]]
+name = "cp2aa-daemon"
+path = "src/bin/cp2aa-daemon.rs"
+
+[[bin]]
+name = "cp2aa-ctl"
+path = "src/bin/cp2aa-ctl.rs"
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+axum.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+qrcode.workspace = true
+ab_glyph.workspace = true
+openh264.workspace = true
+carplay-target.workspace = true
+bridge-core.workspace = true
+aa-sink.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "rt", "macros"] }

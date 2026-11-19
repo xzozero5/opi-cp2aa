@@ -1,0 +1,451 @@
+//! Bidirectional low-latency PCM audio ring buffer and mixer bridging:
+//! 1. **Phone -> Car Speakers (`MainAudio` `type=100` RTP `S16BE`):** mixes Android Auto's
+//!    `CH_MEDIA_AUDIO` (`48 kHz` stereo `s16le`) + `CH_GUIDANCE_AUDIO` / `CH_SYSTEM_AUDIO`
+//!    (`16 kHz` mono `s16le`, upsampled 3× with navigation ducking) into stereo or mono `S16BE`.
+//! 2. **Car Microphone -> Phone (`CH_MIC` `16 kHz` mono `s16le`):** converts incoming CarPlay
+//!    microphone RTP (`S16BE` at `8/16/24/32/44.1/48 kHz`, mono or stereo) into `16 kHz` mono
+//!    `s16le` chunks whenever Android Auto opens `CH_MIC` (`MEDIA_MICROPHONE_REQUEST`).
+
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Cap per playback queue at 250 ms of 48 kHz stereo (`12_000` frames = `24_000` `i16` samples).
+const MAX_SAMPLES_48K_STEREO: usize = 12_000 * 2;
+/// Cap mic queue at 250 ms of 16 kHz mono (`4_000` `i16` samples = 8 KiB).
+const MAX_MIC_SAMPLES_16K: usize = 4_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+pub struct AudioStats {
+    pub media_frames_buffered: usize,
+    pub voice_frames_buffered: usize,
+    pub mic_samples_buffered: usize,
+    pub media_chunks_in: u64,
+    pub voice_chunks_in: u64,
+    pub rtp_packets_out: u64,
+    pub active_packets_out: u64,
+    pub mic_rtp_packets_in: u64,
+    pub mic_chunks_out: u64,
+}
+
+struct Inner {
+    media_48k: VecDeque<i16>,
+    voice_48k: VecDeque<i16>,
+    mic_16k: VecDeque<i16>,
+    last_voice_sample: i16,
+    resample_pos_q16: u64,
+    prev_pair: [i16; 2],
+    curr_pair: [i16; 2],
+    has_curr: bool,
+    mic_pos_q16: u64,
+    mic_prev: i16,
+    mic_has_prev: bool,
+    media_chunks_in: u64,
+    voice_chunks_in: u64,
+    rtp_packets_out: u64,
+    active_packets_out: u64,
+    mic_rtp_packets_in: u64,
+    mic_chunks_out: u64,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            media_48k: VecDeque::with_capacity(MAX_SAMPLES_48K_STEREO),
+            voice_48k: VecDeque::with_capacity(MAX_SAMPLES_48K_STEREO),
+            mic_16k: VecDeque::with_capacity(MAX_MIC_SAMPLES_16K),
+            last_voice_sample: 0,
+            resample_pos_q16: 0,
+            prev_pair: [0, 0],
+            curr_pair: [0, 0],
+            has_curr: false,
+            mic_pos_q16: 0,
+            mic_prev: 0,
+            mic_has_prev: false,
+            media_chunks_in: 0,
+            voice_chunks_in: 0,
+            rtp_packets_out: 0,
+            active_packets_out: 0,
+            mic_rtp_packets_in: 0,
+            mic_chunks_out: 0,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct AudioRing {
+    inner: Arc<Mutex<Inner>>,
+    mic_requested: Arc<AtomicBool>,
+}
+
+impl AudioRing {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set whether Android Auto (`CH_MIC`) currently wants live microphone capture from the car.
+    pub fn set_mic_requested(&self, open: bool) {
+        let prev = self.mic_requested.swap(open, Ordering::Relaxed);
+        if prev != open {
+            let mut g = self.inner.lock().unwrap();
+            g.mic_16k.clear();
+            g.mic_pos_q16 = 0;
+            g.mic_has_prev = false;
+        }
+    }
+
+    pub fn is_mic_requested(&self) -> bool {
+        self.mic_requested.load(Ordering::Relaxed)
+    }
+
+    /// Push 48 kHz stereo signed 16-bit little-endian (`s16le`) PCM from Android Auto `CH_MEDIA_AUDIO`.
+    pub fn push_media_48k_stereo_s16le(&self, pcm_le: &[u8]) {
+        let frames = pcm_le.len() / 4;
+        if frames == 0 {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap();
+        g.media_chunks_in += 1;
+        let incoming_samples = frames * 2;
+        if g.media_48k.len() + incoming_samples > MAX_SAMPLES_48K_STEREO {
+            let drop_n = (g.media_48k.len() + incoming_samples - MAX_SAMPLES_48K_STEREO)
+                .min(g.media_48k.len())
+                & !1;
+            g.media_48k.drain(..drop_n);
+        }
+        for chunk in pcm_le[..frames * 4].chunks_exact(4) {
+            let l = i16::from_le_bytes([chunk[0], chunk[1]]);
+            let r = i16::from_le_bytes([chunk[2], chunk[3]]);
+            g.media_48k.push_back(l);
+            g.media_48k.push_back(r);
+        }
+    }
+
+    /// Push 16 kHz mono signed 16-bit little-endian (`s16le`) PCM from Android Auto
+    /// `CH_GUIDANCE_AUDIO` / `CH_SYSTEM_AUDIO`, linearly upsampled 3× to 48 kHz stereo.
+    pub fn push_voice_16k_mono_s16le(&self, pcm_le: &[u8]) {
+        let samples = pcm_le.len() / 2;
+        if samples == 0 {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap();
+        g.voice_chunks_in += 1;
+        let out_samples = samples * 6;
+        if g.voice_48k.len() + out_samples > MAX_SAMPLES_48K_STEREO {
+            let drop_n = (g.voice_48k.len() + out_samples - MAX_SAMPLES_48K_STEREO)
+                .min(g.voice_48k.len())
+                & !1;
+            g.voice_48k.drain(..drop_n);
+        }
+        let mut prev = i32::from(g.last_voice_sample);
+        for chunk in pcm_le[..samples * 2].chunks_exact(2) {
+            let cur = i32::from(i16::from_le_bytes([chunk[0], chunk[1]]));
+            let s0 = ((prev * 2 + cur) / 3) as i16;
+            let s1 = ((prev + cur * 2) / 3) as i16;
+            let s2 = cur as i16;
+            for s in [s0, s1, s2] {
+                g.voice_48k.push_back(s);
+                g.voice_48k.push_back(s);
+            }
+            prev = cur;
+        }
+        g.last_voice_sample = prev as i16;
+    }
+
+    /// Push incoming CarPlay microphone PCM (`S16BE`, `in_rate` Hz, `in_channels` 1 or 2),
+    /// downmixing/resampling into `16_000 Hz` mono samples for Android Auto `CH_MIC`.
+    pub fn push_mic_s16be(&self, pcm_be: &[u8], in_rate: u32, in_channels: u32) {
+        let ch = in_channels.clamp(1, 2) as usize;
+        let frame_bytes = ch * 2;
+        let frames = pcm_be.len() / frame_bytes;
+        if frames == 0 {
+            return;
+        }
+        let rate = in_rate.clamp(8_000, 96_000);
+        let mut g = self.inner.lock().unwrap();
+        g.mic_rtp_packets_in += 1;
+
+        let push_sample = |q: &mut VecDeque<i16>, s: i16| {
+            if q.len() >= MAX_MIC_SAMPLES_16K {
+                q.pop_front();
+            }
+            q.push_back(s);
+        };
+
+        let decode_mono = |frame: &[u8]| -> i16 {
+            if ch == 1 {
+                i16::from_be_bytes([frame[0], frame[1]])
+            } else {
+                let l = i32::from(i16::from_be_bytes([frame[0], frame[1]]));
+                let r = i32::from(i16::from_be_bytes([frame[2], frame[3]]));
+                ((l + r) / 2) as i16
+            }
+        };
+
+        if rate == 16_000 {
+            for frame in pcm_be[..frames * frame_bytes].chunks_exact(frame_bytes) {
+                let s = decode_mono(frame);
+                push_sample(&mut g.mic_16k, s);
+            }
+        } else {
+            // Resample from `rate` -> 16_000 Hz using Q16 input step = `rate / 16_000`.
+            let step_q16 = ((u64::from(rate) << 16) / 16_000).max(1);
+            for frame in pcm_be[..frames * frame_bytes].chunks_exact(frame_bytes) {
+                let cur = decode_mono(frame);
+                if !g.mic_has_prev {
+                    g.mic_prev = cur;
+                    g.mic_has_prev = true;
+                    g.mic_pos_q16 = 0;
+                    push_sample(&mut g.mic_16k, cur);
+                    g.mic_pos_q16 += step_q16;
+                    continue;
+                }
+                while g.mic_pos_q16 < 65536 {
+                    let frac = (g.mic_pos_q16 & 0xffff) as i32;
+                    let inv = 65536 - frac;
+                    let interp =
+                        ((i32::from(g.mic_prev) * inv + i32::from(cur) * frac) >> 16) as i16;
+                    push_sample(&mut g.mic_16k, interp);
+                    g.mic_pos_q16 += step_q16;
+                }
+                g.mic_pos_q16 -= 65536;
+                g.mic_prev = cur;
+            }
+        }
+    }
+
+    /// Pop up to `max_samples` of `16_000 Hz` mono `s16le` bytes (`max_samples * 2` bytes) for
+    /// Android Auto `CH_MIC` (`MEDIA_DATA`). Returns `None` when empty.
+    pub fn pull_mic_16k_mono_s16le(&self, max_samples: usize) -> Option<Vec<u8>> {
+        let mut g = self.inner.lock().unwrap();
+        let n = g.mic_16k.len().min(max_samples.max(1));
+        if n == 0 {
+            return None;
+        }
+        g.mic_chunks_out += 1;
+        let mut out = Vec::with_capacity(n * 2);
+        for _ in 0..n {
+            let s = g.mic_16k.pop_front().unwrap_or(0);
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        Some(out)
+    }
+
+    pub fn clear(&self) {
+        self.mic_requested.store(false, Ordering::Relaxed);
+        let mut g = self.inner.lock().unwrap();
+        g.media_48k.clear();
+        g.voice_48k.clear();
+        g.mic_16k.clear();
+        g.last_voice_sample = 0;
+        g.has_curr = false;
+        g.mic_has_prev = false;
+    }
+
+    fn pop_mixed_48k_pair(g: &mut Inner) -> ([i16; 2], bool) {
+        let m = if g.media_48k.len() >= 2 {
+            Some([
+                g.media_48k.pop_front().unwrap_or(0),
+                g.media_48k.pop_front().unwrap_or(0),
+            ])
+        } else {
+            None
+        };
+        let v = if g.voice_48k.len() >= 2 {
+            Some([
+                g.voice_48k.pop_front().unwrap_or(0),
+                g.voice_48k.pop_front().unwrap_or(0),
+            ])
+        } else {
+            None
+        };
+        match (m, v) {
+            (Some([ml, mr]), Some([vl, vr])) => {
+                let l = (i32::from(ml) / 2 + i32::from(vl)).clamp(-32768, 32767) as i16;
+                let r = (i32::from(mr) / 2 + i32::from(vr)).clamp(-32768, 32767) as i16;
+                ([l, r], true)
+            }
+            (Some(pair), None) | (None, Some(pair)) => (pair, true),
+            (None, None) => ([0, 0], false),
+        }
+    }
+
+    /// Fill `out` with `frames` stereo `S16BE` PCM frames (`frames * 4` bytes) at `out_rate` Hz.
+    pub fn pull_s16be(&self, frames: usize, out_rate: u32, out: &mut Vec<u8>) -> bool {
+        self.pull_pcm_s16be(frames, out_rate, 2, out)
+    }
+
+    /// Fill `out` with `frames` `S16BE` PCM frames (`out_channels` = `1` mono or `2` stereo) at
+    /// `out_rate` Hz (`8_000..=48_000`). Pads underruns seamlessly with zero-PCM silence.
+    pub fn pull_pcm_s16be(
+        &self,
+        frames: usize,
+        out_rate: u32,
+        out_channels: u32,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let ch = out_channels.clamp(1, 2) as usize;
+        out.clear();
+        out.reserve(frames * ch * 2);
+        let rate = out_rate.max(8_000);
+        let mut g = self.inner.lock().unwrap();
+        g.rtp_packets_out += 1;
+        let mut had_any = false;
+
+        let write_frame = |buf: &mut Vec<u8>, l: i16, r: i16| {
+            if ch == 2 {
+                buf.extend_from_slice(&l.to_be_bytes());
+                buf.extend_from_slice(&r.to_be_bytes());
+            } else {
+                let mono = ((i32::from(l) + i32::from(r)) / 2) as i16;
+                buf.extend_from_slice(&mono.to_be_bytes());
+            }
+        };
+
+        if rate == 48_000 {
+            for _ in 0..frames {
+                let ([l, r], active) = Self::pop_mixed_48k_pair(&mut g);
+                had_any |= active;
+                write_frame(out, l, r);
+            }
+        } else {
+            let step_q16 = ((48_000u64 << 16) / u64::from(rate)).max(1);
+            if !g.has_curr {
+                let (p0, a0) = Self::pop_mixed_48k_pair(&mut g);
+                let (p1, a1) = Self::pop_mixed_48k_pair(&mut g);
+                g.prev_pair = p0;
+                g.curr_pair = p1;
+                g.has_curr = true;
+                g.resample_pos_q16 = 0;
+                had_any |= a0 | a1;
+            }
+            for _ in 0..frames {
+                let frac = (g.resample_pos_q16 & 0xffff) as i32;
+                let inv = 65536 - frac;
+                let l = ((i32::from(g.prev_pair[0]) * inv + i32::from(g.curr_pair[0]) * frac) >> 16)
+                    as i16;
+                let r = ((i32::from(g.prev_pair[1]) * inv + i32::from(g.curr_pair[1]) * frac) >> 16)
+                    as i16;
+                write_frame(out, l, r);
+                g.resample_pos_q16 += step_q16;
+                while g.resample_pos_q16 >= 65536 {
+                    g.resample_pos_q16 -= 65536;
+                    g.prev_pair = g.curr_pair;
+                    let (next, active) = Self::pop_mixed_48k_pair(&mut g);
+                    g.curr_pair = next;
+                    had_any |= active;
+                }
+            }
+        }
+
+        if had_any {
+            g.active_packets_out += 1;
+        }
+        had_any
+    }
+
+    pub fn stats(&self) -> AudioStats {
+        let g = self.inner.lock().unwrap();
+        AudioStats {
+            media_frames_buffered: g.media_48k.len() / 2,
+            voice_frames_buffered: g.voice_48k.len() / 2,
+            mic_samples_buffered: g.mic_16k.len(),
+            media_chunks_in: g.media_chunks_in,
+            voice_chunks_in: g.voice_chunks_in,
+            rtp_packets_out: g.rtp_packets_out,
+            active_packets_out: g.active_packets_out,
+            mic_rtp_packets_in: g.mic_rtp_packets_in,
+            mic_chunks_out: g.mic_chunks_out,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_when_empty_and_big_endian_byte_order_on_media() {
+        let ring = AudioRing::new();
+        let mut out = Vec::new();
+        assert!(!ring.pull_s16be(352, 48_000, &mut out));
+        assert_eq!(out.len(), 352 * 4);
+        assert!(out.iter().all(|&b| b == 0));
+
+        let mut pcm_le = Vec::new();
+        for _ in 0..2 {
+            pcm_le.extend_from_slice(&0x1234i16.to_le_bytes());
+            pcm_le.extend_from_slice(&(-2i16).to_le_bytes());
+        }
+        ring.push_media_48k_stereo_s16le(&pcm_le);
+        assert!(ring.pull_s16be(4, 48_000, &mut out));
+        assert_eq!(&out[0..4], &[0x12, 0x34, 0xff, 0xfe]);
+        assert_eq!(&out[4..8], &[0x12, 0x34, 0xff, 0xfe]);
+        assert_eq!(&out[8..16], &[0; 8]);
+    }
+
+    #[test]
+    fn voice_16k_upsamples_3x_and_ducks_media() {
+        let ring = AudioRing::new();
+        let mut media = Vec::new();
+        for _ in 0..3 {
+            media.extend_from_slice(&1000i16.to_le_bytes());
+            media.extend_from_slice(&1000i16.to_le_bytes());
+        }
+        ring.push_media_48k_stereo_s16le(&media);
+        ring.push_voice_16k_mono_s16le(&3000i16.to_le_bytes());
+
+        let mut out = Vec::new();
+        assert!(ring.pull_s16be(3, 48_000, &mut out));
+        let s2 = i16::from_be_bytes([out[8], out[9]]);
+        assert_eq!(s2, 3500);
+    }
+
+    #[test]
+    fn resamples_48k_to_44k1_cleanly() {
+        let ring = AudioRing::new();
+        let mut media = Vec::with_capacity(400 * 4);
+        for _ in 0..400 {
+            media.extend_from_slice(&2048i16.to_le_bytes());
+            media.extend_from_slice(&(-2048i16).to_le_bytes());
+        }
+        ring.push_media_48k_stereo_s16le(&media);
+        let mut out = Vec::new();
+        assert!(ring.pull_s16be(352, 44_100, &mut out));
+        assert_eq!(out.len(), 352 * 4);
+        let l = i16::from_be_bytes([out[16], out[17]]);
+        let r = i16::from_be_bytes([out[18], out[19]]);
+        assert_eq!(l, 2048);
+        assert_eq!(r, -2048);
+    }
+
+    #[test]
+    fn car_mic_s16be_converts_16k_and_24k_to_16k_mono_s16le() {
+        let ring = AudioRing::new();
+        ring.set_mic_requested(true);
+        assert!(ring.is_mic_requested());
+
+        // 16 kHz mono S16BE -> exact S16LE byte-swap
+        let mut in_be = Vec::new();
+        for s in [0x1122i16, -300i16, 4200i16] {
+            in_be.extend_from_slice(&s.to_be_bytes());
+        }
+        ring.push_mic_s16be(&in_be, 16_000, 1);
+        let out_le = ring.pull_mic_16k_mono_s16le(320).unwrap();
+        assert_eq!(out_le.len(), 6);
+        assert_eq!(i16::from_le_bytes([out_le[0], out_le[1]]), 0x1122);
+        assert_eq!(i16::from_le_bytes([out_le[2], out_le[3]]), -300);
+        assert_eq!(i16::from_le_bytes([out_le[4], out_le[5]]), 4200);
+
+        // 24 kHz mono S16BE (300 samples) -> ~200 samples @ 16 kHz S16LE
+        let mut in_24k = Vec::with_capacity(600);
+        for _ in 0..300 {
+            in_24k.extend_from_slice(&1500i16.to_be_bytes());
+        }
+        ring.push_mic_s16be(&in_24k, 24_000, 1);
+        let out_res = ring.pull_mic_16k_mono_s16le(500).unwrap();
+        assert_eq!(out_res.len(), 200 * 2);
+        assert_eq!(i16::from_le_bytes([out_res[20], out_res[21]]), 1500);
+    }
+}

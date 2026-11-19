@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# Inspect a completed disk image without modifying its partitions.
+set -euo pipefail
+image=$(realpath "${1:?Usage: verify-rom.sh IMAGE.img}")
+workspace=${2:-/work}
+default_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$workspace/Cargo.toml" | head -n1)
+expected_version=${3:-${default_version:-0.7.0}}
+verify_dir=$(mktemp -d /tmp/cp2aa-verify.XXXXXX)
+boot_loop=
+root_loop=
+cleanup() {
+    mountpoint -q "$verify_dir/boot" && umount "$verify_dir/boot" || true
+    mountpoint -q "$verify_dir/root" && umount "$verify_dir/root" || true
+    [ -z "$boot_loop" ] || losetup -d "$boot_loop"
+    [ -z "$root_loop" ] || losetup -d "$root_loop"
+    rmdir "$verify_dir/boot" "$verify_dir/root" "$verify_dir" 2>/dev/null || true
+}
+trap cleanup EXIT
+mkdir "$verify_dir/boot" "$verify_dir/root"
+partitions=$(sfdisk --json "$image")
+sector_size=$(jq -r '.partitiontable.sectorsize' <<< "$partitions")
+offset() { jq -r ".partitiontable.partitions[$1].start" <<< "$partitions"; }
+length() { jq -r ".partitiontable.partitions[$1].size" <<< "$partitions"; }
+boot_loop=$(losetup --find --show --read-only --offset "$(( $(offset 0) * sector_size ))" --sizelimit "$(( $(length 0) * sector_size ))" "$image")
+root_loop=$(losetup --find --show --read-only --offset "$(( $(offset 1) * sector_size ))" --sizelimit "$(( $(length 1) * sector_size ))" "$image")
+fsck.fat -n "$boot_loop"
+e2fsck -fn "$root_loop"
+mount -t vfat -o ro "$boot_loop" "$verify_dir/boot"
+mount -t ext4 -o ro,noload "$root_loop" "$verify_dir/root"
+root="$verify_dir/root"
+root_uuid=$(blkid -s UUID -o value "$root_loop")
+grep -Fx "rootdev=UUID=$root_uuid" "$verify_dir/boot/armbianEnv.txt"
+grep -qx 'rootfstype=ext4' "$verify_dir/boot/armbianEnv.txt"
+cmp "$workspace/dist/cp2aa-daemon" "$root/usr/local/bin/cp2aa-daemon"
+cmp "$workspace/dist/cp2aa-ctl" "$root/usr/local/bin/cp2aa-ctl"
+cmp "$workspace/scripts/car-test.sh" "$root/usr/local/sbin/cp2aa-car-test"
+grep -Fq "OPi-CP2AA v$expected_version Production Appliance ROM" "$verify_dir/boot/CP2AA-RELEASE.txt"
+grep -qx 'CP2AA_ARGS=--test-pattern' "$root/usr/share/cp2aa/daemon.env.default"
+grep -q 'daemon.env.default' "$root/usr/local/sbin/cp2aa-data-init"
+verify_v06_common() {
+    grep -q '^ExecStartPre=-/bin/mount -o remount,ro /boot' "$root/etc/systemd/system/cp2aa-daemon.service"
+    grep -qx 'Type=simple' "$root/etc/systemd/system/hostapd@wlan0.service.d/10-cp2aa.conf"
+    grep -qx 'PIDFile=' "$root/etc/systemd/system/hostapd@wlan0.service.d/10-cp2aa.conf"
+    grep -qx 'ForwardToSyslog=no' "$root/etc/systemd/journald.conf.d/10-cp2aa.conf"
+    test "$(readlink "$root/etc/systemd/system/rsyslog.service")" = /dev/null
+    test "$(stat -c %a "$root/etc/systemd/system/hostapd@wlan0.service.d/10-cp2aa.conf")" = 644
+    test "$(stat -c %a "$root/etc/systemd/network/10-wlan0.network")" = 644
+    ! test -L "$root/etc/systemd/system/multi-user.target.wants/dnsmasq-cp2aa@br-dev.service"
+    ! test -L "$root/etc/systemd/system/multi-user.target.wants/serial-getty@ttyGS0.service"
+    ! test -L "$root/etc/systemd/system/getty.target.wants/serial-getty@ttyGS0.service"
+    grep -q 'thermal_zone' "$root/usr/local/sbin/cp2aa-selftest"
+    grep -q 'ieee80211ac' "$root/usr/local/sbin/cp2aa-wifi-ap-pre"
+    grep -qx 'OUT=/data/logs/CP2AA-DIAG.txt' "$root/usr/local/sbin/cp2aa-selftest"
+    test -x "$root/usr/bin/flock"
+
+    # V0.6.1+ / V0.7.0+ regression gates: /boot RO, masked Armbian writers, SSH keys, Avahi,
+    # non-empty initrd busybox + overlay.ko, and TimeoutStopSec=5
+    for svc in armbian-firstrun.service armbian-firstrun-config.service armbian-hardware-optimize.service; do
+        test "$(readlink "$root/etc/systemd/system/$svc")" = /dev/null
+    done
+    ! grep -q ',,' "$root/etc/fstab"
+    awk '$2 == "/boot" && $3 == "vfat" && $4 ~ /(^|,)ro(,|$)/ && $6 == "0" { found = 1 } END { exit(found ? 0 : 1) }' "$root/etc/fstab"
+    for k in rsa ecdsa ed25519; do
+        test -s "$root/etc/ssh/ssh_host_${k}_key"
+        test -s "$root/etc/ssh/ssh_host_${k}_key.pub"
+    done
+    grep -qx 'allow-interfaces=wlan0,br-dev' "$root/etc/avahi/avahi-daemon.conf"
+    ! test -e "$root/var/log/journal"
+    grep -q -- '-s /data/ssh/ssh_host_ed25519_key' "$root/usr/local/sbin/cp2aa-data-init"
+    grep -qx 'TimeoutStopSec=5' "$root/etc/systemd/system/cp2aa-daemon.service"
+    grep -qx 'BUSYBOX=y' "$root/etc/initramfs-tools/conf.d/cp2aa-busybox"
+    grep -qx 'overlay' "$root/etc/initramfs-tools/modules"
+    if [ -f "$workspace/dist/aa-cert/headunit.crt" ] && [ -f "$workspace/dist/aa-cert/headunit.key" ]; then
+        cmp "$workspace/dist/aa-cert/headunit.crt" "$root/etc/cp2aa/aa/headunit.crt"
+        cmp "$workspace/dist/aa-cert/headunit.key" "$root/etc/cp2aa/aa/headunit.key"
+        test "$(stat -c %a "$root/etc/cp2aa/aa/headunit.crt")" = 644
+        test "$(stat -c %a "$root/etc/cp2aa/aa/headunit.key")" = 600
+    fi
+
+    # Extract /boot/uInitrd (strip 64B U-Boot header) and verify busybox + grep + overlay.ko
+    initrd_tmp=$(mktemp -d /tmp/cp2aa-initrd.XXXXXX)
+    dd if="$verify_dir/boot/uInitrd" of="$initrd_tmp/raw" bs=64 skip=1 status=none
+    if zcat "$initrd_tmp/raw" >"$initrd_tmp/initrd.cpio" 2>/dev/null; then
+        :
+    elif zstdcat "$initrd_tmp/raw" >"$initrd_tmp/initrd.cpio" 2>/dev/null; then
+        :
+    elif xzcat "$initrd_tmp/raw" >"$initrd_tmp/initrd.cpio" 2>/dev/null; then
+        :
+    else
+        echo 'Failed to decompress /boot/uInitrd payload' >&2
+        rm -rf "$initrd_tmp"
+        exit 1
+    fi
+    mkdir -p "$initrd_tmp/fs"
+    cpio -t <"$initrd_tmp/initrd.cpio" >/dev/null
+    (cd "$initrd_tmp/fs" && cpio -idmu --no-absolute-filenames <"$initrd_tmp/initrd.cpio" 2>/dev/null)
+    find "$initrd_tmp/fs" -name 'busybox' -print -quit | grep -q .
+    find "$initrd_tmp/fs" -name 'grep' -print -quit | grep -q .
+    find "$initrd_tmp/fs" -name 'overlay.ko*' -print -quit | grep -q .
+    test -f "$initrd_tmp/fs/scripts/init-bottom/overlayroot"
+    qemu_bin=$(command -v qemu-aarch64-static || echo /usr/bin/qemu-aarch64-static)
+    test -x "$qemu_bin"
+    mkdir -p "$initrd_tmp/fs/usr/bin"
+    cp "$qemu_bin" "$initrd_tmp/fs/usr/bin/qemu-aarch64-static"
+    chroot "$initrd_tmp/fs" /usr/bin/qemu-aarch64-static /bin/sh -n /scripts/init-bottom/overlayroot
+    chroot "$initrd_tmp/fs" /usr/bin/qemu-aarch64-static /bin/sh -c 'echo overlay | grep -q overlay'
+    busybox_rel=$(find "$initrd_tmp/fs" -name 'busybox' -print -quit)
+    chroot "$initrd_tmp/fs" /usr/bin/qemu-aarch64-static "/${busybox_rel#$initrd_tmp/fs/}" --help >/dev/null
+    rm -rf "$initrd_tmp"
+
+    df -h "$root"
+    available=$(df --output=avail -k "$root" | tail -n1)
+    [ "$available" -gt 200000 ] || { echo 'Rootfs headroom below 200 MB' >&2; exit 1; }
+}
+case "$expected_version" in
+    0.3.0|0.3.1)
+        grep -q '^ExecStartPre=-/bin/mount -o remount,rw /boot' "$root/etc/systemd/system/cp2aa-daemon.service" ;;
+    0.6.*)
+        verify_v06_common
+        ! test -e "$root/usr/share/cp2aa/cp2aa-companion.apk" ;;
+    *)
+        verify_v06_common
+        grep -q '/data/bluetooth' "$root/usr/local/sbin/cp2aa-data-init"
+        grep -q 'cp2aa-bt-init.service' "$root/etc/systemd/system/cp2aa-data.service"
+        test -x "$root/usr/local/sbin/cp2aa-wifi-band"
+        test -x "$root/usr/local/sbin/cp2aa-bt-init"
+        test -x "$root/usr/libexec/bluetooth/bluetoothd"
+        test -f "$root/etc/bluetooth/main.conf"
+        test "$(stat -c %a "$root/etc/bluetooth/main.conf")" = 644
+        grep -qx 'AutoEnable = true' "$root/etc/bluetooth/main.conf"
+        grep -q -- '--noplugin=sap,vcp,mcp,bap' "$root/etc/systemd/system/bluetooth.service.d/10-cp2aa.conf"
+        test "$(stat -c %a "$root/etc/systemd/system/bluetooth.service.d/10-cp2aa.conf")" = 644
+        test -L "$root/etc/systemd/system/multi-user.target.wants/cp2aa-bt-init.service"
+        test -L "$root/etc/systemd/system/bluetooth.target.wants/bluetooth.service" \
+            || test -L "$root/etc/systemd/system/dbus-org.bluez.service"
+        test -n "$(find "$root/lib/modules" -name 'rfcomm.ko*' -print -quit)"
+        CP2AA_WIFI_CONF=/nonexistent CP2AA_HOSTAPD_BASE_CONF="$root/etc/hostapd/wlan0.conf" \
+            "$root/usr/local/sbin/cp2aa-wifi-band" status \
+            | grep -Fx '{"band":"2.4g","channel":6,"ssid":"OPi-CP2AA"}'
+        if [ -f "$workspace/dist/cp2aa-companion.apk" ]; then
+            cmp "$workspace/dist/cp2aa-companion.apk" "$root/usr/share/cp2aa/cp2aa-companion.apk"
+            test "$(stat -c %a "$root/usr/share/cp2aa/cp2aa-companion.apk")" = 644
+        fi
+        ;;
+esac
+grep -qx 'carplay' "$verify_dir/boot/cp2aa-mode.txt"
+grep -qx 'ssid=OPi-CP2AA' "$root/etc/hostapd/wlan0.conf"
+grep -q 'overlayroot="tmpfs' "$root/etc/overlayroot.conf"
+test -s "$verify_dir/boot/overlay-user/sun50i-h616-opi-zero2-carplay-otg.dtbo"
+test -L "$root/etc/systemd/system/multi-user.target.wants/cp2aa-daemon.service"
+test -L "$root/etc/systemd/system/multi-user.target.wants/cp2aa-wifi-ap.service"
+test -n "$(find "$root/lib/modules" -name 'sprdwl_ng.ko*' -print -quit)"
+test -n "$(find "$root/lib/modules" -name 'usb_f_uac1.ko*' -print -quit)"
+test -x "$root/usr/bin/curl"
+test -x "$root/usr/bin/ping"
+qemu-aarch64-static -L "$root" "$root/usr/local/bin/cp2aa-daemon" --version | grep -Fx "cp2aa-daemon $expected_version"
+sha256sum "$root/usr/local/bin/cp2aa-daemon" "$root/usr/local/bin/cp2aa-ctl"
+echo 'PASS: image partitions, binaries, test profile, persistent-log startup, Wi-Fi/UAC1 modules and boot files'

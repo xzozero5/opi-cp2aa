@@ -1,0 +1,49 @@
+#!/bin/sh
+# /data: small journaled ext4 partition (label CP2AA_DATA) right after the root partition.
+# Created on first boot in the free space of the SD card; RootFS itself stays overlayroot/RO.
+set -eu
+LABEL=CP2AA_DATA
+mkdir -p /data
+
+dev=$(blkid -L "$LABEL" 2>/dev/null || true)
+if [ -z "$dev" ]; then
+    root=$(findmnt -no SOURCE /media/root-ro 2>/dev/null || findmnt -no SOURCE /)
+    disk=/dev/$(lsblk -no PKNAME "$root")
+    echo "cp2aa-data-init: creating $LABEL on $disk"
+    echo ',64M,L' | sfdisk --append --no-reread "$disk"
+    partprobe "$disk" 2>/dev/null || partx -u "$disk" || true
+    udevadm settle
+    part=$(lsblk -lnpo NAME "$disk" | tail -n1)
+    mkfs.ext4 -q -F -L "$LABEL" -O ^has_journal,^metadata_csum "$part" 2>/dev/null \
+        || mkfs.ext4 -q -F -L "$LABEL" "$part"
+    tune2fs -O has_journal "$part" >/dev/null
+    dev=$part
+fi
+
+mountpoint -q /data || mount -o noatime,commit=1,data=journal "$dev" /data
+mkdir -p /data/ota /data/logs
+[ -f /data/config.json ] || echo '{}' > /data/config.json
+# Seed the image's test profile only on a fresh data partition; keep later user settings.
+if [ ! -f /data/daemon.env ] && [ -f /usr/share/cp2aa/daemon.env.default ]; then
+    install -m 0644 /usr/share/cp2aa/daemon.env.default /data/daemon.env
+fi
+# Persist SSH host keys so the laptop's known_hosts stays valid with a RO rootfs.
+# Never restore 0-byte host keys (armbian-firstrun bug in older images); require -s on all key types.
+mkdir -p /data/ssh
+find /data/ssh -maxdepth 1 -name 'ssh_host_*' -size 0 -delete 2>/dev/null || true
+if [ -s /data/ssh/ssh_host_rsa_key ] && [ -s /data/ssh/ssh_host_ecdsa_key ] && [ -s /data/ssh/ssh_host_ed25519_key ]; then
+    cp -f /data/ssh/ssh_host_* /etc/ssh/
+else
+    rm -f /data/ssh/ssh_host_*
+    for f in /etc/ssh/ssh_host_*; do
+        [ -s "$f" ] && cp -f "$f" /data/ssh/ || true
+    done
+fi
+# Persist BlueZ bonding state on journaled /data when overlayroot=tmpfs keeps / ephemeral
+mkdir -p /data/bluetooth
+chmod 0700 /data/bluetooth
+if [ -d /var/lib/bluetooth ]; then
+    mountpoint -q /var/lib/bluetooth || mount --bind /data/bluetooth /var/lib/bluetooth
+fi
+# Persisted root password hash (Web UI / passwd writes /data/shadow.root)
+[ -f /data/shadow.root ] && usermod -p "$(cat /data/shadow.root)" root || true

@@ -1,0 +1,13 @@
+[Unit]
+Description=OPi-CP2AA USB-C mode (carplay | dev) from /boot/cp2aa-mode.txt
+DefaultDependencies=no
+After=sys-kernel-config.mount systemd-modules-load.service
+Before=cp2aa-daemon.service systemd-networkd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/cp2aa-usb-mode
+
+[Install]
+WantedBy=sysinit.target

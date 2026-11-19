@@ -1,0 +1,7 @@
+# The CarPlay NCM link is configured by cp2aa-daemon (carplay-target::netif); networkd keeps out.
+# Sorted at 01-* so it overrides Armbian's 10-netplan-all-eth-interfaces.network.
+[Match]
+Driver=cdc_ncm
+
+[Link]
+Unmanaged=yes

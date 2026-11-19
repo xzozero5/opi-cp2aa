@@ -1,0 +1,2 @@
+# GUARDRAIL 2: uwe5622 (sprdwl_ng) stalls SSH with power save on. Kill it the instant wlan0 appears.
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="wlan0", RUN+="/usr/sbin/iw dev wlan0 set power_save off"

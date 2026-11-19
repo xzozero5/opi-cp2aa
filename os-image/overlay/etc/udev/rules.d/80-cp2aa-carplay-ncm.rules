@@ -1,0 +1,4 @@
+# After the Apple role switch the MG3 head unit enumerates on USB0's host controllers
+# (ehci0 @ 5101000 / ohci0 @ 5101400) as CDC-NCM. Give it a stable, isolated name.
+ACTION=="add", SUBSYSTEM=="net", DRIVERS=="cdc_ncm", KERNELS=="5101000.usb", NAME="cpncm0"
+ACTION=="add", SUBSYSTEM=="net", DRIVERS=="cdc_ncm", KERNELS=="5101400.usb", NAME="cpncm0"

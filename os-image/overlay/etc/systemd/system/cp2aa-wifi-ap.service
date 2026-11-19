@@ -1,0 +1,15 @@
+[Unit]
+Description=OPi-CP2AA Always-On 5GHz Wi-Fi AP preparation (uwe5622 fixes)
+After=sys-subsystem-net-devices-wlan0.device cp2aa-data.service
+Wants=sys-subsystem-net-devices-wlan0.device
+Before=hostapd@wlan0.service dnsmasq-cp2aa@wlan0.service
+Wants=hostapd@wlan0.service dnsmasq-cp2aa@wlan0.service
+# Intentionally NOT PartOf/BindsTo cp2aa-daemon: daemon restarts never touch Wi-Fi.
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/cp2aa-wifi-ap-pre
+
+[Install]
+WantedBy=multi-user.target

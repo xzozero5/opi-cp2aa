@@ -1,0 +1,12 @@
+# Passive emergency fallback (developer laptop has no RJ45; kept for completeness)
+[Match]
+Name=eth0
+
+[Network]
+Address=192.168.77.1/24
+ConfigureWithoutCarrier=yes
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+
+[Link]
+RequiredForOnline=no

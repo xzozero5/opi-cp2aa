@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>OPi-CP2AA v0.7.0</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg:#0b111c; --card:#131d2e; --card2:#182438; --border:#24324a;
+    --ink:#f1f5f9; --mut:#94a3b8; --ok:#10b981; --warn:#f59e0b; --err:#ef4444; --acc:#3b82f6;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--ink); }
+  code, .mono, #log, #cplog { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  header { padding:14px 20px; background:#0f172a; border-bottom:1px solid var(--border); display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  header h1 { font-size:17px; margin:0; font-weight:700; letter-spacing:-.01em; }
+  .pill { padding:3px 10px; border-radius:999px; background:var(--card2); border:1px solid var(--border); color:var(--mut); font-size:12px; font-weight:600; }
+  .pill.live { color:var(--ok); border-color:rgba(16,185,129,.35); }
+  main { display:grid; grid-template-columns:1fr; gap:14px; padding:16px 20px 32px; max-width:1100px; margin:0 auto; }
+  @media (min-width:860px){ main.grid2 { grid-template-columns:1fr 1fr; } }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }
+  .card.full { grid-column:1 / -1; }
+  .card h2 { font-size:12px; margin:0 0 12px; color:var(--mut); text-transform:uppercase; letter-spacing:.08em; }
+  .kpi-grid { display:grid; grid-template-columns:repeat(2, 1fr); gap:10px; }
+  .kpi { background:var(--card2); border:1px solid var(--border); border-radius:9px; padding:10px 12px; }
+  .kpi .k { font-size:11px; color:var(--mut); text-transform:uppercase; letter-spacing:.04em; }
+  .kpi .v { font-size:15px; font-weight:600; margin-top:2px; word-break:break-word; }
+  dl { display:grid; grid-template-columns:auto 1fr; gap:5px 12px; margin:0; font-size:13px; }
+  dt { color:var(--mut); } dd { margin:0; text-align:right; font-family:ui-monospace,monospace; }
+  button { font:inherit; font-weight:600; background:var(--card2); color:var(--ink); border:1px solid var(--border); border-radius:8px; padding:7px 12px; cursor:pointer; }
+  button:hover { border-color:var(--acc); }
+  button.go { background:rgba(16,185,129,.14); border-color:var(--ok); color:#d1fae5; }
+  button.acc { background:rgba(59,130,246,.16); border-color:var(--acc); color:#dbeafe; }
+  button.warn { border-color:var(--warn); color:#fef3c7; }
+  button.active { background:rgba(59,130,246,.28); border-color:var(--acc); color:#fff; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  label { color:var(--mut); font-size:13px; }
+  input,select { font:inherit; background:#0b111c; color:var(--ink); border:1px solid var(--border); border-radius:7px; padding:5px 8px; }
+  .cast-list { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:8px; margin-top:10px; }
+  .cast-item { text-align:left; display:flex; gap:10px; align-items:center; padding:8px; border-radius:9px; background:var(--card2); border:1px solid var(--border); cursor:pointer; }
+  .cast-item:hover { border-color:var(--acc); }
+  .cast-item img { width:72px; height:42px; object-fit:cover; border-radius:6px; background:#070b12; flex-shrink:0; }
+  .cast-item .title { font-weight:600; font-size:13px; color:var(--ink); line-height:1.25; }
+  .cast-item .sub { font-size:11.5px; color:var(--mut); margin-top:2px; }
+  details.adv { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:12px 16px; grid-column:1 / -1; }
+  details.adv > summary { cursor:pointer; font-weight:600; color:var(--mut); letter-spacing:.03em; user-select:none; }
+  details.adv[open] > summary { color:var(--ink); margin-bottom:14px; }
+  .adv-grid { display:grid; grid-template-columns:1fr; gap:14px; }
+  @media (min-width:900px){ .adv-grid { grid-template-columns:420px 1fr; } }
+  #log, #cplog { height:48vh; overflow:auto; background:#070b12; border:1px solid var(--border); border-radius:8px; padding:10px; white-space:pre-wrap; word-break:break-word; font-size:12.5px; }
+  #cplog { height:28vh; margin-bottom:10px; display:none; }
+  .l { display:block; } .INFO{color:var(--ink);} .WARN{color:var(--warn);} .ERROR{color:var(--err);} .DEBUG,.TRACE{color:var(--mut);}
+  .t { color:var(--mut); font-size:12.5px; } .lvl{font-weight:600;}
+  a.btn { text-decoration:none; }
+  .alert { margin-top:10px; padding:8px 10px; border-radius:8px; background:rgba(239,68,68,.12); border:1px solid rgba(239,68,68,.35); color:#fecaca; font-size:12.5px; display:none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>OPi-CP2AA</h1>
+  <span class="pill" id="ver">v0.7.0</span>
+  <span class="pill" id="conn">connecting…</span>
+  <span class="pill" id="phase">—</span>
+  <span class="pill" id="aapill">aa: —</span>
+  <span class="pill" id="bandpill">wifi: —</span>
+  <span class="pill" id="btpill">bt: —</span>
+  <span class="pill" id="mode">—</span>
+</header>
+<main class="grid2">
+  <div class="card">
+    <h2>Live Bridge Overview</h2>
+    <div class="kpi-grid">
+      <div class="kpi"><div class="k">Head Unit Link</div><div class="v" id="k_cp">—</div></div>
+      <div class="kpi"><div class="k">Android Phone</div><div class="v" id="k_aa">—</div></div>
+      <div class="kpi"><div class="k">SoC Thermal</div><div class="v" id="k_temp">—</div></div>
+      <div class="kpi"><div class="k">Wi-Fi / Uptime</div><div class="v" id="k_wifi">—</div></div>
+    </div>
+    <div id="cp_err_box" class="alert"></div>
+    <dl id="aastatus" style="margin-top:12px"></dl>
+  </div>
+
+  <div class="card">
+    <h2>Display, Wireless AA &amp; Firmware</h2>
+    <div class="row">
+      <label>Resolution <select id="res" onchange="patchRes(this.value)"><option value="800x480">800x480 (MG3)</option><option value="1280x720">1280x720</option></select></label>
+      <label>FPS <select id="fps" onchange="patch({fps:+this.value})"><option>30</option><option>60</option></select></label>
+      <label>AA DPI <input id="dpi" type="number" style="width:70px" onchange="patch({aa_dpi:+this.value})"></label>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <input id="aaaddr" placeholder="192.168.50.x:5277 (optional)" style="flex:1;min-width:190px">
+      <button class="acc" onclick="dialAa()">Wi-Fi Connect</button>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <span class="t" id="band_lbl">Wi-Fi Band: —</span>
+      <button id="btn_24g" onclick="setWifiBand('2.4g', 6)">2.4 GHz (ch 6)</button>
+      <button id="btn_5g_149" onclick="setWifiBand('5g', 149)">5 GHz (ch 149)</button>
+      <button id="btn_5g_36" onclick="setWifiBand('5g', 36)">5 GHz (ch 36)</button>
+      <a class="btn" href="/api/companion.apk"><button class="acc" type="button">Download Companion APK</button></a>
+    </div>
+    <details style="margin-top:12px">
+      <summary class="t" style="cursor:pointer">Android Auto TLS Certificate (headunit.crt + .key)</summary>
+      <div class="row" style="margin-top:8px">
+        <label>crt <input id="aacrt" type="file"></label>
+        <label>key <input id="aakey" type="file"></label>
+        <button class="go" onclick="uploadAaCert()">Install Cert</button>
+      </div>
+    </details>
+    <hr style="border:0;border-top:1px solid var(--border);margin:14px 0">
+    <div class="row">
+      <label>OTA Firmware <input id="ota" type="file" accept="application/octet-stream"></label>
+      <button class="go" onclick="uploadOta()">Upload &amp; Restart</button>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <a class="btn" href="/api/logbundle"><button>Download .log Bundle</button></a>
+      <button onclick="exportSd()">Export Logs to SD</button>
+      <button class="warn" onclick="usbReset()">Restart Bridge</button>
+    </div>
+    <div id="msg" class="t" style="margin-top:10px"></div>
+  </div>
+
+  <div class="card full">
+    <h2>YouTube &amp; Direct Cast Controller</h2>
+    <div class="row">
+      <input id="cast_input" placeholder="YouTube URL or search query..." style="flex:1;min-width:220px" onkeydown="if(event.key==='Enter')castPlayUrl()">
+      <button class="go" onclick="castPlayUrl()">Cast URL</button>
+      <button class="acc" onclick="castSearch()">Search</button>
+      <button onclick="castCmd({cmd:'seek_rel',delta_ms:-10000})">-10s</button>
+      <button class="acc" onclick="castCmd({cmd:'play_pause'})">Play / Pause</button>
+      <button onclick="castCmd({cmd:'seek_rel',delta_ms:10000})">+10s</button>
+      <button class="warn" onclick="castCmd({cmd:'stop'})">Stop</button>
+    </div>
+    <div id="cast_meta" class="t" style="margin-top:8px">Direct Cast standby (waiting for Companion on TCP :5290)</div>
+    <div id="cast_results" class="cast-list"></div>
+  </div>
+
+  <details class="adv">
+    <summary>Advanced &amp; Protocol Diagnostics</summary>
+    <div class="adv-grid">
+      <div>
+        <div class="card">
+          <h2>Raw Telemetry &amp; USB Mode</h2>
+          <dl id="status"></dl>
+          <div class="row" style="margin-top:12px">
+            <button onclick="setMode('carplay')">CarPlay Mode</button>
+            <button onclick="setMode('dev')">Dev Gadget Mode</button>
+          </div>
+        </div>
+        <div class="card" style="margin-top:14px">
+          <h2>CarPlay Protocol Knobs (/data/carplay.conf)</h2>
+          <div class="row">
+            <label><input id="cp_auto_step" type="checkbox"> Auto-Step 4 Profiles</label>
+            <label><input id="cp_ungated" type="checkbox"> Ungated 0x4E0C..0B</label>
+            <label><input id="cp_trans_only" type="checkbox"> 0x4E0C UUID Only</label>
+            <label><input id="cp_udid24" type="checkbox"> 24-Hex UDID</label>
+            <label><input id="cp_auth_setup" type="checkbox"> MFi-SAP /auth-setup</label>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <label><input id="cp_old_scheme" type="checkbox"> USB Single-Reset (old_scheme_first)</label>
+            <label><input id="cp_ncm_ntb" type="checkbox"> NCM iPhone NTB (12288/15224)</label>
+            <label><input id="cp_ncm_defer" type="checkbox"> Defer NCM Until iAP2 Ready</label>
+            <label><input id="cp_hub_min" type="checkbox"> Minimal Hub Quirks (skip 0424:4501)</label>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <label><input id="cp_auth_first" type="checkbox"> Auth First (AIS §12→§13)</label>
+            <label><input id="cp_pwr_split" type="checkbox"> Split 0xAE01</label>
+            <label><input id="cp_dhcp" type="checkbox"> NCM DHCP Server/Client</label>
+            <label><input id="cp_sync_scr" type="checkbox"> 2-Step Screen Sync</label>
+            <label><input id="cp_defer_scr" type="checkbox"> Defer Screen Until UI</label>
+            <label><input id="cp_post_4e0e" type="checkbox"> Post-Power 0x4E0E</label>
+            <label><input id="cp_audio" type="checkbox"> MainAudio RTP</label>
+            <label><input id="cp_mic" type="checkbox"> Car Mic</label>
+            <label><input id="cp_direct" type="checkbox"> Direct Dial</label>
+          </div>
+          <div id="cp_profile_note" class="t mono" style="margin-top:10px;font-size:12px">v0.7.0 Auto-Step (schema 56, 4 profiles): P0 carlinkitFull (single-reset + NTB 12288/15224 + defer NCM post-auth + minimal quirks) · P1 singleReset+fastNcm · P2 stdReset+ncmDefer · P3 ntbIphoneOnly-control</div>
+          <div class="row" style="margin-top:10px">
+            <label>Invite wait ms <input id="cp_wait" type="number" style="width:72px"></label>
+            <label>Power mA <input id="cp_pwr" type="number" style="width:72px"></label>
+            <button class="go" onclick="saveCpCfg(true, false)">Save &amp; Restart</button>
+            <button class="warn" onclick="saveCpCfg(true, true)">Reset Auto-Step</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Live Log &amp; Protocol Captures
+          <button style="float:right;margin-left:6px" onclick="document.getElementById('log').innerHTML=''">Clear</button>
+          <button style="float:right;margin-left:6px" onclick="toggleAuxLog('/api/carplay/usbmon')">USBMON.log</button>
+          <button style="float:right" onclick="toggleAuxLog('/api/carplay/log')">CARPLAY.log</button>
+        </h2>
+        <div id="cplog"></div>
+        <div id="log"></div>
+      </div>
+    </div>
+  </details>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const fmtKeys = ["version","usb_mode","usb_role","phase","carplay_stage","carplay_error","role_switch_ms","fps","cpu_temp_c","wifi_clients","uptime_s"];
+function fmtUp(s){ s = Math.max(0, Math.floor(s||0)); const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), sec=s%60; return (h?h+'h ':'')+m+'m '+sec+'s'; }
+function fmtMs(ms){ const s=Math.max(0,Math.floor((ms||0)/1000)), h=Math.floor(s/3600), m=Math.floor((s%3600)/60), sec=String(s%60).padStart(2,'0'); return h?`${h}:${String(m).padStart(2,'0')}:${sec}`:`${m}:${sec}`; }
+function renderWifiBand(wb){
+  const b = (wb && wb.band) ? String(wb.band) : '2.4g';
+  const ch = (wb && wb.channel) ? wb.channel : (b==='5g'?149:6);
+  $('#bandpill').textContent = `wifi: ${b.toUpperCase()} ch ${ch}`;
+  $('#band_lbl').textContent = `Wi-Fi Band: ${b.toUpperCase()} (ch ${ch})`;
+  $('#btn_24g').classList.toggle('active', b==='2.4g');
+  $('#btn_5g_149').classList.toggle('active', b==='5g' && ch===149);
+  $('#btn_5g_36').classList.toggle('active', b==='5g' && ch===36);
+}
+function renderCast(c){
+  c = c || {};
+  const meta = $('#cast_meta');
+  if(!c.streaming && !c.peer){
+    meta.textContent = 'Direct Cast standby (waiting for Companion on TCP :5290)';
+  } else if(!c.streaming){
+    meta.textContent = `Companion connected (${c.peer || 'phone'}) — ready to cast`;
+  } else {
+    const playState = c.playing === false ? 'Paused' : 'Streaming';
+    meta.textContent = `${playState} (${c.mode||'cast'}) · ${c.title||'Untitled'} · ${c.channel||'—'} · ${fmtMs(c.position_ms)}/${fmtMs(c.duration_ms)} · ${c.width||0}x${c.height||0}@${c.fps||0}`;
+  }
+  const list = $('#cast_results');
+  list.innerHTML = '';
+  for(const item of (c.results || [])){
+    const vid = String(item.video_id || '');
+    const playTarget = /^https?:\/\//i.test(vid) ? vid : ('https://www.youtube.com/watch?v=' + encodeURIComponent(vid));
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cast-item';
+    btn.onclick = () => { if(vid) castCmd({cmd:'play_url', url: playTarget}); };
+    const info = document.createElement('div');
+    const title = document.createElement('div');
+    title.className = 'title';
+    title.textContent = item.title || vid || 'Video';
+    const sub = document.createElement('div');
+    sub.className = 'sub';
+    const dur = item.duration ? ` · ${item.duration}` : '';
+    sub.textContent = (item.channel || 'YouTube') + dur;
+    info.appendChild(title);
+    info.appendChild(sub);
+    btn.appendChild(info);
+    list.appendChild(btn);
+  }
+}
+async function refresh(){
+  try{
+    const t = await (await fetch('/api/status')).json();
+    $('#ver').textContent = 'v' + (t.version || '0.7.0');
+    $('#phase').textContent = t.phase;
+    $('#mode').textContent = t.usb_mode;
+    const aa = t.aa || {};
+    $('#aapill').textContent = 'aa: ' + (aa.state || '—');
+    $('#btpill').textContent = aa.bt_connected_device ? ('bt: ' + aa.bt_connected_device) : (aa.bt_ready ? 'bt: ready' : 'bt: off');
+    renderWifiBand(t.wifi_band);
+    renderCast(t.cast);
+    $('#k_cp').textContent = `${t.carplay_stage || '—'} (${t.usb_role || '—'})`;
+    $('#k_aa').textContent = aa.phone_name ? `${aa.phone_name} (${aa.state})` : (aa.state || 'waiting');
+    $('#k_temp').textContent = t.cpu_temp_c != null ? `${t.cpu_temp_c.toFixed(1)} °C` : 'n/a';
+    const wb = t.wifi_band || {};
+    $('#k_wifi').textContent = `${(wb.band||'2.4g').toUpperCase()} ch${wb.channel||6} · ${t.wifi_clients ?? 0} cli · ${fmtUp(t.uptime_s)}`;
+    const errBox = $('#cp_err_box');
+    if (t.carplay_error) { errBox.style.display = 'block'; errBox.textContent = 'CarPlay notice: ' + t.carplay_error; }
+    else { errBox.style.display = 'none'; }
+    const dl = fmtKeys.map(k=>`<dt>${k}</dt><dd>${escapeHtml(String(t[k]??'—'))}</dd>`).join('')
+      + `<dt>ring</dt><dd>${t.ring.depth} / ok ${t.ring.delivered} / drop ${t.ring.dropped}</dd>`;
+    $('#status').innerHTML = dl;
+    $('#aastatus').innerHTML = [
+      ['TLS Cert', aa.cert_installed ? 'installed ✓' : 'missing (!)' ],
+      ['Transport', aa.transport || 'USB-A / Wireless :5288'],
+      ['Bluetooth / Wireless', `${aa.bt_connected_device || (aa.bt_ready ? 'ready' : 'off')} (${aa.wireless_stage || 'idle'})`],
+      ['Video / Audio / Mic', `${aa.frames_forwarded ?? 0} / ${aa.audio_chunks_forwarded ?? 0} / ${aa.mic_chunks_forwarded ?? 0}`],
+      ['Last AA Error', aa.last_error || 'none']
+    ].map(([k,v])=>`<dt>${k}</dt><dd>${escapeHtml(String(v??'—'))}</dd>`).join('');
+  }catch(e){}
+}
+async function loadCfg(){
+  try{
+    const c = await (await fetch('/api/config')).json();
+    $('#fps').value=c.fps; $('#dpi').value=c.aa_dpi;
+    $('#res').value = (c.screen_w>=1280)?'1280x720':'800x480';
+  }catch(e){}
+  try{
+    const cp = await (await fetch('/api/carplay/config')).json();
+    $('#cp_auto_step').checked = cp.auto_step !== false;
+    $('#cp_ungated').checked = cp.ungated_identity !== false;
+    $('#cp_trans_only').checked = !!cp.transport_only_identity;
+    $('#cp_udid24').checked = !!cp.udid_24;
+    $('#cp_auth_setup').checked = !!cp.auth_setup;
+    $('#cp_old_scheme').checked = cp.usb_old_scheme_first !== false;
+    $('#cp_ncm_ntb').checked = cp.ncm_ntb_iphone !== false;
+    $('#cp_ncm_defer').checked = cp.ncm_defer_until_auth !== false;
+    $('#cp_hub_min').checked = cp.hub_quirks_minimal !== false;
+    $('#cp_auth_first').checked = cp.auth_first !== false;
+    $('#cp_pwr_split').checked = !!cp.power_split;
+    $('#cp_dhcp').checked = !!cp.dhcp;
+    $('#cp_sync_scr').checked = !!cp.force_screen_sync;
+    $('#cp_defer_scr').checked = !!cp.defer_screen_until_ui;
+    $('#cp_post_4e0e').checked = !!cp.post_power_4e0e;
+    $('#cp_audio').checked = !!cp.audio;
+    $('#cp_mic').checked = cp.mic !== false;
+    $('#cp_direct').checked = !!cp.dial_direct;
+    $('#cp_wait').value = cp.wait_invite_ms ?? 0;
+    $('#cp_pwr').value = cp.power_ma ?? 1000;
+  }catch(e){}
+  await loadAutoStep();
+  await loadWifiAndCast();
+}
+async function loadWifiAndCast(){
+  try{ renderWifiBand(await (await fetch('/api/wifi/band')).json()); }catch(e){}
+  try{ renderCast(await (await fetch('/api/cast/status')).json()); }catch(e){}
+}
+async function loadAutoStep(){
+  try{
+    const a = await (await fetch('/api/carplay/autostep')).json();
+    const state = a.locked ? 'LOCKED' : (a.in_flight ? 'in-flight' : 'idle');
+    const list = (a.profiles || []).map(p => `P${p.index} ${p.name}`).join(' · ');
+    $('#cp_profile_note').textContent = `v${a.version || '0.7.0'} schema=${a.schema} · active P${a.profile} (${a.profile_name}) [${state}]` + (list ? ` · ${list}` : '');
+  }catch(e){}
+}
+async function saveCpCfg(restart, resetAuto){
+  const body = {
+    auto_step: $('#cp_auto_step').checked,
+    ungated_identity: $('#cp_ungated').checked,
+    transport_only_identity: $('#cp_trans_only').checked,
+    udid_24: $('#cp_udid24').checked,
+    auth_setup: $('#cp_auth_setup').checked,
+    usb_old_scheme_first: $('#cp_old_scheme').checked,
+    ncm_ntb_iphone: $('#cp_ncm_ntb').checked,
+    ncm_defer_until_auth: $('#cp_ncm_defer').checked,
+    hub_quirks_minimal: $('#cp_hub_min').checked,
+    auth_first: $('#cp_auth_first').checked,
+    power_split: $('#cp_pwr_split').checked,
+    dhcp: $('#cp_dhcp').checked,
+    force_screen_sync: $('#cp_sync_scr').checked,
+    defer_screen_until_ui: $('#cp_defer_scr').checked,
+    post_power_4e0e: $('#cp_post_4e0e').checked,
+    audio: $('#cp_audio').checked,
+    mic: $('#cp_mic').checked,
+    dial_direct: $('#cp_direct').checked,
+    wait_invite_ms: +$('#cp_wait').value,
+    power_ma: +$('#cp_pwr').value,
+    reset_auto_step: !!resetAuto,
+    restart: !!restart
+  };
+  const r = await fetch('/api/carplay/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+  msg(r.ok ? 'saved /data/carplay.conf' + (resetAuto?' (auto-step reset)':'') + (restart?' (restarting…)':'') : ('error: '+await r.text()));
+  if(r.ok) loadAutoStep();
+}
+let lastAuxUrl = '';
+async function toggleAuxLog(url){
+  const el = $('#cplog');
+  if(el.style.display === 'block' && lastAuxUrl === url){ el.style.display = 'none'; return; }
+  lastAuxUrl = url;
+  el.style.display = 'block';
+  el.textContent = 'Loading ' + url + '…';
+  try { el.textContent = await (await fetch(url)).text(); el.scrollTop = el.scrollHeight; } catch(e){ el.textContent = String(e); }
+}
+async function patch(obj){ const r = await fetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(obj)});
+  msg(r.ok?'saved':('config error: '+await r.text())); }
+function patchRes(v){ const [w,h]=v.split('x').map(Number); patch({screen_w:w,screen_h:h}); }
+async function uploadAaCert(){
+  const c=$('#aacrt').files[0], k=$('#aakey').files[0];
+  if(!c||!k){msg('pick both headunit.crt and headunit.key');return;}
+  const fd=new FormData(); fd.append('crt',c); fd.append('key',k);
+  const r=await fetch('/api/aa/cert',{method:'POST',body:fd}); msg(await r.text()); refresh();
+}
+async function dialAa(){
+  const addr=$('#aaaddr').value.trim();
+  const r=await fetch('/api/aa/connect',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({addr})});
+  msg(await r.text());
+}
+async function setWifiBand(band, channel){
+  msg(`Switching Wi-Fi band to ${band.toUpperCase()} ch ${channel}…`);
+  try{
+    const r=await fetch('/api/wifi/band',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({band,channel})});
+    if(r.ok){
+      const wb=await r.json();
+      renderWifiBand(wb);
+      msg(`Wi-Fi band switched to ${(wb.band||band).toUpperCase()} (ch ${wb.channel||channel})`);
+    } else {
+      msg('wifi band error: '+await r.text());
+    }
+  }catch(e){ msg('wifi band error: '+e); }
+}
+async function castCmd(cmd){
+  try{
+    const r=await fetch('/api/cast/control',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(cmd)});
+    if(r.ok){ renderCast(await r.json()); }
+    else { msg('cast: '+await r.text()); }
+  }catch(e){ msg('cast error: '+e); }
+}
+function castPlayUrl(){
+  const v = $('#cast_input').value.trim();
+  if(!v){ msg('enter YouTube URL or search query'); return; }
+  if(/^https?:\/\//i.test(v) || v.includes('youtu')){ castCmd({cmd:'play_url', url:v}); }
+  else { castCmd({cmd:'search', query:v}); }
+}
+function castSearch(){
+  const v = $('#cast_input').value.trim();
+  if(!v){ msg('enter YouTube search query'); return; }
+  castCmd({cmd:'search', query:v});
+}
+async function usbReset(){ msg(await (await fetch('/api/usb/reset',{method:'POST'})).text()); }
+async function exportSd(){ msg('Exporting logs… Keep power connected.'); msg(await (await fetch('/api/logs/export-sd',{method:'POST'})).text()); }
+async function setMode(m){ const r=await fetch('/api/usb/mode',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({mode:m})}); msg(await r.text()); }
+async function uploadOta(){
+  const f=$('#ota').files[0]; if(!f){msg('pick cp2aa-daemon binary first');return;}
+  const fd=new FormData(); fd.append('bin',f);
+  msg('uploading '+f.name+'…');
+  const r=await fetch('/api/ota',{method:'POST',body:fd});
+  msg(await r.text());
+  setTimeout(()=>{ loadCfg(); refresh(); }, 2500);
+}
+function msg(s){ $('#msg').textContent = s; }
+function addLine(o){
+  const log=$('#log'); const atBottom = log.scrollHeight-log.scrollTop-log.clientHeight < 40;
+  const el=document.createElement('span'); el.className='l';
+  const ts=new Date(o.ts_ms).toLocaleTimeString();
+  el.innerHTML=`<span class="t">${ts}</span> <span class="lvl ${o.level}">${o.level}</span> <span class="t">${o.target}</span> ${escapeHtml(o.message)}`;
+  log.appendChild(el);
+  while(log.childElementCount>2000) log.removeChild(log.firstChild);
+  if(atBottom) log.scrollTop=log.scrollHeight;
+}
+function escapeHtml(s){ return (s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function connect(){
+  const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/api/logs/ws');
+  ws.onopen=()=>{ $('#conn').textContent='live'; $('#conn').classList.add('live'); };
+  ws.onclose=()=>{ $('#conn').textContent='reconnecting…'; $('#conn').classList.remove('live'); setTimeout(connect,1500); };
+  ws.onmessage=e=>{ try{ const o=JSON.parse(e.data); if(o.message!==undefined) addLine(o); }catch(_){} };
+}
+refresh(); loadCfg(); connect(); setInterval(refresh,1000);
+</script>
+</body>
+</html>

@@ -1,0 +1,29 @@
+#!/bin/sh
+# Prepare wlan0 for hostapd: unblock, disable power save (uwe5622 SSH stall fix), merge overrides.
+set -eu
+WIFI_CONF=${CP2AA_WIFI_CONF:-/data/wifi.conf}
+BASE_CONF=${CP2AA_HOSTAPD_BASE_CONF:-/etc/hostapd/wlan0.conf}
+OUT_CONF=${CP2AA_HOSTAPD_OUT_CONF:-/run/cp2aa/hostapd-wlan0.conf}
+
+if [ "${CP2AA_MOCK:-0}" != "1" ]; then
+    rfkill unblock wifi 2>/dev/null || true
+    i=0
+    while [ ! -e /sys/class/net/wlan0 ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+    iw dev wlan0 set power_save off 2>/dev/null || true
+    ip link set wlan0 up 2>/dev/null || true
+fi
+mkdir -p "$(dirname "$OUT_CONF")"
+cp "$BASE_CONF" "$OUT_CONF"
+if [ -f "$WIFI_CONF" ]; then
+    # /data/wifi.conf: key=value lines (2.4 GHz or 5 GHz VHT AP overrides)
+    tr -d '\r' < "$WIFI_CONF" | while IFS='=' read -r k v; do
+        case "$k" in
+            wpa_passphrase|channel|country_code|ssid|hw_mode|ieee80211n|ieee80211ac|wmm_enabled|ht_capab|vht_capab|vht_oper_chwidth|vht_oper_centr_freq_seg0_idx)
+                sed -i "/^$k=/d" "$OUT_CONF"
+                printf '%s=%s\n' "$k" "$v" >> "$OUT_CONF" ;;
+        esac
+    done
+fi
+if grep -qx 'hw_mode=g' "$OUT_CONF"; then
+    sed -i '/^ieee80211ac=/d; /^vht_/d' "$OUT_CONF"
+fi

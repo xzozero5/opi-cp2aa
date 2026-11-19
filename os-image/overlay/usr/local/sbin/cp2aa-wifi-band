@@ -1,0 +1,123 @@
+#!/bin/sh
+# Manage OPi-CP2AA Wi-Fi AP band (2.4 GHz ch 6 / 5 GHz TH non-DFS ch 149 or 36).
+set -eu
+
+WIFI_CONF=${CP2AA_WIFI_CONF:-/data/wifi.conf}
+BASE_CONF=${CP2AA_HOSTAPD_BASE_CONF:-/etc/hostapd/wlan0.conf}
+AP_PRE=${CP2AA_WIFI_AP_PRE:-/usr/local/sbin/cp2aa-wifi-ap-pre}
+
+get_val() {
+    key=$1
+    default=$2
+    val=$default
+    for f in "$BASE_CONF" "$WIFI_CONF"; do
+        [ -f "$f" ] || continue
+        line=$(tr -d '\r' < "$f" | sed -n "s/^${key}=//p" | tail -n1)
+        if [ -n "$line" ]; then
+            val=$line
+        fi
+    done
+    printf '%s' "$val"
+}
+
+json_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+print_status() {
+    hw_mode=$(get_val hw_mode g)
+    channel=$(get_val channel 6)
+    ssid=$(get_val ssid OPi-CP2AA)
+    case "$channel" in
+        ''|*[!0-9]*) channel=6 ;;
+    esac
+    if [ "$hw_mode" = "a" ] || [ "$channel" -ge 36 ]; then
+        band="5g"
+    else
+        band="2.4g"
+    fi
+    printf '{"band":"%s","channel":%s,"ssid":"%s"}\n' \
+        "$band" "$channel" "$(json_escape "$ssid")"
+}
+
+usage() {
+    echo "Usage: $0 {status|set {2.4g|5g [149|36]}}" >&2
+    exit 2
+}
+
+cmd=${1:-status}
+case "$cmd" in
+    status)
+        [ $# -le 1 ] || usage
+        print_status
+        ;;
+    set)
+        [ $# -ge 2 ] && [ $# -le 3 ] || usage
+        band=$2
+        ch=${3:-}
+        case "$band" in
+            2.4g|2.4G|2g)
+                case "${ch:-6}" in
+                    1|6|11) target_ch=${ch:-6} ;;
+                    *) echo "Unsupported 2.4 GHz channel: $ch (use 1, 6, or 11)" >&2; exit 2 ;;
+                esac
+                target_mode=g
+                ;;
+            5g|5G)
+                case "${ch:-149}" in
+                    149|36) target_ch=${ch:-149} ;;
+                    *) echo "Unsupported 5 GHz channel: $ch (use non-DFS TH channel 149 or 36)" >&2; exit 2 ;;
+                esac
+                target_mode=a
+                ;;
+            *)
+                usage
+                ;;
+        esac
+
+        mkdir -p "$(dirname "$WIFI_CONF")"
+        tmp="${WIFI_CONF}.tmp.$$"
+        : > "$tmp"
+        if [ -f "$WIFI_CONF" ]; then
+            tr -d '\r' < "$WIFI_CONF" | while IFS= read -r line || [ -n "$line" ]; do
+                case "$line" in
+                    ''|\#*)
+                        printf '%s\n' "$line" >> "$tmp"
+                        ;;
+                    *=*)
+                        k=${line%%=*}
+                        case "$k" in
+                            country_code|hw_mode|channel|ieee80211n|ieee80211ac|wmm_enabled|ht_capab|vht_capab|vht_oper_chwidth|vht_oper_centr_freq_seg0_idx) ;;
+                            *) printf '%s\n' "$line" >> "$tmp" ;;
+                        esac
+                        ;;
+                esac
+            done
+        fi
+
+        cur_cc=$(get_val country_code TH)
+        {
+            printf 'country_code=%s\n' "$cur_cc"
+            printf 'hw_mode=%s\n' "$target_mode"
+            printf 'channel=%s\n' "$target_ch"
+            printf 'ieee80211n=1\n'
+            printf 'wmm_enabled=1\n'
+            if [ "$target_mode" = "a" ]; then
+                printf 'ieee80211ac=1\n'
+                printf 'vht_oper_chwidth=0\n'
+            fi
+        } >> "$tmp"
+        mv "$tmp" "$WIFI_CONF"
+
+        if [ -x "$AP_PRE" ]; then
+            "$AP_PRE"
+        fi
+        if [ "${CP2AA_SKIP_SYSTEMCTL:-0}" != "1" ] && [ -d /run/systemd/system ]; then
+            systemctl restart hostapd@wlan0.service
+        fi
+        print_status
+        ;;
+    *)
+        usage
+        ;;
+esac

@@ -1,0 +1,26 @@
+[package]
+name = "carplay-target"
+description = "Wired CarPlay target: USB gadget + role switch, iAP2, NCM isolation, AirPlay H.264 packetizer, 800x480 test pattern"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+plist.workspace = true
+libc.workspace = true
+rusb.workspace = true
+mdns-sd.workspace = true
+aes = "0.8"
+ctr = "0.9"
+sha2 = "0.10"
+ring = "0.17"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
