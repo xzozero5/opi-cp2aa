@@ -1,8 +1,9 @@
 #!/bin/sh
-# Ensure Bluetooth RFCOMM and HCI state are ready before bluetoothd / AA RFCOMM start.
+# Ensure Bluetooth RFCOMM, BNEP (PAN tethering) and HCI state are ready before bluetoothd starts.
 set -eu
 rfkill unblock bluetooth 2>/dev/null || true
 modprobe rfcomm 2>/dev/null || true
+modprobe bnep 2>/dev/null || true
 if [ -d /sys/class/bluetooth/hci0 ]; then
     hciconfig hci0 up piscan 2>/dev/null || true
     btmgmt --index 0 power on 2>/dev/null || true

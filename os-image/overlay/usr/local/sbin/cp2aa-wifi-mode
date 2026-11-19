@@ -1,0 +1,293 @@
+#!/bin/sh
+# Manage OPi-CP2AA Wi-Fi role (Always-On AP vs Hotspot STA Client) and report connectivity status.
+set -eu
+
+SYS_NET=${CP2AA_SYS_NET:-/sys/class/net}
+RUN_DIR=${CP2AA_RUN_DIR:-/run/cp2aa}
+WPA_PID_FILE=${CP2AA_WPA_PID_FILE:-$RUN_DIR/wpa_supplicant-wlan0.pid}
+NET_RUN_DIR=${CP2AA_NET_RUN_DIR:-/run/systemd/network}
+STA_NETWORK_FILE=${CP2AA_STA_NETWORK_FILE:-$NET_RUN_DIR/05-wlan0-sta.network}
+WIFI_MODE_FILE=${CP2AA_WIFI_MODE_FILE:-/data/wifi_mode}
+WIFI_CLIENT_CONF=${CP2AA_WIFI_CLIENT_CONF:-/data/wifi_client.conf}
+WIFI_CONF=${CP2AA_WIFI_CONF:-/data/wifi.conf}
+HOSTAPD_BASE_CONF=${CP2AA_HOSTAPD_BASE_CONF:-/etc/hostapd/wlan0.conf}
+PROC_ROUTE=${CP2AA_PROC_ROUTE:-/proc/net/route}
+
+json_escape() {
+    printf '%s\n' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+escape_wpa() {
+    printf '%s\n' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+has_cntrl() {
+    sentinel="${1}x"
+    cleaned=$(printf '%s' "$sentinel" | LC_ALL=C tr -d '\001-\037\177')
+    [ "$cleaned" != "$sentinel" ]
+}
+
+get_ap_ssid() {
+    val=OPi-CP2AA
+    for f in "$HOSTAPD_BASE_CONF" "$WIFI_CONF"; do
+        [ -f "$f" ] || continue
+        line=$(tr -d '\r' < "$f" | sed -n 's/^ssid=//p' | tail -n1)
+        if [ -n "$line" ]; then
+            val=$line
+        fi
+    done
+    printf '%s' "$val"
+}
+
+get_sta_ssid() {
+    if [ "${CP2AA_MOCK:-0}" != "1" ] && command -v iw >/dev/null 2>&1 && [ -d "$SYS_NET/wlan0" ]; then
+        live=$(iw dev wlan0 link 2>/dev/null | sed -n 's/^[[:space:]]*SSID: //p' | head -n1 || true)
+        if [ -n "$live" ]; then
+            printf '%s' "$live"
+            return 0
+        fi
+    fi
+    if [ -f "$WIFI_CLIENT_CONF" ]; then
+        awk '/^[[:space:]]*ssid="/ {
+            v = substr($0, index($0, "=\"") + 2)
+            sub(/"[[:space:]]*$/, "", v)
+            out = ""
+            n = length(v)
+            for (i = 1; i <= n; i++) {
+                c = substr(v, i, 1)
+                if (c == "\\" && i < n) {
+                    i++
+                    out = out substr(v, i, 1)
+                } else {
+                    out = out c
+                }
+            }
+            print out
+            exit
+        }' "$WIFI_CLIENT_CONF"
+    fi
+}
+
+is_wpa_running() {
+    [ -s "$WPA_PID_FILE" ] || return 1
+    pid=$(tr -dc '0-9' < "$WPA_PID_FILE" 2>/dev/null || true)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+detect_mode() {
+    if is_wpa_running || [ -f "$STA_NETWORK_FILE" ]; then
+        printf 'hotspot'
+    elif [ "${CP2AA_MOCK:-0}" = "1" ] && [ -f "$WIFI_MODE_FILE" ] \
+        && [ "$(tr -d '\r\n' < "$WIFI_MODE_FILE" 2>/dev/null)" = "hotspot" ]; then
+        printf 'hotspot'
+    else
+        printf 'ap'
+    fi
+}
+
+iface_ipv4() {
+    iface=$1
+    [ -d "$SYS_NET/$iface" ] || return 0
+    if [ "${CP2AA_MOCK:-0}" = "1" ] && [ -f "$SYS_NET/$iface/mock_ipv4" ]; then
+        tr -d '\r\n' < "$SYS_NET/$iface/mock_ipv4" 2>/dev/null || true
+        return 0
+    fi
+    ip -4 -o addr show dev "$iface" scope global 2>/dev/null \
+        | awk '{print $4}' | cut -d/ -f1 | head -n1 || true
+}
+
+find_bnep_iface() {
+    if [ -d "$SYS_NET/bnep0" ]; then
+        printf 'bnep0'
+        return 0
+    fi
+    for d in "$SYS_NET"/bnep*; do
+        [ -d "$d" ] || continue
+        printf '%s' "${d##*/}"
+        return 0
+    done
+}
+
+detect_route_dev() {
+    rdev=""
+    if [ -r "$PROC_ROUTE" ]; then
+        rdev=$(awk 'NR > 1 && $2 == "00000000" && $8 == "00000000" {
+            m = $7 + 0
+            if (!found || m < best_m) { best_m = m; best_dev = $1; found = 1 }
+        } END { if (found) print best_dev }' "$PROC_ROUTE" 2>/dev/null || true)
+    fi
+    if [ -z "$rdev" ] && [ "${CP2AA_MOCK:-0}" != "1" ]; then
+        rdev=$(ip -6 route show default 2>/dev/null \
+            | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1 || true)
+    fi
+    printf '%s' "$rdev"
+}
+
+print_status() {
+    mode=$(detect_mode)
+    if [ "$mode" = "hotspot" ]; then
+        ssid=$(get_sta_ssid || true)
+    else
+        ssid=$(get_ap_ssid || true)
+    fi
+    ip=$(iface_ipv4 wlan0 || true)
+
+    bnep_up=false
+    bnep_ip=""
+    bnep_dev=$(find_bnep_iface || true)
+    if [ -n "$bnep_dev" ]; then
+        bnep_ip=$(iface_ipv4 "$bnep_dev" || true)
+        oper=$(tr -d '\r\n' < "$SYS_NET/$bnep_dev/operstate" 2>/dev/null || true)
+        carrier=$(tr -d '\r\n' < "$SYS_NET/$bnep_dev/carrier" 2>/dev/null || true)
+        if [ "$oper" = "up" ] || [ "$carrier" = "1" ] || { [ -n "$bnep_ip" ] && [ "$oper" != "down" ]; }; then
+            bnep_up=true
+        fi
+    fi
+
+    route_dev=$(detect_route_dev || true)
+    if [ -n "$route_dev" ]; then
+        online=true
+    else
+        online=false
+    fi
+
+    printf '{"mode":"%s","ssid":"%s","ip":"%s","bnep_up":%s,"bnep_ip":"%s","online":%s,"route_dev":"%s"}\n' \
+        "$mode" "$(json_escape "$ssid")" "$(json_escape "$ip")" \
+        "$bnep_up" "$(json_escape "$bnep_ip")" \
+        "$online" "$(json_escape "$route_dev")"
+}
+
+stop_wpa_supplicant() {
+    if [ -f "$WPA_PID_FILE" ]; then
+        pid=$(tr -dc '0-9' < "$WPA_PID_FILE" 2>/dev/null || true)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill -TERM "$pid" 2>/dev/null || true
+            i=0
+            while [ "$i" -lt 20 ] && kill -0 "$pid" 2>/dev/null; do
+                sleep 0.1
+                i=$((i + 1))
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+                kill -KILL "$pid" 2>/dev/null || true
+            fi
+        fi
+        rm -f "$WPA_PID_FILE"
+    fi
+}
+
+usage() {
+    echo "Usage: $0 {status|set-ap|set-hotspot <ssid> [psk]}" >&2
+    exit 2
+}
+
+cmd=${1:-status}
+case "$cmd" in
+    status)
+        [ $# -le 1 ] || usage
+        print_status
+        ;;
+    set-ap)
+        [ $# -eq 1 ] || usage
+        stop_wpa_supplicant
+        rm -f "$STA_NETWORK_FILE" "$WIFI_MODE_FILE"
+        if [ "${CP2AA_MOCK:-0}" != "1" ]; then
+            ip addr flush dev wlan0 2>/dev/null || true
+            networkctl reload 2>/dev/null || true
+            networkctl reconfigure wlan0 2>/dev/null || true
+            systemctl restart cp2aa-wifi-ap.service hostapd@wlan0.service dnsmasq-cp2aa@wlan0.service
+        fi
+        print_status
+        ;;
+    set-hotspot)
+        [ $# -ge 2 ] && [ $# -le 3 ] || usage
+        ssid=$2
+        psk=${3:-}
+
+        if has_cntrl "$ssid"; then
+            echo "Invalid SSID: control characters are not allowed" >&2
+            exit 2
+        fi
+        if has_cntrl "$psk"; then
+            echo "Invalid PSK: control characters are not allowed" >&2
+            exit 2
+        fi
+
+        ssid_bytes=$(printf '%s' "$ssid" | LC_ALL=C wc -c | tr -d '[:space:]')
+        if [ "$ssid_bytes" -lt 1 ] || [ "$ssid_bytes" -gt 32 ]; then
+            echo "Invalid SSID length ($ssid_bytes bytes; expected 1..32)" >&2
+            exit 2
+        fi
+
+        psk_bytes=$(printf '%s' "$psk" | LC_ALL=C wc -c | tr -d '[:space:]')
+        if [ "$psk_bytes" -ne 0 ] && { [ "$psk_bytes" -lt 8 ] || [ "$psk_bytes" -gt 63 ]; }; then
+            echo "Invalid PSK length ($psk_bytes bytes; expected 0 or 8..63)" >&2
+            exit 2
+        fi
+
+        mkdir -p "$(dirname "$WIFI_CLIENT_CONF")"
+        tmp_conf="${WIFI_CLIENT_CONF}.tmp.$$"
+        (
+            umask 077
+            {
+                echo "ctrl_interface=/run/wpa_supplicant"
+                echo "update_config=0"
+                echo "country=TH"
+                echo ""
+                echo "network={"
+                printf '    ssid="%s"\n' "$(escape_wpa "$ssid")"
+                if [ "$psk_bytes" -eq 0 ]; then
+                    echo "    key_mgmt=NONE"
+                else
+                    printf '    psk="%s"\n' "$(escape_wpa "$psk")"
+                fi
+                echo "    scan_ssid=1"
+                echo "}"
+            } > "$tmp_conf"
+            chmod 0600 "$tmp_conf"
+        )
+        mv "$tmp_conf" "$WIFI_CLIENT_CONF"
+
+        stop_wpa_supplicant
+        if [ "${CP2AA_MOCK:-0}" != "1" ]; then
+            systemctl stop hostapd@wlan0.service dnsmasq-cp2aa@wlan0.service 2>/dev/null || true
+            ip addr flush dev wlan0 2>/dev/null || true
+            rfkill unblock wifi 2>/dev/null || true
+            iw dev wlan0 set power_save off 2>/dev/null || true
+            ip link set wlan0 up 2>/dev/null || true
+        fi
+
+        mkdir -p "$NET_RUN_DIR"
+        tmp_net="${STA_NETWORK_FILE}.tmp.$$"
+        cat > "$tmp_net" <<'EOF'
+[Match]
+Name=wlan0
+
+[Network]
+DHCP=yes
+
+[DHCPv4]
+UseDNS=yes
+UseRoutes=yes
+RouteMetric=100
+
+[Link]
+RequiredForOnline=no
+EOF
+        chmod 0644 "$tmp_net"
+        mv "$tmp_net" "$STA_NETWORK_FILE"
+
+        mkdir -p "$(dirname "$WIFI_MODE_FILE")"
+        printf 'hotspot\n' > "$WIFI_MODE_FILE"
+
+        mkdir -p "$RUN_DIR"
+        if [ "${CP2AA_MOCK:-0}" != "1" ]; then
+            networkctl reload 2>/dev/null || true
+            networkctl reconfigure wlan0 2>/dev/null || true
+            wpa_supplicant -B -i wlan0 -c "$WIFI_CLIENT_CONF" -P "$WPA_PID_FILE"
+        fi
+        print_status
+        ;;
+    *)
+        usage
+        ;;
+esac

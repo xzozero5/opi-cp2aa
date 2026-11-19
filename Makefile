@@ -7,7 +7,6 @@ BOARD_USER  ?= root
 SSH_OPTS    ?= -o IPQoS=0x00 -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new
 CROSS_IMAGE ?= opi-cp2aa-cross:latest
 IMAGE_BUILDER ?= opi-cp2aa-armbian:latest
-ANDROID_IMAGE ?= opi-cp2aa-android:latest
 
 DOCKER_RUN = docker run --rm -t \
 	-v "$(CURDIR)":/work -w /work \
@@ -17,7 +16,7 @@ DOCKER_RUN = docker run --rm -t \
 
 BIN_DIR = target/$(TARGET)/release
 
-.PHONY: all cross-image android-image build-daemon build-companion test check lint fmt build-image deploy-ota ssh logs clean
+.PHONY: all cross-image build-daemon test check lint fmt build-image deploy-ota ssh logs clean
 
 all: check test build-daemon
 
@@ -41,23 +40,6 @@ build-daemon: cross-image
 	$(DOCKER_RUN) sh -c "cargo zigbuild --release --target $(TARGET).2.36 -p cp2aa-daemon && \
 		mkdir -p dist && cp $(BIN_DIR)/cp2aa-daemon $(BIN_DIR)/cp2aa-ctl dist/"
 	@ls -l dist/
-
-android-image:
-	docker build -t $(ANDROID_IMAGE) -f docker/Dockerfile.android docker
-
-## Build the Android Companion APK into dist/cp2aa-companion.apk inside docker/Dockerfile.android
-build-companion: android-image
-	docker run --rm -t -v "$(CURDIR)":/work -w /work/android-companion \
-		-v opi-cp2aa-gradle-cache:/root/.gradle $(ANDROID_IMAGE) bash -c '\
-		set -e; mkdir -p /work/dist; \
-		if [ -f release.keystore ]; then \
-			gradle --no-daemon testReleaseUnitTest assembleRelease && \
-			cp app/build/outputs/apk/release/app-release.apk /work/dist/cp2aa-companion.apk; \
-		else \
-			gradle --no-daemon testDebugUnitTest assembleDebug && \
-			cp app/build/outputs/apk/debug/app-debug.apk /work/dist/cp2aa-companion.apk; \
-		fi'
-	@ls -lh dist/cp2aa-companion.apk
 
 ## Full Armbian SD-card image (bookworm minimal, current 6.12 sunxi64) with our overlay + daemon baked in
 build-image: build-daemon
@@ -86,5 +68,5 @@ logs:
 
 clean:
 	docker volume rm -f opi-cp2aa-target
-	rm -f dist/cp2aa-daemon dist/cp2aa-daemon-v0.7.* dist/cp2aa-ctl dist/cp2aa-ctl-* \
-		dist/OPi-CP2AA-v0.7.* dist/cp2aa-companion.apk dist/rom-*.log
+	rm -f dist/cp2aa-daemon dist/cp2aa-daemon-v0.8.* dist/cp2aa-ctl dist/cp2aa-ctl-v0.8.* \
+		dist/OPi-CP2AA-v0.8.* dist/rom-*.log

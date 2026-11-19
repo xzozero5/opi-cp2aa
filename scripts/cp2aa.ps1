@@ -4,7 +4,6 @@
     ./scripts/cp2aa.ps1 check
     ./scripts/cp2aa.ps1 test
     ./scripts/cp2aa.ps1 build-daemon
-    ./scripts/cp2aa.ps1 build-companion
     ./scripts/cp2aa.ps1 fetch-aa-cert            # Download & verify AA TLS cert while online
     ./scripts/cp2aa.ps1 setup-aa-cert            # Upload AA TLS cert to board (192.168.50.1)
     ./scripts/cp2aa.ps1 deploy-ota               # Build & push daemon (+ AA cert if fetched)
@@ -12,7 +11,7 @@
     ./scripts/cp2aa.ps1 logs
 #>
 param(
-    [Parameter(Position = 0)][ValidateSet('cross-image', 'check', 'test', 'lint', 'build-daemon', 'build-companion', 'fetch-aa-cert', 'setup-aa-cert', 'deploy-ota', 'car-test', 'export-logs', 'ssh', 'logs')]
+    [Parameter(Position = 0)][ValidateSet('cross-image', 'check', 'test', 'lint', 'build-daemon', 'fetch-aa-cert', 'setup-aa-cert', 'deploy-ota', 'car-test', 'export-logs', 'ssh', 'logs')]
     [string]$Target = 'check',
     [string]$BoardIp = '192.168.50.1',
     [string]$BoardUser = 'root'
@@ -20,7 +19,6 @@ param(
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 $CrossImage = 'opi-cp2aa-cross:latest'
-$AndroidImage = 'opi-cp2aa-android:latest'
 $Rust = 'aarch64-unknown-linux-gnu'
 $SshOpts = @('-o', 'IPQoS=0x00', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=accept-new')
 $CertDir = Join-Path $Root 'dist/aa-cert'
@@ -38,22 +36,6 @@ function Build-CrossImage { docker build -t $CrossImage -f "$Root/docker/Dockerf
 function Build-Daemon {
     Build-CrossImage
     Invoke-Cross "cargo zigbuild --release --target $Rust.2.36 -p cp2aa-daemon && mkdir -p dist && cp target/$Rust/release/cp2aa-daemon target/$Rust/release/cp2aa-ctl dist/"
-}
-function Build-Companion {
-    docker build -t $AndroidImage -f "$Root/docker/Dockerfile.android" "$Root/docker"
-    if ($LASTEXITCODE) { throw 'android docker build failed' }
-    $gradleCmd = @'
-set -e
-mkdir -p /work/dist
-if [ -f release.keystore ]; then
-    gradle --no-daemon testReleaseUnitTest assembleRelease && cp app/build/outputs/apk/release/app-release.apk /work/dist/cp2aa-companion.apk
-else
-    gradle --no-daemon testDebugUnitTest assembleDebug && cp app/build/outputs/apk/debug/app-debug.apk /work/dist/cp2aa-companion.apk
-fi
-'@ -replace "`r", ''
-    docker run --rm -t -v "${Root}:/work" -w /work/android-companion `
-        -v opi-cp2aa-gradle-cache:/root/.gradle $AndroidImage bash -c $gradleCmd
-    if ($LASTEXITCODE -ne 0) { throw 'android companion build failed' }
 }
 function Fetch-AaCert {
     New-Item -ItemType Directory -Force $CertDir | Out-Null
@@ -95,7 +77,6 @@ switch ($Target) {
     'test' { Build-CrossImage; Invoke-Cross 'cargo test --workspace' }
     'lint' { Build-CrossImage; Invoke-Cross 'cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings' }
     'build-daemon' { Build-Daemon }
-    'build-companion' { Build-Companion }
     'fetch-aa-cert' { Fetch-AaCert }
     'setup-aa-cert' {
         $crt = Join-Path $CertDir 'headunit.crt'

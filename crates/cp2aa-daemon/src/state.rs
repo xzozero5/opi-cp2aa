@@ -1,6 +1,6 @@
 //! Shared runtime state surfaced on the Web UI status endpoint.
 
-use crate::cast::CastState;
+use crate::youtube::YoutubeState;
 use aa_sink::AaStatus;
 use bridge_core::ring::RingStats;
 use carplay_target::UsbMode;
@@ -104,7 +104,7 @@ pub enum SessionPhase {
     Iap2Ready,
     CarPlayActive,
     AndroidAuto,
-    DirectCast,
+    Youtube,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,7 +121,7 @@ pub struct Telemetry {
     pub wifi_clients: u32,
     pub ring: RingStats,
     pub aa: AaStatus,
-    pub cast: CastState,
+    pub youtube: YoutubeState,
     pub wifi_band: WifiBandInfo,
     pub uptime_s: u64,
 }
@@ -143,7 +143,7 @@ struct Inner {
     fps: u32,
     ring: RingStats,
     aa: AaStatus,
-    cast: CastState,
+    youtube: YoutubeState,
     wifi_band: WifiBandInfo,
 }
 
@@ -164,7 +164,7 @@ impl SharedState {
                 fps,
                 ring: RingStats::default(),
                 aa: AaStatus::default(),
-                cast: CastState::default(),
+                youtube: YoutubeState::default(),
                 wifi_band,
             })),
             started: std::time::Instant::now(),
@@ -193,8 +193,8 @@ impl SharedState {
     pub fn set_aa(&self, aa: AaStatus) {
         self.inner.lock().unwrap().aa = aa;
     }
-    pub fn set_cast(&self, cast: CastState) {
-        self.inner.lock().unwrap().cast = cast;
+    pub fn set_youtube(&self, youtube: YoutubeState) {
+        self.inner.lock().unwrap().youtube = youtube;
     }
     pub fn set_wifi_band(&self, wifi_band: WifiBandInfo) {
         self.inner.lock().unwrap().wifi_band = wifi_band;
@@ -224,7 +224,7 @@ impl SharedState {
             wifi_clients: count_wifi_clients(),
             ring: g.ring,
             aa: g.aa.clone(),
-            cast: g.cast.clone(),
+            youtube: g.youtube.clone(),
             wifi_band: g.wifi_band.clone(),
             uptime_s: self.started.elapsed().as_secs(),
         }

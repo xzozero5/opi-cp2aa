@@ -6,6 +6,7 @@ set -euxo pipefail
 # 1. Root FS overlay (systemd units, hostapd/dnsmasq, sshd drop-ins, scripts, daemon binaries)
 cp -a /tmp/overlay/rootfs/. /
 chmod 0755 /usr/local/sbin/* /usr/local/bin/*
+chmod 0755 /usr/local/sbin/cp2aa-wifi-mode
 
 # 2. Device tree overlay
 mkdir -p /boot/overlay-user
@@ -31,8 +32,10 @@ grep -q '^ *IPQoS' /etc/ssh/ssh_config || printf 'Host *\n    IPQoS 0x00\n' >> /
 mkdir -p /usr/share/doc/cp2aa
 chmod 0644 /etc/systemd/system/hostapd@wlan0.service.d/10-cp2aa.conf \
     /etc/systemd/system/bluetooth.service.d/10-cp2aa.conf \
+    /etc/systemd/resolved.conf.d/10-cp2aa.conf \
     /etc/systemd/journald.conf.d/10-cp2aa.conf /etc/systemd/system/cp2aa-*.service \
     /etc/systemd/system/dnsmasq-cp2aa@.service /etc/systemd/network/* \
+    /etc/systemd/network/25-bnep.network \
     /etc/udev/rules.d/*.rules /etc/sysctl.d/90-cp2aa.conf \
     /etc/initramfs-tools/conf.d/* /etc/initramfs-tools/modules \
     /etc/hostapd/wlan0.conf /etc/bluetooth/main.conf /etc/cp2aa/*.conf \
@@ -93,6 +96,12 @@ if [ -f /etc/fstab ]; then
     chmod 0644 /etc/fstab
 fi
 
+# 3e. Built-in YouTube engine (official standalone yt-dlp zipapp; runs on Python 3 + Node.js)
+curl -fL --retry 3 -o /usr/share/cp2aa/yt-dlp \
+    https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp
+chmod 0755 /usr/share/cp2aa/yt-dlp
+/usr/bin/python3 /usr/share/cp2aa/yt-dlp --version
+
 # 4. Default root password & ensure non-empty SSH host keys without runtime armbian-firstrun
 echo 'root:cp2aa' | chpasswd
 rm -f /root/.not_logged_in_yet
@@ -118,7 +127,8 @@ systemctl disable hostapd.service dnsmasq.service 2>/dev/null || true
 systemctl disable serial-getty@ttyGS0.service dnsmasq-cp2aa@br-dev.service 2>/dev/null || true
 systemctl disable rsyslog.service 2>/dev/null || true
 systemctl mask rsyslog.service 2>/dev/null || true
-systemctl mask wpa_supplicant.service 2>/dev/null || true
+systemctl disable wpa_supplicant.service 2>/dev/null || true
+systemctl enable systemd-resolved.service 2>/dev/null || true
 systemctl enable cp2aa-wifi-ap.service hostapd@wlan0.service dnsmasq-cp2aa@wlan0.service \
                  cp2aa-usb-mode.service cp2aa-daemon.service cp2aa-data.service \
                  cp2aa-bt-init.service bluetooth.service \
@@ -144,4 +154,6 @@ overlayroot_cfgdisk="disabled"
 EOF
 
 mkdir -p /data
+# Note: /etc/resolv.conf -> /run/systemd/resolve/resolv.conf is applied in config-opi-cp2aa.conf
+# (post_post_debootstrap_tweaks__cp2aa_resolv_conf) AFTER Armbian's late apt update and post-tweaks.
 exit 0

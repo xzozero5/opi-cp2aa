@@ -29,8 +29,7 @@ if [ -f "$WORK/dist/aa-cert/headunit.crt" ] && [ -f "$WORK/dist/aa-cert/headunit
 fi
 bundle_apk=0
 case "$VERSION" in
-    0.6.*) ;;
-    *)
+    0.7.*)
         if [ -f "$WORK/dist/cp2aa-companion.apk" ]; then
             bundle_apk=1
             install -m 0644 "$WORK/dist/cp2aa-companion.apk" \

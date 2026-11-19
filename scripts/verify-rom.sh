@@ -4,16 +4,18 @@ set -euo pipefail
 image=$(realpath "${1:?Usage: verify-rom.sh IMAGE.img}")
 workspace=${2:-/work}
 default_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$workspace/Cargo.toml" | head -n1)
-expected_version=${3:-${default_version:-0.7.0}}
+expected_version=${3:-${default_version:-0.8.0}}
 verify_dir=$(mktemp -d /tmp/cp2aa-verify.XXXXXX)
 boot_loop=
 root_loop=
 cleanup() {
+    mountpoint -q "$verify_dir/yt_merged" && umount "$verify_dir/yt_merged" || true
+    mountpoint -q "$verify_dir/yt_tmp" && umount "$verify_dir/yt_tmp" || true
     mountpoint -q "$verify_dir/boot" && umount "$verify_dir/boot" || true
     mountpoint -q "$verify_dir/root" && umount "$verify_dir/root" || true
     [ -z "$boot_loop" ] || losetup -d "$boot_loop"
     [ -z "$root_loop" ] || losetup -d "$root_loop"
-    rmdir "$verify_dir/boot" "$verify_dir/root" "$verify_dir" 2>/dev/null || true
+    rmdir "$verify_dir/yt_merged" "$verify_dir/yt_tmp" "$verify_dir/boot" "$verify_dir/root" "$verify_dir" 2>/dev/null || true
 }
 trap cleanup EXIT
 mkdir "$verify_dir/boot" "$verify_dir/root"
@@ -112,34 +114,87 @@ verify_v06_common() {
     available=$(df --output=avail -k "$root" | tail -n1)
     [ "$available" -gt 200000 ] || { echo 'Rootfs headroom below 200 MB' >&2; exit 1; }
 }
+verify_v07_bt_common() {
+    grep -q '/data/bluetooth' "$root/usr/local/sbin/cp2aa-data-init"
+    grep -q 'cp2aa-bt-init.service' "$root/etc/systemd/system/cp2aa-data.service"
+    test -x "$root/usr/local/sbin/cp2aa-wifi-band"
+    test -x "$root/usr/local/sbin/cp2aa-bt-init"
+    test -x "$root/usr/libexec/bluetooth/bluetoothd"
+    test -f "$root/etc/bluetooth/main.conf"
+    test "$(stat -c %a "$root/etc/bluetooth/main.conf")" = 644
+    grep -qx 'AutoEnable = true' "$root/etc/bluetooth/main.conf"
+    grep -q -- '--noplugin=sap,vcp,mcp,bap' "$root/etc/systemd/system/bluetooth.service.d/10-cp2aa.conf"
+    test "$(stat -c %a "$root/etc/systemd/system/bluetooth.service.d/10-cp2aa.conf")" = 644
+    test -L "$root/etc/systemd/system/multi-user.target.wants/cp2aa-bt-init.service"
+    test -L "$root/etc/systemd/system/bluetooth.target.wants/bluetooth.service" \
+        || test -L "$root/etc/systemd/system/dbus-org.bluez.service"
+    test -n "$(find "$root/lib/modules" -name 'rfcomm.ko*' -print -quit)"
+    CP2AA_WIFI_CONF=/nonexistent CP2AA_HOSTAPD_BASE_CONF="$root/etc/hostapd/wlan0.conf" \
+        "$root/usr/local/sbin/cp2aa-wifi-band" status \
+        | grep -Fx '{"band":"2.4g","channel":6,"ssid":"OPi-CP2AA"}'
+}
 case "$expected_version" in
     0.3.0|0.3.1)
         grep -q '^ExecStartPre=-/bin/mount -o remount,rw /boot' "$root/etc/systemd/system/cp2aa-daemon.service" ;;
     0.6.*)
         verify_v06_common
         ! test -e "$root/usr/share/cp2aa/cp2aa-companion.apk" ;;
-    *)
+    0.7.*)
         verify_v06_common
-        grep -q '/data/bluetooth' "$root/usr/local/sbin/cp2aa-data-init"
-        grep -q 'cp2aa-bt-init.service' "$root/etc/systemd/system/cp2aa-data.service"
-        test -x "$root/usr/local/sbin/cp2aa-wifi-band"
-        test -x "$root/usr/local/sbin/cp2aa-bt-init"
-        test -x "$root/usr/libexec/bluetooth/bluetoothd"
-        test -f "$root/etc/bluetooth/main.conf"
-        test "$(stat -c %a "$root/etc/bluetooth/main.conf")" = 644
-        grep -qx 'AutoEnable = true' "$root/etc/bluetooth/main.conf"
-        grep -q -- '--noplugin=sap,vcp,mcp,bap' "$root/etc/systemd/system/bluetooth.service.d/10-cp2aa.conf"
-        test "$(stat -c %a "$root/etc/systemd/system/bluetooth.service.d/10-cp2aa.conf")" = 644
-        test -L "$root/etc/systemd/system/multi-user.target.wants/cp2aa-bt-init.service"
-        test -L "$root/etc/systemd/system/bluetooth.target.wants/bluetooth.service" \
-            || test -L "$root/etc/systemd/system/dbus-org.bluez.service"
-        test -n "$(find "$root/lib/modules" -name 'rfcomm.ko*' -print -quit)"
-        CP2AA_WIFI_CONF=/nonexistent CP2AA_HOSTAPD_BASE_CONF="$root/etc/hostapd/wlan0.conf" \
-            "$root/usr/local/sbin/cp2aa-wifi-band" status \
-            | grep -Fx '{"band":"2.4g","channel":6,"ssid":"OPi-CP2AA"}'
+        verify_v07_bt_common
         if [ -f "$workspace/dist/cp2aa-companion.apk" ]; then
             cmp "$workspace/dist/cp2aa-companion.apk" "$root/usr/share/cp2aa/cp2aa-companion.apk"
             test "$(stat -c %a "$root/usr/share/cp2aa/cp2aa-companion.apk")" = 644
+        fi
+        ;;
+    0.8.*|*)
+        verify_v06_common
+        verify_v07_bt_common
+        test -n "$(find "$root/lib/modules" -name 'bnep.ko*' -print -quit)"
+        grep -q 'modprobe bnep' "$root/usr/local/sbin/cp2aa-bt-init"
+        grep -q ',256M,L' "$root/usr/local/sbin/cp2aa-data-init"
+        grep -q '/data/bin/yt-dlp' "$root/usr/local/sbin/cp2aa-data-init"
+        test -x "$root/usr/bin/ffmpeg"
+        test -x "$root/usr/bin/python3"
+        test -x "$root/usr/bin/node"
+        test -x "$root/usr/sbin/wpa_supplicant" || test -x "$root/sbin/wpa_supplicant"
+        test -x "$root/usr/share/cp2aa/yt-dlp"
+        test -x "$root/usr/local/sbin/cp2aa-wifi-mode"
+        test -f "$root/etc/systemd/network/25-bnep.network"
+        test "$(stat -c %a "$root/etc/systemd/network/25-bnep.network")" = 644
+        grep -Fxq 'Name=bnep*' "$root/etc/systemd/network/25-bnep.network"
+        test -f "$root/etc/systemd/resolved.conf.d/10-cp2aa.conf"
+        test "$(stat -c %a "$root/etc/systemd/resolved.conf.d/10-cp2aa.conf")" = 644
+        grep -qx 'DNSStubListener=no' "$root/etc/systemd/resolved.conf.d/10-cp2aa.conf"
+        test "$(readlink "$root/etc/resolv.conf")" = /run/systemd/resolve/resolv.conf
+        ! test -L "$root/etc/systemd/system/multi-user.target.wants/wpa_supplicant.service"
+        test "$(readlink "$root/etc/systemd/system/wpa_supplicant.service" 2>/dev/null || true)" != /dev/null
+        test -L "$root/etc/systemd/system/sysinit.target.wants/systemd-resolved.service" \
+            || test -L "$root/etc/systemd/system/multi-user.target.wants/systemd-resolved.service" \
+            || test -L "$root/etc/systemd/system/dbus-org.freedesktop.resolve1.service"
+        ! test -e "$root/usr/share/cp2aa/cp2aa-companion.apk"
+        CP2AA_MOCK=1 CP2AA_WIFI_CONF=/nonexistent CP2AA_HOSTAPD_BASE_CONF="$root/etc/hostapd/wlan0.conf" \
+            CP2AA_SYS_NET=/nonexistent CP2AA_RUN_DIR=/nonexistent CP2AA_NET_RUN_DIR=/nonexistent \
+            CP2AA_WIFI_MODE_FILE=/nonexistent CP2AA_WIFI_CLIENT_CONF=/nonexistent \
+            CP2AA_PROC_ROUTE=/nonexistent \
+            "$root/usr/local/sbin/cp2aa-wifi-mode" status \
+            | grep -Fx '{"mode":"ap","ssid":"OPi-CP2AA","ip":"","bnep_up":false,"bnep_ip":"","online":false,"route_dev":""}'
+        qemu_bin=$(command -v qemu-aarch64-static || echo /usr/bin/qemu-aarch64-static)
+        test -x "$qemu_bin"
+        if [ -x "$root/usr/bin/qemu-aarch64-static" ]; then
+            chroot "$root" /usr/bin/qemu-aarch64-static /usr/bin/python3 /usr/share/cp2aa/yt-dlp --version
+            chroot "$root" /usr/bin/qemu-aarch64-static /usr/bin/python3 -c 'import urllib3, certifi, websockets, brotli'
+        else
+            mkdir -p "$verify_dir/yt_tmp" "$verify_dir/yt_merged"
+            mount -t tmpfs tmpfs "$verify_dir/yt_tmp"
+            mkdir -p "$verify_dir/yt_tmp/upper" "$verify_dir/yt_tmp/work"
+            mount -t overlay overlay -o "lowerdir=$root,upperdir=$verify_dir/yt_tmp/upper,workdir=$verify_dir/yt_tmp/work" "$verify_dir/yt_merged"
+            mkdir -p "$verify_dir/yt_merged/usr/bin"
+            cp "$qemu_bin" "$verify_dir/yt_merged/usr/bin/qemu-aarch64-static"
+            chroot "$verify_dir/yt_merged" /usr/bin/qemu-aarch64-static /usr/bin/python3 /usr/share/cp2aa/yt-dlp --version
+            chroot "$verify_dir/yt_merged" /usr/bin/qemu-aarch64-static /usr/bin/python3 -c 'import urllib3, certifi, websockets, brotli'
+            umount "$verify_dir/yt_merged"
+            umount "$verify_dir/yt_tmp"
         fi
         ;;
 esac

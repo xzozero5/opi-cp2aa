@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 pub const AA_WIRELESS_UUID: &str = "4de17a00-52cb-11e6-bdf4-0800200c9a66";
 pub const HFP_AG_UUID: &str = "0000111f-0000-1000-8000-00805f9b34fb";
+pub const BT_NAP_UUID: &str = "00001116-0000-1000-8000-00805f9b34fb";
 pub const DEFAULT_HOSTAPD_CONF: &str = "/run/cp2aa/hostapd-wlan0.conf";
 pub const DEFAULT_WLAN_MAC_PATH: &str = "/sys/class/net/wlan0/address";
 pub const DEFAULT_BOARD_IP: &str = "192.168.50.1";
@@ -27,6 +28,8 @@ pub const AA_RFCOMM_CHANNEL: u16 = 8;
 pub const HFP_RFCOMM_CHANNEL: u16 = 13;
 pub const BT_CONNECT_BASE_INTERVAL: Duration = Duration::from_secs(30);
 pub const BT_CONNECT_MAX_BACKOFF: Duration = Duration::from_secs(300);
+pub const BT_NAP_BASE_INTERVAL: Duration = Duration::from_secs(15);
+pub const BT_NAP_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 pub const BT_MSG_WIFI_START_REQUEST: u16 = 1;
 pub const BT_MSG_WIFI_INFO_REQUEST: u16 = 2;
@@ -391,18 +394,38 @@ struct BackoffEntry {
     next_try_at: Instant,
 }
 
-/// Per-device exponential backoff (`30s` -> `60s` -> `120s` -> `240s` -> `300s`) for
-/// `org.bluez.Device1.ConnectProfile` so out-of-range paired phones do not churn BlueZ/HCI every `10s`.
-#[derive(Debug, Default)]
+/// Per-device exponential backoff for `ConnectProfile` (`30s..300s`) and BT PAN `NAP`
+/// (`15s..60s`) so unreachable devices do not churn BlueZ/HCI every poll tick.
+#[derive(Debug)]
 pub struct ConnectBackoffTracker {
+    base: Duration,
+    max: Duration,
     per_device: HashMap<String, BackoffEntry>,
 }
 
+impl Default for ConnectBackoffTracker {
+    fn default() -> Self {
+        Self::with_limits(BT_CONNECT_BASE_INTERVAL, BT_CONNECT_MAX_BACKOFF)
+    }
+}
+
 impl ConnectBackoffTracker {
+    pub fn with_limits(base: Duration, max: Duration) -> Self {
+        Self {
+            base,
+            max,
+            per_device: HashMap::new(),
+        }
+    }
+
     pub fn should_try(&self, device_path: &str, now: Instant) -> bool {
         self.per_device
             .get(device_path)
             .is_none_or(|e| now >= e.next_try_at)
+    }
+
+    pub fn reset_device(&mut self, device_path: &str) {
+        self.per_device.remove(device_path);
     }
 
     pub fn record_success(&mut self, device_path: &str, now: Instant) {
@@ -410,7 +433,7 @@ impl ConnectBackoffTracker {
             device_path.to_string(),
             BackoffEntry {
                 failures: 0,
-                next_try_at: now + BT_CONNECT_BASE_INTERVAL,
+                next_try_at: now + self.base,
             },
         );
     }
@@ -421,9 +444,7 @@ impl ConnectBackoffTracker {
             .get(device_path)
             .map_or(1, |e| e.failures.saturating_add(1).min(10));
         let shift = (failures - 1).min(4);
-        let delay = BT_CONNECT_BASE_INTERVAL
-            .saturating_mul(1u32 << shift)
-            .min(BT_CONNECT_MAX_BACKOFF);
+        let delay = self.base.saturating_mul(1u32 << shift).min(self.max);
         self.per_device.insert(
             device_path.to_string(),
             BackoffEntry {
@@ -439,20 +460,49 @@ impl ConnectBackoffTracker {
     }
 }
 
+/// Detect whether any BlueZ PAN `bnep*` interface exists and has link/up state in `sys_class_net`.
+pub fn detect_bt_pan_iface(sys_class_net: &Path) -> Option<String> {
+    let Ok(entries) = std::fs::read_dir(sys_class_net) else {
+        return None;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("bnep"))
+        .collect();
+    names.sort();
+    for name in names {
+        let dir = sys_class_net.join(&name);
+        let oper = std::fs::read_to_string(dir.join("operstate"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let carrier = std::fs::read_to_string(dir.join("carrier"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if oper != "down" && (carrier == "1" || oper == "up") {
+            return Some(name);
+        }
+    }
+    None
+}
+
 // ── Linux BlueZ D-Bus Coordinator & Poll-Based RFCOMM Workers ────────────────
 
 pub fn spawn_bt_wireless(
     status: Arc<Mutex<AaStatus>>,
     streaming: Arc<AtomicBool>,
+    session_connected: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) {
     #[cfg(target_os = "linux")]
     {
-        linux::spawn_bluez_worker(status, streaming, stop);
+        linux::spawn_bluez_worker(status, streaming, session_connected, stop);
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (status, streaming, stop);
+        let _ = (status, streaming, session_connected, stop);
     }
 }
 
@@ -769,6 +819,7 @@ mod linux {
     pub fn spawn_bluez_worker(
         status: Arc<Mutex<AaStatus>>,
         streaming: Arc<AtomicBool>,
+        session_connected: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
     ) {
         let _ = std::thread::Builder::new()
@@ -783,14 +834,21 @@ mod linux {
                 };
                 rt.block_on(async move {
                     while !stop.load(Ordering::Relaxed) {
-                        if let Err(e) =
-                            run_bluez_session(status.clone(), streaming.clone(), stop.clone()).await
+                        if let Err(e) = run_bluez_session(
+                            status.clone(),
+                            streaming.clone(),
+                            session_connected.clone(),
+                            stop.clone(),
+                        )
+                        .await
                         {
                             tracing::debug!("bt: BlueZ unavailable / disconnected ({e:#})");
                         }
                         {
                             let mut st = status.lock().unwrap();
                             st.bt_ready = false;
+                            st.bt_pan_connected = false;
+                            st.bt_pan_iface = None;
                         }
                         for _ in 0..8 {
                             if stop.load(Ordering::Relaxed) {
@@ -806,6 +864,7 @@ mod linux {
     async fn run_bluez_session(
         status: Arc<Mutex<AaStatus>>,
         streaming: Arc<AtomicBool>,
+        session_connected: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
     ) -> Result<()> {
         let conn = zbus::Connection::system().await?;
@@ -847,27 +906,41 @@ mod linux {
         register_agent_and_profiles(&conn).await?;
         configure_adapters(&conn).await?;
         status.lock().unwrap().bt_ready = true;
-        tracing::info!("bt: BlueZ Agent1 + AA Wireless & HFP AG Profile1 ready");
+        tracing::info!("bt: BlueZ Agent1 + AA Wireless, HFP AG & BT PAN NAP maintainer ready");
 
-        let mut backoff = ConnectBackoffTracker::default();
+        let mut aa_backoff = ConnectBackoffTracker::default();
+        let mut nap_backoff =
+            ConnectBackoffTracker::with_limits(BT_NAP_BASE_INTERVAL, BT_NAP_MAX_BACKOFF);
+        let mut was_connected: HashMap<String, bool> = HashMap::new();
         let mut last_poll = Instant::now() - Duration::from_secs(10);
         let mut was_paused_no_cert = false;
         while !stop.load(Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            if streaming.load(Ordering::Relaxed) || shared.aa_active.load(Ordering::Relaxed) {
+            if last_poll.elapsed() < Duration::from_secs(5) {
                 continue;
             }
-            if last_poll.elapsed() >= Duration::from_secs(5) {
-                last_poll = Instant::now();
-                let certs_ready = aa_wireless_certs_ready(&status.lock().unwrap());
-                if !certs_ready {
-                    was_paused_no_cert = true;
-                } else if was_paused_no_cert {
-                    was_paused_no_cert = false;
-                    backoff.clear();
-                }
-                let _ = poll_devices_and_connect(&conn, &status, certs_ready, &mut backoff).await;
+            last_poll = Instant::now();
+
+            let aa_busy = streaming.load(Ordering::Relaxed)
+                || session_connected.load(Ordering::Relaxed)
+                || shared.aa_active.load(Ordering::Relaxed);
+            let certs_ready = aa_wireless_certs_ready(&status.lock().unwrap());
+            if !certs_ready {
+                was_paused_no_cert = true;
+            } else if was_paused_no_cert {
+                was_paused_no_cert = false;
+                aa_backoff.clear();
             }
+            let _ = poll_devices_and_connect(
+                &conn,
+                &status,
+                certs_ready,
+                aa_busy,
+                &mut aa_backoff,
+                &mut nap_backoff,
+                &mut was_connected,
+            )
+            .await;
         }
         Ok(())
     }
@@ -1069,12 +1142,32 @@ mod linux {
             .map(ToOwned::to_owned)
     }
 
+    fn prop_has_uuid(props: &HashMap<String, OwnedValue>, uuid: &str) -> bool {
+        let Some(Value::Array(arr)) = props.get("UUIDs").map(|v| &**v) else {
+            return false;
+        };
+        arr.iter()
+            .filter_map(|item| item.downcast_ref::<&str>().ok())
+            .any(|u| u.eq_ignore_ascii_case(uuid))
+    }
+
+    struct BtCandidate {
+        path: String,
+        label: Option<String>,
+        connected: bool,
+        has_nap: bool,
+    }
+
     async fn poll_devices_and_connect(
         conn: &zbus::Connection,
         status: &Arc<Mutex<AaStatus>>,
         certs_ready: bool,
-        backoff: &mut ConnectBackoffTracker,
+        aa_busy: bool,
+        aa_backoff: &mut ConnectBackoffTracker,
+        nap_backoff: &mut ConnectBackoffTracker,
+        was_connected: &mut HashMap<String, bool>,
     ) -> Result<()> {
+        let pan_iface = detect_bt_pan_iface(Path::new("/sys/class/net"));
         let objs = get_managed_objects(conn).await?;
         let mut connected_name = None;
         let mut candidates = Vec::new();
@@ -1087,38 +1180,95 @@ mod linux {
             let label = prop_str(dev, "Alias")
                 .or_else(|| prop_str(dev, "Name"))
                 .or_else(|| prop_str(dev, "Address"));
+            let path_str = path.to_string();
+            let prev_connected = was_connected
+                .insert(path_str.clone(), connected)
+                .unwrap_or(false);
+            if !prev_connected && connected {
+                nap_backoff.reset_device(&path_str);
+            }
             if connected {
                 connected_name = label.clone().or(connected_name);
             }
             if paired {
-                candidates.push((path.to_string(), label));
+                let has_nap =
+                    ifaces.contains_key("org.bluez.Network1") || prop_has_uuid(dev, BT_NAP_UUID);
+                candidates.push(BtCandidate {
+                    path: path_str,
+                    label,
+                    connected,
+                    has_nap,
+                });
             }
         }
-        status.lock().unwrap().bt_connected_device = connected_name;
-        if !certs_ready {
-            return Ok(());
+        candidates.sort_by_key(|c| !c.connected);
+
+        {
+            let mut st = status.lock().unwrap();
+            st.bt_connected_device = connected_name;
+            st.bt_pan_connected = pan_iface.is_some();
+            st.bt_pan_iface = pan_iface.clone();
         }
 
         let now = Instant::now();
-        for (dev_path, label) in candidates {
-            if !backoff.should_try(&dev_path, now) {
+        if pan_iface.is_none() {
+            for dev in candidates.iter().filter(|c| c.has_nap) {
+                if !nap_backoff.should_try(&dev.path, now) {
+                    continue;
+                }
+                let fut = conn.call_method(
+                    Some("org.bluez"),
+                    dev.path.as_str(),
+                    Some("org.bluez.Network1"),
+                    "Connect",
+                    &("nap",),
+                );
+                if let Ok(Ok(reply)) = tokio::time::timeout(Duration::from_secs(4), fut).await {
+                    let iface = reply.body().deserialize::<String>().ok();
+                    nap_backoff.record_success(&dev.path, Instant::now());
+                    {
+                        let mut st = status.lock().unwrap();
+                        st.bt_pan_connected = true;
+                        st.bt_pan_iface = iface
+                            .clone()
+                            .or_else(|| detect_bt_pan_iface(Path::new("/sys/class/net")));
+                    }
+                    tracing::info!(device = ?dev.label, ?iface, "bt: Network1 NAP connected");
+                    break;
+                } else {
+                    let next_wait = nap_backoff.record_failure(&dev.path, Instant::now());
+                    tracing::debug!(
+                        device = ?dev.label,
+                        retry_in_s = next_wait.as_secs(),
+                        "bt: Network1 NAP deferred by backoff"
+                    );
+                }
+            }
+        }
+
+        if aa_busy || !certs_ready {
+            return Ok(());
+        }
+
+        for dev in candidates {
+            if !aa_backoff.should_try(&dev.path, now) {
                 continue;
             }
             let fut = conn.call_method(
                 Some("org.bluez"),
-                dev_path.as_str(),
+                dev.path.as_str(),
                 Some("org.bluez.Device1"),
                 "ConnectProfile",
                 &(AA_WIRELESS_UUID,),
             );
             if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(4), fut).await {
-                backoff.record_success(&dev_path, Instant::now());
-                tracing::info!(device = ?label, "bt: ConnectProfile AA Wireless succeeded");
+                aa_backoff.record_success(&dev.path, Instant::now());
+                tracing::info!(device = ?dev.label, "bt: ConnectProfile AA Wireless succeeded");
                 break;
             } else {
-                let next_wait = backoff.record_failure(&dev_path, Instant::now());
+                let next_wait = aa_backoff.record_failure(&dev.path, Instant::now());
                 tracing::debug!(
-                    device = ?label,
+                    device = ?dev.label,
                     retry_in_s = next_wait.as_secs(),
                     "bt: ConnectProfile AA Wireless deferred by backoff"
                 );
@@ -1343,6 +1493,76 @@ mod tests {
         assert_eq!(
             tracker.record_failure(dev, t2 + Duration::from_secs(30)),
             Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn detect_bt_pan_iface_checks_bnep_operstate_and_carrier() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("cp2aa-bnep-test-{}-{nanos}", std::process::id()));
+
+        // 1. Non-bnep `up` and `bnep0` down+carrier=0 -> None
+        let dir1 = root.join("case1");
+        std::fs::create_dir_all(dir1.join("eth0")).unwrap();
+        std::fs::write(dir1.join("eth0/operstate"), "up\n").unwrap();
+        std::fs::create_dir_all(dir1.join("bnep0")).unwrap();
+        std::fs::write(dir1.join("bnep0/operstate"), "down\n").unwrap();
+        std::fs::write(dir1.join("bnep0/carrier"), "0\n").unwrap();
+        assert_eq!(super::detect_bt_pan_iface(&dir1), None);
+
+        // 2. `bnep0` operstate=unknown with carrier=1 -> Some("bnep0")
+        let dir2 = root.join("case2");
+        std::fs::create_dir_all(dir2.join("bnep0")).unwrap();
+        std::fs::write(dir2.join("bnep0/operstate"), "unknown\n").unwrap();
+        std::fs::write(dir2.join("bnep0/carrier"), "1\n").unwrap();
+        assert_eq!(super::detect_bt_pan_iface(&dir2).as_deref(), Some("bnep0"));
+
+        // 3. `bnep0` down+carrier=0 alongside `bnep1` operstate=up -> Some("bnep1")
+        let dir3 = root.join("case3");
+        std::fs::create_dir_all(dir3.join("bnep0")).unwrap();
+        std::fs::write(dir3.join("bnep0/operstate"), "down\n").unwrap();
+        std::fs::write(dir3.join("bnep0/carrier"), "0\n").unwrap();
+        std::fs::create_dir_all(dir3.join("bnep1")).unwrap();
+        std::fs::write(dir3.join("bnep1/operstate"), "up\n").unwrap();
+        assert_eq!(super::detect_bt_pan_iface(&dir3).as_deref(), Some("bnep1"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bt_pan_nap_backoff_progression_and_reset() {
+        let mut tracker = super::ConnectBackoffTracker::with_limits(
+            super::BT_NAP_BASE_INTERVAL,
+            super::BT_NAP_MAX_BACKOFF,
+        );
+        let dev = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF";
+        let t0 = std::time::Instant::now();
+
+        assert!(tracker.should_try(dev, t0));
+        assert_eq!(tracker.record_failure(dev, t0), Duration::from_secs(15));
+        assert!(!tracker.should_try(dev, t0 + Duration::from_secs(14)));
+        assert!(tracker.should_try(dev, t0 + Duration::from_secs(15)));
+
+        let t1 = t0 + Duration::from_secs(15);
+        assert_eq!(tracker.record_failure(dev, t1), Duration::from_secs(30));
+        assert_eq!(
+            tracker.record_failure(dev, t1 + Duration::from_secs(30)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            tracker.record_failure(dev, t1 + Duration::from_secs(90)),
+            Duration::from_secs(60)
+        );
+
+        tracker.reset_device(dev);
+        assert!(tracker.should_try(dev, t1 + Duration::from_secs(91)));
+        assert_eq!(
+            tracker.record_failure(dev, t1 + Duration::from_secs(91)),
+            Duration::from_secs(15)
         );
     }
 }

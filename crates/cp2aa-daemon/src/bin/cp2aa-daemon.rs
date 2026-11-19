@@ -12,12 +12,12 @@ use bridge_core::AudioRing;
 use carplay_target::UsbMode;
 use clap::Parser;
 use cp2aa_daemon::{
-    cast::spawn_cast_server,
     config::Config,
     hud::{spawn_hud, HudActionDeps},
     logbus::{BusLayer, LogBus},
     state::{query_wifi_band, SharedState},
     web::{self, AppState, ControlCmd},
+    youtube::spawn_youtube_engine,
 };
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -101,8 +101,8 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let cast_handle = if mode == UsbMode::CarPlay {
-        Some(spawn_cast_server(
+    let youtube_handle = if mode == UsbMode::CarPlay {
+        Some(spawn_youtube_engine(
             ring.clone(),
             audio_ring.clone(),
             aa_handle.clone(),
@@ -123,7 +123,7 @@ async fn main() -> Result<()> {
         ota_installer: args.ota_installer.clone(),
         aa: aa_handle.clone(),
         aa_cfg: aa_cfg.clone(),
-        cast: cast_handle.clone(),
+        youtube: youtube_handle.clone(),
         control: control_tx.clone(),
     };
 
@@ -143,12 +143,12 @@ async fn main() -> Result<()> {
         let _ = web_shared;
     });
 
-    // Ring + Android Auto + Direct Cast + Wi-Fi band telemetry pump
+    // Ring + Android Auto + Built-in YouTube + Wi-Fi band telemetry pump
     {
         let shared = shared.clone();
         let ring = ring.clone();
         let aa_telem = aa_handle.clone();
-        let cast_telem = cast_handle.clone();
+        let yt_telem = youtube_handle.clone();
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(std::time::Duration::from_millis(500));
             let mut ticks = 0u64;
@@ -159,8 +159,8 @@ async fn main() -> Result<()> {
                 if let Some(ref h) = aa_telem {
                     shared.set_aa(h.status());
                 }
-                if let Some(ref c) = cast_telem {
-                    shared.set_cast(c.status());
+                if let Some(ref yt) = yt_telem {
+                    shared.set_youtube(yt.status());
                 }
                 if ticks % 10 == 0 {
                     if let Ok(info) = tokio::task::spawn_blocking(query_wifi_band).await {
@@ -178,7 +178,7 @@ async fn main() -> Result<()> {
         config_path: args.config.clone(),
         aa: aa_handle.clone(),
         aa_cfg: aa_cfg.clone(),
-        cast: cast_handle.clone(),
+        youtube: youtube_handle.clone(),
         control: control_tx.clone(),
     };
     let hud = if args.test_pattern {
@@ -196,7 +196,7 @@ async fn main() -> Result<()> {
             ring.clone(),
             audio_ring.clone(),
             aa_handle.clone(),
-            cast_handle,
+            youtube_handle,
             hud,
             worker_stop.clone(),
         ))

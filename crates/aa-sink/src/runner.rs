@@ -36,6 +36,10 @@ pub struct AaStatus {
     pub bt_ready: bool,
     pub bt_connected_device: Option<String>,
     pub wireless_stage: Option<String>,
+    pub session_connected: bool,
+    pub native_paused: bool,
+    pub bt_pan_connected: bool,
+    pub bt_pan_iface: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +59,11 @@ pub enum AaInputCmd {
         down: bool,
     },
     RequestKeyframe,
+    SetVideoFocus {
+        projected: bool,
+    },
+    PauseMediaAudio,
+    SetYoutubeAudioActive(bool),
     ConnectTcp(SocketAddr),
 }
 
@@ -62,6 +71,9 @@ pub enum AaInputCmd {
 pub struct AaBridgeHandle {
     status: Arc<Mutex<AaStatus>>,
     streaming: Arc<AtomicBool>,
+    session_connected: Arc<AtomicBool>,
+    exited_to_native: Arc<AtomicBool>,
+    youtube_audio_active: Arc<AtomicBool>,
     active_tx: Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>>,
     dial_tx: mpsc::Sender<SocketAddr>,
     cert_dir: PathBuf,
@@ -85,7 +97,9 @@ impl AaBridgeHandle {
         } else {
             s.cert_installed = false;
             s.cert_source = None;
-            if !self.streaming.load(Ordering::Relaxed) {
+            if !self.streaming.load(Ordering::Relaxed)
+                && !self.session_connected.load(Ordering::Relaxed)
+            {
                 s.state = "waiting_for_cert".into();
             }
         }
@@ -96,11 +110,23 @@ impl AaBridgeHandle {
         self.streaming.load(Ordering::Relaxed)
     }
 
+    pub fn is_session_connected(&self) -> bool {
+        self.session_connected.load(Ordering::Relaxed)
+    }
+
+    pub fn take_exited_to_native(&self) -> bool {
+        self.exited_to_native.swap(false, Ordering::AcqRel)
+    }
+
     pub fn cert_dir(&self) -> &std::path::Path {
         &self.cert_dir
     }
 
     pub fn send_input(&self, cmd: AaInputCmd) {
+        if let AaInputCmd::SetYoutubeAudioActive(active) = cmd {
+            self.youtube_audio_active.store(active, Ordering::Relaxed);
+            return;
+        }
         if let AaInputCmd::ConnectTcp(addr) = cmd {
             let _ = self.dial_tx.send(addr);
             return;
@@ -147,11 +173,19 @@ pub fn spawn_aa_bridge(
         ..Default::default()
     }));
     let streaming = Arc::new(AtomicBool::new(false));
+    let session_connected = Arc::new(AtomicBool::new(false));
+    let exited_to_native = Arc::new(AtomicBool::new(false));
+    let youtube_audio_active = Arc::new(AtomicBool::new(false));
     let active_tx: Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>> = Arc::new(Mutex::new(None));
     let (dial_tx, dial_rx) = mpsc::channel::<SocketAddr>();
     let (tcp_conn_tx, tcp_conn_rx) = mpsc::sync_channel::<(TcpStream, String)>(2);
 
-    spawn_bt_wireless(status.clone(), streaming.clone(), stop.clone());
+    spawn_bt_wireless(
+        status.clone(),
+        streaming.clone(),
+        session_connected.clone(),
+        stop.clone(),
+    );
 
     // TCP listener on 0.0.0.0:5288 for Wireless Android Auto projection
     {
@@ -187,6 +221,9 @@ pub fn spawn_aa_bridge(
     {
         let status = status.clone();
         let streaming = streaming.clone();
+        let session_connected = session_connected.clone();
+        let exited_to_native = exited_to_native.clone();
+        let youtube_audio_active = youtube_audio_active.clone();
         let active_tx = active_tx.clone();
         let cert_dir = cert_dir.clone();
         let _ = std::thread::Builder::new()
@@ -250,6 +287,9 @@ pub fn spawn_aa_bridge(
                                     &audio_ring,
                                     &status,
                                     &streaming,
+                                    &session_connected,
+                                    &exited_to_native,
+                                    &youtube_audio_active,
                                     &active_tx,
                                     &stop,
                                 );
@@ -274,6 +314,9 @@ pub fn spawn_aa_bridge(
                             &audio_ring,
                             &status,
                             &streaming,
+                            &session_connected,
+                            &exited_to_native,
+                            &youtube_audio_active,
                             &active_tx,
                             &stop,
                         );
@@ -292,6 +335,9 @@ pub fn spawn_aa_bridge(
                                 &audio_ring,
                                 &status,
                                 &streaming,
+                                &session_connected,
+                                &exited_to_native,
+                                &youtube_audio_active,
                                 &active_tx,
                                 &stop,
                             );
@@ -316,6 +362,9 @@ pub fn spawn_aa_bridge(
     AaBridgeHandle {
         status,
         streaming,
+        session_connected,
+        exited_to_native,
+        youtube_audio_active,
         active_tx,
         dial_tx,
         cert_dir,
@@ -331,6 +380,9 @@ fn run_usb_session(
     audio_ring: &AudioRing,
     status: &Arc<Mutex<AaStatus>>,
     streaming: &Arc<AtomicBool>,
+    session_connected: &Arc<AtomicBool>,
+    exited_to_native: &Arc<AtomicBool>,
+    youtube_audio_active: &Arc<AtomicBool>,
     active_tx: &Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>>,
     stop: &Arc<AtomicBool>,
 ) {
@@ -369,6 +421,9 @@ fn run_usb_session(
         audio_ring,
         status,
         streaming,
+        session_connected,
+        exited_to_native,
+        youtube_audio_active,
         active_tx,
         stop,
         tx,
@@ -388,6 +443,9 @@ fn run_tcp_session(
     audio_ring: &AudioRing,
     status: &Arc<Mutex<AaStatus>>,
     streaming: &Arc<AtomicBool>,
+    session_connected: &Arc<AtomicBool>,
+    exited_to_native: &Arc<AtomicBool>,
+    youtube_audio_active: &Arc<AtomicBool>,
     active_tx: &Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>>,
     stop: &Arc<AtomicBool>,
 ) {
@@ -431,6 +489,9 @@ fn run_tcp_session(
         audio_ring,
         status,
         streaming,
+        session_connected,
+        exited_to_native,
+        youtube_audio_active,
         active_tx,
         stop,
         tx,
@@ -450,13 +511,18 @@ fn drive_session(
     audio_ring: &AudioRing,
     status: &Arc<Mutex<AaStatus>>,
     streaming: &Arc<AtomicBool>,
+    session_connected: &Arc<AtomicBool>,
+    exited_to_native: &Arc<AtomicBool>,
+    youtube_audio_active: &Arc<AtomicBool>,
     active_tx: &Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>>,
     stop: &Arc<AtomicBool>,
     tx: mpsc::SyncSender<ConnMsg>,
     rx: mpsc::Receiver<ConnMsg>,
     mut write_fn: impl FnMut(&[u8]) -> anyhow::Result<()>,
 ) {
-    audio_ring.clear();
+    if !youtube_audio_active.load(Ordering::Relaxed) {
+        audio_ring.clear();
+    }
     let tls = match AaTlsClient::new(identity) {
         Ok(t) => t,
         Err(e) => {
@@ -466,11 +532,15 @@ fn drive_session(
     };
     let mut session = AaSession::new(cfg, Box::new(tls));
     let mut converter = AaVideoConverter::default();
+    session_connected.store(false, Ordering::Relaxed);
+    exited_to_native.store(false, Ordering::Relaxed);
     {
         let mut st = status.lock().unwrap();
         st.state = "handshaking".into();
         st.transport = Some(transport_label.clone());
         st.phone_name = None;
+        st.session_connected = false;
+        st.native_paused = false;
     }
     *active_tx.lock().unwrap() = Some(tx);
 
@@ -480,18 +550,27 @@ fn drive_session(
                 AaEvent::Write(wire) => write_fn(&wire)?,
                 AaEvent::Phase(p) => {
                     let mut st = status.lock().unwrap();
-                    st.state = match p {
+                    match p {
                         AaPhase::Version | AaPhase::TlsHandshake | AaPhase::ServiceDiscovery => {
-                            "handshaking".into()
+                            st.state = "handshaking".into();
                         }
                         AaPhase::Streaming => {
+                            session_connected.store(true, Ordering::Relaxed);
+                            st.session_connected = true;
                             if transport_label.starts_with("tcp:") {
                                 st.wireless_stage = Some("streaming".into());
                             }
-                            "connected".into()
+                            if !st.native_paused {
+                                st.state = "connected".into();
+                            }
                         }
-                        AaPhase::Closed => "waiting_for_phone".into(),
-                    };
+                        AaPhase::Closed => {
+                            session_connected.store(false, Ordering::Relaxed);
+                            st.session_connected = false;
+                            st.native_paused = false;
+                            st.state = "waiting_for_phone".into();
+                        }
+                    }
                 }
                 AaEvent::PhoneIdentified { name, model_label } => {
                     let full = if model_label.is_empty() || model_label == name {
@@ -502,13 +581,47 @@ fn drive_session(
                     status.lock().unwrap().phone_name = Some(full);
                 }
                 AaEvent::VideoStarted => {
+                    exited_to_native.store(false, Ordering::Relaxed);
                     ring.set_active_source(VideoSource::AndroidAuto);
                     streaming.store(true, Ordering::Relaxed);
-                    status.lock().unwrap().state = "streaming".into();
+                    let mut st = status.lock().unwrap();
+                    st.native_paused = false;
+                    st.state = "streaming".into();
                     tracing::info!("aa: live H.264 projection started on {transport_label}");
                 }
                 AaEvent::VideoStopped => {
                     streaming.store(false, Ordering::Relaxed);
+                }
+                AaEvent::VideoFocusChanged { projected } => {
+                    if !projected {
+                        streaming.store(false, Ordering::Relaxed);
+                        exited_to_native.store(true, Ordering::Release);
+                        {
+                            let mut st = status.lock().unwrap();
+                            st.native_paused = true;
+                            st.state = "native_paused".into();
+                        }
+                        if ring.active_source() == VideoSource::AndroidAuto {
+                            ring.set_active_source(VideoSource::TestPattern);
+                        }
+                        tracing::info!("aa: phone released video focus to native HUD");
+                    } else {
+                        exited_to_native.store(false, Ordering::Release);
+                        let was_paused = {
+                            let mut st = status.lock().unwrap();
+                            let prev = st.native_paused;
+                            st.native_paused = false;
+                            if prev {
+                                st.state = "streaming".into();
+                            }
+                            prev
+                        };
+                        if was_paused {
+                            ring.set_active_source(VideoSource::AndroidAuto);
+                            streaming.store(true, Ordering::Relaxed);
+                            tracing::info!("aa: resumed projected AA video focus");
+                        }
+                    }
                 }
                 AaEvent::VideoCodecConfig(bytes) => {
                     converter.on_codec_config(&bytes);
@@ -517,6 +630,9 @@ fn drive_session(
                     timestamp_us,
                     annexb,
                 } => {
+                    if status.lock().unwrap().native_paused {
+                        continue;
+                    }
                     if let Some(frame) = converter.on_video_frame(timestamp_us, annexb) {
                         if !streaming.swap(true, Ordering::Relaxed)
                             || ring.active_source() != VideoSource::AndroidAuto
@@ -530,7 +646,13 @@ fn drive_session(
                     }
                 }
                 AaEvent::AudioPcm { channel, pcm_s16le } => {
-                    if forward_audio_event(channel, &pcm_s16le, ring, audio_ring) {
+                    if forward_audio_event(
+                        channel,
+                        &pcm_s16le,
+                        ring,
+                        audio_ring,
+                        youtube_audio_active.load(Ordering::Relaxed),
+                    ) {
                         status.lock().unwrap().audio_chunks_forwarded += 1;
                     }
                 }
@@ -548,9 +670,14 @@ fn drive_session(
 
     if let Err(e) = session.start().and_then(&mut apply_events) {
         status.lock().unwrap().last_error = Some(format!("start: {e}"));
+        session_connected.store(false, Ordering::Relaxed);
+        exited_to_native.store(false, Ordering::Relaxed);
         streaming.store(false, Ordering::Relaxed);
         audio_ring.set_mic_requested(false);
         *active_tx.lock().unwrap() = None;
+        let mut st = status.lock().unwrap();
+        st.session_connected = false;
+        st.native_paused = false;
         return;
     }
 
@@ -596,6 +723,12 @@ fn drive_session(
                         down,
                     } => session.on_car_media_key(usage_page, usage, down, monotonic_ns()),
                     AaInputCmd::RequestKeyframe => session.request_keyframe(),
+                    AaInputCmd::SetVideoFocus { projected } => session.set_video_focus(projected),
+                    AaInputCmd::PauseMediaAudio => session.release_media_audio_focus(),
+                    AaInputCmd::SetYoutubeAudioActive(active) => {
+                        youtube_audio_active.store(active, Ordering::Relaxed);
+                        Ok(Vec::new())
+                    }
                     AaInputCmd::ConnectTcp(_) => Ok(Vec::new()),
                 };
                 match res.and_then(&mut apply_events) {
@@ -642,14 +775,21 @@ fn drive_session(
     }
 
     audio_ring.set_mic_requested(false);
+    if ring.active_source() == VideoSource::AndroidAuto {
+        ring.set_active_source(VideoSource::TestPattern);
+    }
 
     streaming.store(false, Ordering::Relaxed);
+    session_connected.store(false, Ordering::Relaxed);
+    exited_to_native.store(false, Ordering::Relaxed);
     *active_tx.lock().unwrap() = None;
     let mut st = status.lock().unwrap();
     st.state = "waiting_for_phone".into();
     st.transport = None;
     st.phone_name = None;
     st.wireless_stage = None;
+    st.session_connected = false;
+    st.native_paused = false;
 }
 
 fn drain_pending_without_cert(
@@ -678,9 +818,10 @@ fn forward_audio_event(
     pcm_s16le: &[u8],
     ring: &VideoRing,
     audio_ring: &AudioRing,
+    youtube_audio_active: bool,
 ) -> bool {
     if channel == CH_MEDIA_AUDIO {
-        if ring.active_source() != VideoSource::AndroidAuto {
+        if youtube_audio_active || ring.active_source() != VideoSource::AndroidAuto {
             return false;
         }
         audio_ring.push_media_48k_stereo_s16le(pcm_s16le);
@@ -721,6 +862,10 @@ mod tests {
         assert!(!st.bt_ready);
         assert!(st.bt_connected_device.is_none());
         assert!(st.wireless_stage.is_none());
+        assert!(!st.session_connected);
+        assert!(!st.native_paused);
+        assert!(!st.bt_pan_connected);
+        assert!(st.bt_pan_iface.is_none());
     }
 
     #[test]
@@ -756,28 +901,62 @@ mod tests {
     }
 
     #[test]
-    fn audio_ring_gates_media_pcm_on_active_video_source() {
+    fn audio_ring_gates_media_pcm_on_active_video_source_and_youtube_flag() {
         let ring = VideoRing::new(8);
         let audio_ring = AudioRing::new();
         let pcm = [0x11u8, 0x22, 0x33, 0x44];
 
         let mut out = Vec::new();
-        ring.set_active_source(VideoSource::DirectCast);
+        ring.set_active_source(VideoSource::Youtube);
         assert!(!forward_audio_event(
             CH_MEDIA_AUDIO,
             &pcm,
             &ring,
-            &audio_ring
+            &audio_ring,
+            false
         ));
         assert!(!audio_ring.pull_s16be(1, 48_000, &mut out));
 
         ring.set_active_source(VideoSource::AndroidAuto);
+        assert!(!forward_audio_event(
+            CH_MEDIA_AUDIO,
+            &pcm,
+            &ring,
+            &audio_ring,
+            true
+        ));
+        assert!(!audio_ring.pull_s16be(1, 48_000, &mut out));
+
         assert!(forward_audio_event(
             CH_MEDIA_AUDIO,
             &pcm,
             &ring,
-            &audio_ring
+            &audio_ring,
+            false
         ));
         assert!(audio_ring.pull_s16be(1, 48_000, &mut out));
+    }
+
+    #[test]
+    fn handle_flags_and_youtube_audio_toggle_update_without_active_session() {
+        let (dial_tx, _dial_rx) = mpsc::channel();
+        let h = AaBridgeHandle {
+            status: Arc::new(Mutex::new(AaStatus::default())),
+            streaming: Arc::new(AtomicBool::new(false)),
+            session_connected: Arc::new(AtomicBool::new(true)),
+            exited_to_native: Arc::new(AtomicBool::new(true)),
+            youtube_audio_active: Arc::new(AtomicBool::new(false)),
+            active_tx: Arc::new(Mutex::new(None)),
+            dial_tx,
+            cert_dir: PathBuf::from("/nonexistent"),
+        };
+        assert!(h.is_session_connected());
+        assert!(h.take_exited_to_native());
+        assert!(!h.take_exited_to_native());
+
+        h.send_input(AaInputCmd::SetYoutubeAudioActive(true));
+        assert!(h.youtube_audio_active.load(Ordering::Relaxed));
+        h.send_input(AaInputCmd::SetYoutubeAudioActive(false));
+        assert!(!h.youtube_audio_active.load(Ordering::Relaxed));
     }
 }

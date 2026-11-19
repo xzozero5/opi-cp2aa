@@ -2,11 +2,11 @@
 //! persistent CarPlay handshake log viewer, WebSocket log stream, 1-click OTA upload, Android Auto
 //! certificate upload & Wi-Fi dial, `.log` bundle download, USB mode switch and reset.
 
-use crate::cast::{CastCmd, CastHandle, CastState};
 use crate::config::Config;
 use crate::logbus::LogBus;
 use crate::ota;
 use crate::state::{query_wifi_band, SharedState, WifiBandInfo};
+use crate::youtube::{YoutubeCmd, YoutubeHandle, YoutubeState};
 use aa_sink::{AaBridgeHandle, AaConfig, AaIdentity, AaInputCmd, AaStatus};
 use axum::{
     extract::{ws::Message, ws::WebSocket, DefaultBodyLimit, Multipart, State, WebSocketUpgrade},
@@ -39,7 +39,7 @@ pub struct AppState {
     pub ota_installer: PathBuf,
     pub aa: Option<AaBridgeHandle>,
     pub aa_cfg: Arc<std::sync::Mutex<AaConfig>>,
-    pub cast: Option<CastHandle>,
+    pub youtube: Option<YoutubeHandle>,
     /// Commands to the control loop (USB reset, mode switch).
     pub control: mpsc::Sender<ControlCmd>,
 }
@@ -66,9 +66,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/aa/cert", post(aa_cert_upload))
         .route("/api/aa/connect", post(aa_connect))
         .route("/api/wifi/band", get(get_wifi_band).post(post_wifi_band))
-        .route("/api/companion.apk", get(get_companion_apk))
-        .route("/api/cast/status", get(cast_status))
-        .route("/api/cast/control", post(cast_control))
+        .route("/api/wifi/mode", get(get_wifi_mode).post(post_wifi_mode))
+        .route("/api/youtube/status", get(youtube_status))
+        .route("/api/youtube/control", post(youtube_control))
         .route("/api/logs/ws", get(logs_ws))
         .route("/api/ota", post(ota_upload))
         .route("/api/logbundle", get(log_bundle))
@@ -482,16 +482,52 @@ async fn usb_mode(State(s): State<AppState>, Json(body): Json<serde_json::Value>
     }
 }
 
-const COMPANION_APK_PATHS: [&str; 3] = [
-    "/usr/share/cp2aa/cp2aa-companion.apk",
-    "/data/cp2aa-companion.apk",
-    "dist/cp2aa-companion.apk",
-];
-
 #[derive(Deserialize)]
 struct WifiBandRequest {
     band: String,
     channel: Option<u32>,
+}
+
+#[derive(Deserialize)]
+pub struct WifiModeRequest {
+    pub mode: String,
+    pub ssid: Option<String>,
+    pub psk: Option<String>,
+}
+
+/// Strictly validate `/api/wifi/mode` switching inputs before calling `cp2aa-wifi-mode`.
+pub fn parse_wifi_mode_request(req: &WifiModeRequest) -> Result<Vec<String>, String> {
+    match req.mode.trim().to_ascii_lowercase().as_str() {
+        "ap" => Ok(vec!["set-ap".into()]),
+        "hotspot" => {
+            let ssid = req.ssid.as_deref().unwrap_or("").trim();
+            if ssid.is_empty() || ssid.len() > 32 {
+                return Err("hotspot ssid must be 1..=32 bytes".into());
+            }
+            if ssid.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err("hotspot ssid must not contain control characters".into());
+            }
+            match req.psk.as_deref() {
+                None | Some("") => Ok(vec!["set-hotspot".into(), ssid.to_string()]),
+                Some(psk) => {
+                    if psk.len() < 8 || psk.len() > 63 {
+                        return Err("hotspot psk must be empty (open) or 8..=63 bytes".into());
+                    }
+                    if psk.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return Err("hotspot psk must not contain control characters".into());
+                    }
+                    Ok(vec![
+                        "set-hotspot".into(),
+                        ssid.to_string(),
+                        psk.to_string(),
+                    ])
+                }
+            }
+        }
+        other => Err(format!(
+            "unsupported wifi mode '{other}' (expected 'ap' or 'hotspot')"
+        )),
+    }
 }
 
 pub fn parse_wifi_band_request(
@@ -553,53 +589,74 @@ async fn post_wifi_band(State(s): State<AppState>, Json(req): Json<WifiBandReque
     }
 }
 
-async fn get_companion_apk() -> Response {
-    let paths: Vec<&Path> = COMPANION_APK_PATHS.iter().map(Path::new).collect();
-    serve_companion_apk_from(&paths).await
-}
-
-async fn serve_companion_apk_from(paths: &[&Path]) -> Response {
-    for path in paths {
-        if let Ok(bytes) = tokio::fs::read(path).await {
-            if !bytes.is_empty() {
-                return (
-                    [
-                        (
-                            header::CONTENT_TYPE,
-                            "application/vnd.android.package-archive",
-                        ),
-                        (
-                            header::CONTENT_DISPOSITION,
-                            "attachment; filename=\"cp2aa-companion.apk\"",
-                        ),
-                    ],
-                    bytes,
-                )
-                    .into_response();
+async fn get_wifi_mode(State(s): State<AppState>) -> Json<serde_json::Value> {
+    if let Ok(out) = tokio::process::Command::new("/usr/local/sbin/cp2aa-wifi-mode")
+        .arg("status")
+        .output()
+        .await
+    {
+        if out.status.success() {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                return Json(val);
             }
         }
     }
-    (
-        StatusCode::NOT_FOUND,
-        "companion APK not bundled on device yet (expected /usr/share/cp2aa/cp2aa-companion.apk)",
-    )
-        .into_response()
+    let telem = s.shared.telemetry();
+    Json(serde_json::json!({
+        "mode": "ap",
+        "ssid": telem.wifi_band.ssid,
+        "ip": "192.168.50.1",
+        "bnep_up": telem.aa.bt_pan_connected,
+        "bnep_ip": serde_json::Value::Null,
+        "online": telem.youtube.online,
+        "route_dev": telem.youtube.route_dev,
+    }))
 }
 
-async fn cast_status(State(s): State<AppState>) -> Json<CastState> {
+async fn post_wifi_mode(Json(req): Json<WifiModeRequest>) -> Response {
+    let args = match parse_wifi_mode_request(&req) {
+        Ok(a) => a,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    match tokio::process::Command::new("/usr/local/sbin/cp2aa-wifi-mode")
+        .args(&args)
+        .output()
+        .await
+    {
+        Ok(out) if out.status.success() => {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                (StatusCode::OK, Json(val)).into_response()
+            } else {
+                (
+                    StatusCode::OK,
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                )
+                    .into_response()
+            }
+        }
+        Ok(out) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn youtube_status(State(s): State<AppState>) -> Json<YoutubeState> {
     Json(
-        s.cast
+        s.youtube
             .as_ref()
-            .map(CastHandle::status)
-            .unwrap_or_else(|| s.shared.telemetry().cast),
+            .map(YoutubeHandle::status)
+            .unwrap_or_else(|| s.shared.telemetry().youtube),
     )
 }
 
-async fn cast_control(State(s): State<AppState>, Json(cmd): Json<CastCmd>) -> Response {
-    let Some(ref handle) = s.cast else {
+async fn youtube_control(State(s): State<AppState>, Json(cmd): Json<YoutubeCmd>) -> Response {
+    let Some(ref handle) = s.youtube else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            "direct cast unavailable when not in carplay mode",
+            "youtube engine unavailable when not in carplay mode",
         )
             .into_response();
     };
@@ -612,13 +669,15 @@ async fn cast_control(State(s): State<AppState>, Json(cmd): Json<CastCmd>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cast::{read_frame, spawn_cast_server_on, KIND_CONTROL_CMD};
+    use crate::youtube::spawn_youtube_engine;
     use bridge_core::ring::VideoRing;
     use bridge_core::AudioRing;
-    use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    fn test_state(dir: &Path, cast: Option<CastHandle>) -> (AppState, mpsc::Receiver<ControlCmd>) {
+    fn test_state(
+        dir: &Path,
+        youtube: Option<YoutubeHandle>,
+    ) -> (AppState, mpsc::Receiver<ControlCmd>) {
         let (tx, rx) = mpsc::channel(4);
         let state = AppState {
             shared: SharedState::new(carplay_target::UsbMode::CarPlay, 30),
@@ -630,7 +689,7 @@ mod tests {
             ota_installer: dir.join("install"),
             aa: None,
             aa_cfg: Arc::new(std::sync::Mutex::new(AaConfig::default())),
-            cast,
+            youtube,
             control: tx,
         };
         (state, rx)
@@ -638,9 +697,9 @@ mod tests {
 
     #[test]
     fn index_html_is_embedded() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.7.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.0");
         assert!(INDEX_HTML.contains("OPi-CP2AA"));
-        assert!(INDEX_HTML.contains("v0.7.0"));
+        assert!(INDEX_HTML.contains("v0.8.0"));
         assert!(INDEX_HTML.contains("Auto-Step 4 Profiles"));
         assert!(INDEX_HTML.contains("/api/logs/ws"));
         assert!(INDEX_HTML.contains("/api/aa/cert"));
@@ -648,9 +707,11 @@ mod tests {
         assert!(INDEX_HTML.contains("/api/carplay/autostep"));
         assert!(INDEX_HTML.contains("/api/ota"));
         assert!(INDEX_HTML.contains("/api/wifi/band"));
-        assert!(INDEX_HTML.contains("/api/companion.apk"));
-        assert!(INDEX_HTML.contains("/api/cast/status"));
-        assert!(INDEX_HTML.contains("/api/cast/control"));
+        assert!(INDEX_HTML.contains("/api/wifi/mode"));
+        assert!(INDEX_HTML.contains("/api/youtube/status"));
+        assert!(INDEX_HTML.contains("/api/youtube/control"));
+        assert!(!INDEX_HTML.contains("/api/companion.apk"));
+        assert!(!INDEX_HTML.contains("/api/cast/"));
         for field in [
             "usb_old_scheme_first",
             "ncm_ntb_iphone",
@@ -691,7 +752,7 @@ mod tests {
         AutoStepState::mark_locked(&auto_path, AUTO_PROFILE_COUNT.saturating_sub(1));
 
         let Json(snap) = get_carplay_autostep(State(state.clone())).await;
-        assert_eq!(snap.version, "0.7.0");
+        assert_eq!(snap.version, "0.8.0");
         assert_eq!(snap.schema, AUTO_STEP_SCHEMA);
         assert_eq!(snap.profile_count, AUTO_PROFILE_COUNT);
         assert_eq!(snap.profiles.len(), usize::from(AUTO_PROFILE_COUNT));
@@ -736,7 +797,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wifi_band_request_validation_and_companion_apk_serving() {
+    async fn wifi_band_and_mode_validation_and_youtube_routes() {
         assert_eq!(
             parse_wifi_band_request("2.4g", None).unwrap(),
             ("2.4g", vec!["set", "2.4g"])
@@ -753,12 +814,69 @@ mod tests {
         assert!(parse_wifi_band_request("2.4g", Some(36)).is_err());
         assert!(parse_wifi_band_request("5g", Some(6)).is_err());
 
-        let dir = std::env::temp_dir().join(format!("cp2aa-web-apk-{}", std::process::id()));
+        assert_eq!(
+            parse_wifi_mode_request(&WifiModeRequest {
+                mode: "ap".into(),
+                ssid: None,
+                psk: None,
+            })
+            .unwrap(),
+            vec!["set-ap"]
+        );
+        assert_eq!(
+            parse_wifi_mode_request(&WifiModeRequest {
+                mode: "hotspot".into(),
+                ssid: Some("PhoneHotspot".into()),
+                psk: Some("12345678".into()),
+            })
+            .unwrap(),
+            vec!["set-hotspot", "PhoneHotspot", "12345678"]
+        );
+        assert_eq!(
+            parse_wifi_mode_request(&WifiModeRequest {
+                mode: "hotspot".into(),
+                ssid: Some("OpenCar".into()),
+                psk: Some("".into()),
+            })
+            .unwrap(),
+            vec!["set-hotspot", "OpenCar"]
+        );
+        assert!(parse_wifi_mode_request(&WifiModeRequest {
+            mode: "hotspot".into(),
+            ssid: Some("".into()),
+            psk: None,
+        })
+        .is_err());
+        assert!(parse_wifi_mode_request(&WifiModeRequest {
+            mode: "hotspot".into(),
+            ssid: Some("Net".into()),
+            psk: Some("short".into()),
+        })
+        .is_err());
+        assert!(parse_wifi_mode_request(&WifiModeRequest {
+            mode: "hotspot".into(),
+            ssid: Some("Bad\nSSID".into()),
+            psk: None,
+        })
+        .is_err());
+        assert!(parse_wifi_mode_request(&WifiModeRequest {
+            mode: "mesh".into(),
+            ssid: None,
+            psk: None,
+        })
+        .is_err());
+
+        let dir = std::env::temp_dir().join(format!("cp2aa-web-yt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (state, _rx) = test_state(&dir, None);
 
-        let bad = post_wifi_band(
+        let stop = Arc::new(AtomicBool::new(false));
+        let ring = VideoRing::new(8);
+        let audio = AudioRing::new();
+        let yt = spawn_youtube_engine(ring, audio, None, stop.clone());
+        let (state, _rx) = test_state(&dir, Some(yt));
+
+        let bad_band = post_wifi_band(
             State(state.clone()),
             Json(WifiBandRequest {
                 band: "5g".into(),
@@ -766,98 +884,22 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(bad_band.status(), StatusCode::BAD_REQUEST);
 
-        let missing_apk = dir.join("missing.apk");
-        let resp404 = serve_companion_apk_from(&[missing_apk.as_path()]).await;
-        assert_eq!(resp404.status(), StatusCode::NOT_FOUND);
-
-        let present_apk = dir.join("cp2aa-companion.apk");
-        std::fs::write(&present_apk, b"PK\x03\x04dummy-apk").unwrap();
-        let resp200 =
-            serve_companion_apk_from(&[missing_apk.as_path(), present_apk.as_path()]).await;
-        assert_eq!(resp200.status(), StatusCode::OK);
-        assert_eq!(
-            resp200.headers().get(header::CONTENT_TYPE).unwrap(),
-            "application/vnd.android.package-archive"
-        );
-        let bytes = axum::body::to_bytes(resp200.into_body(), 1024)
-            .await
-            .unwrap();
-        assert_eq!(&bytes[..], b"PK\x03\x04dummy-apk");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn cast_status_and_control_dispatch_to_connected_client() {
-        let dir = std::env::temp_dir().join(format!("cp2aa-web-cast-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let ring = VideoRing::new(8);
-        let audio = AudioRing::new();
-        let handle = spawn_cast_server_on(
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-            ring,
-            audio,
-            None,
-            stop.clone(),
-        );
-        let (state, _rx) = test_state(&dir, Some(handle.clone()));
-
-        let Json(st) = cast_status(State(state.clone())).await;
-        assert!(!st.streaming);
-        assert!(st.peer.is_none());
-
-        let no_client = cast_control(State(state.clone()), Json(CastCmd::PlayPause)).await;
-        assert_eq!(no_client.status(), StatusCode::CONFLICT);
-
-        let mut client = std::net::TcpStream::connect(handle.bound_addr()).unwrap();
-        client
-            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-            .unwrap();
-        // Wait briefly for server connection registration
-        for _ in 0..40 {
-            let st = handle.status();
-            if st.streaming && st.peer.is_some() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-        let active = handle.status();
-        assert!(active.streaming);
-        assert!(active.peer.is_some());
-
-        let resp = cast_control(
-            State(state),
-            Json(CastCmd::PlayUrl {
-                url: "https://youtu.be/dQw4w9WgXcQ".into(),
-            }),
-        )
+        let bad_mode = post_wifi_mode(Json(WifiModeRequest {
+            mode: "hotspot".into(),
+            ssid: Some("X".into()),
+            psk: Some("1234".into()),
+        }))
         .await;
+        assert_eq!(bad_mode.status(), StatusCode::BAD_REQUEST);
+
+        let Json(yt_st) = youtube_status(State(state.clone())).await;
+        assert!(!yt_st.active);
+
+        let resp = youtube_control(State(state), Json(YoutubeCmd::Stop)).await;
         assert_eq!(resp.status(), StatusCode::OK);
 
-        let mut client_reader = client.try_clone().unwrap();
-        let read_stop = stop.clone();
-        let (kind, _flags, _pts_us, payload) =
-            tokio::task::spawn_blocking(move || read_frame(&mut client_reader, &read_stop))
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-        assert_eq!(kind, KIND_CONTROL_CMD);
-        let sent_cmd: CastCmd = serde_json::from_slice(&payload).unwrap();
-        assert_eq!(
-            sent_cmd,
-            CastCmd::PlayUrl {
-                url: "https://youtu.be/dQw4w9WgXcQ".into()
-            }
-        );
-
-        let _ = client.write_all(&[]);
-        drop(client);
         stop.store(true, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&dir);
     }

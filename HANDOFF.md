@@ -7,7 +7,31 @@
 > - [`handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md`](./handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md) — Complete 53-boot matrix (`v0.3.2`–`v0.5.2`) & 8 hypotheses definitively refuted by hardware logs
 > - [`handoff/03-NEXT-ROOT-CAUSE-LEADS.md`](./handoff/03-NEXT-ROOT-CAUSE-LEADS.md) — Ranked next leads (ungated iAP2 `0x4E0E` `usbTransportIdentifier` matching `05ac:12a8` USB serial; isolated 5V power + `usbmon` on `bus 1`)
 
-## Active continuation: Dual Releases v0.6.1 (`release/v0.6`) & v0.7.0 (`main`) — `v0.6.0` SD Forensics Root-Cause Fixes (`AUTO_STEP_SCHEMA = 56`) (2026-11-20)
+## Active continuation: OPi-CP2AA v0.8.0 — Zero-App Wireless AA, BT PAN Tethering (`bnep0`), Built-in YouTube Engine, Thai/EN HUD & Web Remote (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-20)
+
+- **Branches:** `main` (`v0.8.0`, pending final commit), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).
+- **Rust Docker Gate (`opi-cp2aa-cross:latest`):**
+  - `cargo fmt --all -- --check`: passed (`0` diffs); `cargo clippy --workspace --all-targets -- -D warnings`: passed (`0` warnings).
+  - **`cargo test --workspace`: `196 passed; 0 failed; 0 ignored`** (`aa-sink` `26`, `bridge-core` `11`, `carplay-target` `119`, `cp2aa-daemon` lib `38` + bin `2`, `cp2aa-ctl` `0`, doc-tests `0`).
+  - `cargo test -p cp2aa-daemon hud::tests -- --nocapture`: **`8 passed; 0 failed`**, `0` OpenH264 `ParamValidation` warnings.
+  - `cargo metadata --locked --format-version=1`: `251` packages, `BAD_GPL: []` (`0` GPL/AGPL crates); restricted-term scan (`137` files): `0` hits; CRLF scan: `0` hits.
+- **ARM64 Release ELFs (`cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.36 -p cp2aa-daemon`):**
+  - `dist/cp2aa-daemon` == `dist/cp2aa-daemon-v0.8.0` (`7,307,248 B`, `cp2aa-daemon 0.8.0`): SHA-256 `156f9cf3f762c5fea5fcb371e25f2625b042f64769d7adf96daf76711e09b0ac`
+  - `dist/cp2aa-ctl` == `dist/cp2aa-ctl-v0.8.0` (`707,680 B`): SHA-256 `d405eeab206863d5952173f44c4fd81b95a024ed4ef6ded6ef6d7fdeba4cac6e`
+- **Armbian `v0.8.0` ROM (`opi-cp2aa-armbian:build-v0.3.0`):**
+  - `dist/OPi-CP2AA-v0.8.0-orangepizero2.img.xz` (`575,848,360 B` / `549.18 MiB`, `.sha256` `104 B`): SHA-256 `3cc32269b3cbe19123c6c3906bbfcaabd8261337f47cfb476ff223fd95b6a027` (`sha256sum -c`: `OK`)
+  - **`scripts/verify-rom.sh 0.8.0`: `PASS: image partitions, binaries, test profile, persistent-log startup, Wi-Fi/UAC1 modules and boot files`**
+    - Details: `fsck.fat 4.2` (`182` files `33988/65398` clusters), `e2fsck 1.47.0` (`35598/188416` files `463932/752640` blocks), rootfs `2.8G` total / `1.7G` used / `1.1G` avail (`62%`), `uInitrd` `85693` blocks (`busybox` + `grep` + `overlay.ko`), `rootdev=UUID=1c464e17-f741-4aa6-9dcf-7b03cc357577`, `/boot` `vfat defaults,ro 0 0`, `/etc/resolv.conf -> /run/systemd/resolve/resolv.conf`, `/etc/cp2aa/aa/headunit.{crt,key}` (`644`/`600`), zero `cp2aa-companion.apk`; QEMU chroot verified `cp2aa-daemon 0.8.0`, `yt-dlp 2026.10.26` (`3,073,072 B`), `node v18.20.4`, `ffmpeg version 5.1.9-0+deb12u1`.
+- **What `v0.8.0` Implements (`AUTO_STEP_SCHEMA = 56`, Zero Companion App):**
+  1. **Zero-App BT Tethering (`bnep0`) & Wireless AA (`aa-sink::bt_wireless`, `os-image/`):** Independent `5 s` BlueZ `Network1.Connect("nap")` loop (`15s -> 30s -> 60s` backoff) + `25-bnep.network` (`RouteMetric=200`) + `systemd-resolved` (`10-cp2aa.conf`, `DNSStubListener=no`), suppressing AA RFCOMM `ConnectProfile` polls while `streaming || session_connected || aa_active`, plus optional `cp2aa-wifi-mode` Hotspot Client mode (`wpa_supplicant` + `05-wlan0-sta.network`, `RouteMetric=100`).
+  2. **Built-in Board-Native YouTube Engine (`crates/cp2aa-daemon/src/youtube.rs`, `bridge-core/ring.rs`, `zune-jpeg`):** InnerTube `youtubei/v1/search` (+ `yt-dlp --js-runtimes node` fallback), `144×81` JPEG thumbnails (`zune-jpeg`), `format_id == "18"` (`360p` Baseline `-c:v copy` zero-copy over `bnep0` / `Auto` / `Smooth360p`) or real-time `libx264` Baseline `480p`, pure-Rust FLV/AVCC demuxer (`VideoSource::Youtube` + `48 kHz` PCM Unix socket), atomic IDR `5 s` overlay <-> fullscreen switching (`HoldOverlay` / `hold_overlay()` preventing expired timer hijacks), and AA `CH_MEDIA_AUDIO` suppression (`PauseMediaAudio` + `SetYoutubeAudioActive`).
+  3. **Native Car-Icon Exit <-> Translucent Bubble & Thai HUD/Web Remote (`session.rs`, `runner.rs`, `carplay.rs`, `hud.rs`, `web.rs`, `index.html`):** Zero corner/edge gesture interception during `aa_streaming`; AA Car/Exit (`VIDEO_FOCUS_NATIVE`) transitions to `native_paused` and opens the `800×480` YouTube HUD (`Roboto` + `NotoSansThai` `OFL-1.1`), while a floating translucent **`[ ◀ Android Auto ]`** pill resumes `VIDEO_FOCUS_PROJECTED` (`HudAction::YoutubeHoldOverlay` + `SetVideoFocus`), alongside the browser-ready `/api/youtube/*` & `/api/wifi/mode` Web Remote (`http://192.168.50.1/`).
+  4. **Preserved `v0.6.1`/`v0.7.0` Reliability Fixes:** `/boot` `defaults,ro 0 0`, masked Armbian writers, `busybox` + `overlay` in `uInitrd`, Avahi `allow-interfaces=wlan0,br-dev`, `SoftUsbReset` Hi-Z/`usb1-port1` recovery, and `FIXED_IMAGE_SIZE=3072` (`256 MiB` fresh `/data`).
+- **Preserved Releases & Assets:** `dist/OPi-CP2AA-v0.6.1-orangepizero2.img.xz` (`431,131,816 B`), `dist/OPi-CP2AA-v0.7.0-orangepizero2.img.xz` (`434,389,916 B`), `dist/cp2aa-companion-v0.7.0.apk` (`16,808,434 B`), `dist/cp2aa-daemon-v0.{5.7,6.1,7.0}`, `dist/aa-cert/headunit.{crt,key}`, and SD card `E:` / `Harddisk1` untouched.
+
+---
+
+## Previous continuation: Dual Releases v0.6.1 (`release/v0.6`) & v0.7.0 (`main`) — `v0.6.0` SD Forensics Root-Cause Fixes (`AUTO_STEP_SCHEMA = 56`) (2026-11-20)
 
 - **`v0.6.0` Live SD Forensics (`dist/MG3-logs/20261120-sd-v060/` — [`FORENSIC_FACTS.md`](./dist/MG3-logs/20261120-sd-v060/FORENSIC_FACTS.md), [`ANALYSIS.md`](./dist/MG3-logs/20261120-sd-v060/ANALYSIS.md)):**
   - Verified across 4 cold-boot CarPlay bring-ups (`4.33–4.75 s`, `P0` locked `schema=56`, `0` `-2` triggers in `CP2AA-USBMON.log`, `99.66 s` Boot 2, `14/14` HUD touches), and isolated/fixed all root defects across **both** `v0.6.1` (`release/v0.6` `bae1630`) and `v0.7.0` (`main` `a038208`):

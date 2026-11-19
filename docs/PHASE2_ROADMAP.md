@@ -1,36 +1,37 @@
-# OPi-CP2AA — Hardware Capabilities & Phase 2 Engineering Notes
+# OPi-CP2AA — Hardware Capabilities & Feature Evolution (`v0.6.1` -> `v0.7.0` -> `v0.8.0`)
 
-This document records hardware-verified radio/media boundaries on the **Orange Pi Zero 2 (`H616` / `UWE5622` / Armbian `6.12.58-current-sunxi64`)** and **2019 MG3 (`Desay SV AS22`)**, showing how **`v0.7.0`** solved `#7b` (Wireless AA) and `#7a` (YouTube & Direct Cast) and what optional future work remains.
+This document records the hardware-verified radio/media boundaries on the **Orange Pi Zero 2 (`H616` / `UWE5622` / Armbian `6.12.58-current-sunxi64`)** and **2019 MG3 (`Desay SV AS22`)** that shaped `v0.6.1` (Phase 1 wired/TCP), `v0.7.0` (Phase 2 Companion APK), and **`v0.8.0` (Zero-App BT Tethering + Built-in YouTube)**.
 
 ---
 
-## 1. `#7b` — Wireless Android Auto (Implemented in `v0.7.0`)
+## 1. Wireless Connectivity Evolution (`#7b` -> `v0.8.0`)
 
 ### Hardware Baseline (Verified on Board Logs & Kernel Config)
-- **Bluetooth Controller (`hci0`):** `sprdbt_tty`, `uwe5622_bsp_sdio` (`chipid 0x2355b001`, firmware `MARLIN3_19B_W21.05.3`), unblocked `rfkill`, `bluetoothd`, `CONFIG_BT_RFCOMM=m`, `CONFIG_BT_RFCOMM_TTY=y`.
-- **5 GHz Wi-Fi AP (`UWE5622`):** `fw_capa=0x120f7f` sets `SPRDWL_CAPA_5G=1` (1×1 VHT MCS 0–9). Country `TH` (`iw reg get`) exposes non-DFS **UNII-1 (`ch 36–48`, `17 dBm`)** and **UNII-3 (`ch 149–165`, `30 dBm`)** without `NO-IR`. DFS (`ch 52–144`) is skipped because `DFS_MASTER` / `11h.o` are disabled.
+- **Bluetooth Controller (`hci0`):** `sprdbt_tty`, `uwe5622_bsp_sdio` (`chipid 0x2355b001`, firmware `MARLIN3_19B_W21.05.3`), `rfkill` unblocked, `bluetoothd`, `CONFIG_BT_RFCOMM=m`, `CONFIG_BT_RFCOMM_TTY=y`, and `CONFIG_BT_BNEP=m` (`bnep` PAN).
+- **5 GHz Wi-Fi AP (`UWE5622`):** `fw_capa=0x120f7f` sets `SPRDWL_CAPA_5G=1` (1×1 VHT MCS 0–9). Country `TH` (`iw reg get`) exposes non-DFS **UNII-1 (`ch 36–48`, `17 dBm`)** and **UNII-3 (`ch 149–165`, `30 dBm`)** without `NO-IR` (`DFS_MASTER` omitted).
+- **No Concurrent `AP+STA` (`SPRDWL_CAPA_AP_STA=0`):** Single `wlan0` interface cannot run `hostapd` AP and `wpa_supplicant` STA simultaneously.
 
-### `v0.7.0` Architecture
-- `os-image`: `cp2aa-bt-init` + `bluetooth.service` (`--noplugin=sap,vcp,mcp,bap`, `JustWorksRepairing=always`) + `cp2aa-wifi-band` (`2.4g` `ch 6` <-> `5g` `ch 149 | 36` updating `/data/wifi.conf` & restarting `hostapd@wlan0`).
-- `aa-sink::bt_wireless`: Registers BlueZ `org.bluez.Agent1` (`NoInputNoOutput`) and `org.bluez.Profile1` for Android Auto Wireless (`4de17a00-52cb-11e6-bdf4-0800200c9a66`) and HFP AG (`0000111f-...`), reading live `/run/cp2aa/hostapd-wlan0.conf` + `/sys/class/net/wlan0/address` and handing straight into TCP `:5288`.
+### How `v0.8.0` Solves Internet Access Without Losing `wlan0` AP
+- **Primary (`bnep0` Bluetooth Tethering + `wlan0` AP simultaneously):** `cp2aa-bt-init` loads `bnep` alongside `rfcomm`; `aa-sink::bt_wireless` runs an independent `5 s` `Network1.Connect("nap")` loop bringing up `bnep0` (`25-bnep.network`, `RouteMetric=200`) + `systemd-resolved` while keeping `wlan0` in `hostapd` AP mode (`192.168.50.1`) for Wireless Android Auto & Web Remote!
+- **Optional Hotspot Client Mode (`cp2aa-wifi-mode`):** Explicitly switches `wlan0` between `hostapd` AP (`set-ap`) and `wpa_supplicant` STA (`set-hotspot <ssid> [psk]`, `RouteMetric=100`) when higher Wi-Fi bandwidth from a phone/car router is preferred over BT PAN.
 
 ---
 
-## 2. `#7a` — YouTube Video & Audio Casting (Implemented in `v0.7.0`)
+## 2. Media & Video Pipeline (`#7a` -> `v0.8.0`)
 
 ### Verified Hardware & Protocol Constraints
-1. **AirPlay `type=110` (`DTS == PTS`, `bframes=0`) & Decode-Only VPU:** Each 128 B AirPlay `StreamHeader` carries one `u64` timestamp and `client.rs` enforces monotonic PTS; meanwhile `CONFIG_VIDEO_SUNXI_CEDRUS=m` (`sunxi-cedrus`) has no H.264 encoder, and software H.264 transcoding on H616 wastes CPU/thermals.
-2. **PCM Audio (`type=100`):** `AS22` `GET /info` accepts LPCM `0x8000` (`48 kHz` stereo) only.
-3. **No Concurrent `AP+STA` on `UWE5622` (`SPRDWL_CAPA_AP_STA=0`):** Single Wi-Fi interface serves `wlan0` AP cleanly while `cdc_ncm` remains isolated in policy `table 100`.
+1. **AirPlay `type=110` (`DTS == PTS`, `bframes=0`) & Decode-Only VPU:** Each 128 B AirPlay `StreamHeader` carries one `u64` timestamp and `client.rs` enforces monotonic PTS; `CONFIG_VIDEO_SUNXI_CEDRUS=m` lacks H.264 encode, so `format_id == "18"` Baseline MP4 pass-through (`-c:v copy`) is essential on H616.
+2. **PCM Audio (`type=100`):** `AS22` `GET /info` accepts LPCM `0x8000` (`48 kHz` stereo) only (`ffmpeg` outputs `-f s16le -ar 48000 -ac 2` over Unix socket).
+3. **GOP Continuity:** Switching `VideoRing` sources cleanly on an IDR frame prevents broken P-frames across HUD <-> YouTube transitions (`VideoSource::Youtube` + wait-for-IDR gate).
 
-### How `v0.7.0` Solves All Three Cleanly (`android-companion` + `cast.rs` `:5290`)
-- Instead of pulling video segments across limited `/data` (`64 MiB`) or transcoding on the H616, **`CP2AA Companion`** (`com.opicp2aa.companion`, Apache-2.0/MIT) uses Android's hardware `MediaCodec` (`KEY_MAX_B_FRAMES = 0`, Baseline profile) + `Media3 ExoPlayer` / `AudioPlaybackCapture` (`48 kHz` stereo `s16le` PCM) bound over **Dual-Network (`TRANSPORT_CELLULAR` + `TRANSPORT_WIFI`)**, streaming lightweight `0xC2AA` packets over `192.168.50.1:5290` with **Mode 1 (Screen-Off YouTube)** and **Mode 2 (Mirror + `#000000` Blackout + Accessibility Touch-Back)**.
-- On the board, `cp2aa-daemon::cast` switches `VideoRing` cleanly (`VideoSource::DirectCast`), normalizes NALs zero-transcode, pushes `48 kHz` PCM into `AudioRing`, forwards MG3 touches/media keys back to `:5290`, and restores Android Auto or the Standby HUD on stop.
+### Evolution Across Branches
+- **`release/v0.7` (`v0.7.0`):** Phone-side Android Companion APK (`0xC2AA` `:5290` Direct Cast + Screen Mirror Blackout).
+- **`main` (`v0.8.0`):** Moves YouTube search (`youtubei/v1/search` + `yt-dlp --js-runtimes node`), JPEG thumbnails (`zune-jpeg`), FLV/AVCC demuxing (`ffmpeg`), and Thai/English UI (`NotoSansThai` `OFL-1.1`) completely onto the Orange Pi Zero 2 — requiring **zero phone app** while switching smoothly between Android Auto (`VIDEO_FOCUS_NATIVE`) and YouTube (`[ ◀ Android Auto ]`).
 
 ---
 
-## 3. Future Post-`v0.7.0` Possibilities
+## 3. Future Post-`v0.8.0` Possibilities
 
-- **Multi-phone Bluetooth profile switcher UI:** Select/forget among multiple paired phones directly on the Standby HUD and Web UI.
-- **Standby Board-Native `bframes=0` HLS / Relay Mode:** Optional phone-free RAM-buffered `symphonia` AAC-LC + Baseline H.264 player using BT PAN (`CONFIG_BT_BNEP=m`) or USB-A tether (`CONFIG_USB_IPHETH=m`, `CONFIG_MT76x2U=m`, `CONFIG_RTL8821CU=m`, `CONFIG_RTW88_8822CU=m`) for standalone URL casting without the Companion app.
-- **Custom Steering-Wheel Key Remapping:** Per-car configuration mapping HID Consumer/Telephony usages across CarPlay HUD, Android Auto, and Direct Cast seek/skip actions.
+- **Multi-phone Bluetooth profile switcher UI:** Select/forget among multiple paired phones directly on the Standby HUD and Web Remote.
+- **USB-A Phone Tether Fallback:** Optional `ipheth` / RNDIS USB-A internet detection alongside `bnep0` and `wlan0` STA.
+- **Custom Steering-Wheel Key Remapping:** Per-car configuration mapping HID Consumer/Telephony usages across CarPlay HUD, Android Auto, and YouTube transport actions.

@@ -77,6 +77,7 @@ pub enum AaEvent {
     PhoneIdentified { name: String, model_label: String },
     VideoStarted,
     VideoStopped,
+    VideoFocusChanged { projected: bool },
     VideoCodecConfig(Vec<u8>),
     VideoFrame { timestamp_us: u64, annexb: Vec<u8> },
     AudioPcm { channel: u8, pcm_s16le: Vec<u8> },
@@ -412,6 +413,49 @@ impl AaSession {
         Ok(out)
     }
 
+    /// Notify the phone whether head-unit video focus is projected (AA) or native (HUD/YouTube).
+    pub fn set_video_focus(&mut self, projected: bool) -> Result<Vec<AaEvent>> {
+        let mut out = Vec::new();
+        if self.tls_ready && self.opened.contains(&CH_VIDEO) {
+            let focus = if projected {
+                VIDEO_FOCUS_PROJECTED
+            } else {
+                VIDEO_FOCUS_NATIVE
+            };
+            self.emit_proto(
+                &mut out,
+                CH_VIDEO,
+                false,
+                MEDIA_VIDEO_FOCUS_NOTIFICATION,
+                &VideoFocusNotification {
+                    focus: Some(focus),
+                    unsolicited: Some(true),
+                },
+            )?;
+            out.push(AaEvent::VideoFocusChanged { projected });
+        }
+        Ok(out)
+    }
+
+    /// Send an unsolicited `AUDIO_FOCUS_STATE_LOSS` notification on `CH_CONTROL` so AA pauses
+    /// phone media playback cleanly during local YouTube audio output.
+    pub fn release_media_audio_focus(&mut self) -> Result<Vec<AaEvent>> {
+        let mut out = Vec::new();
+        if self.tls_ready {
+            self.emit_proto(
+                &mut out,
+                CH_CONTROL,
+                false,
+                MSG_AUDIO_FOCUS_NOTIFICATION,
+                &AudioFocusNotification {
+                    focus_state: AUDIO_FOCUS_STATE_LOSS,
+                    unsolicited: Some(true),
+                },
+            )?;
+        }
+        Ok(out)
+    }
+
     fn dispatch(&mut self, msg: WireMessage, out: &mut Vec<AaEvent>) -> Result<()> {
         let Some(id) = msg.message_id() else {
             return Ok(());
@@ -608,17 +652,24 @@ impl AaSession {
                 self.emit_media_ack(CH_VIDEO, out)?;
             }
             MEDIA_VIDEO_FOCUS_REQUEST => {
-                let _ = VideoFocusRequestNotification::decode(body);
+                let req = VideoFocusRequestNotification::decode(body).unwrap_or_default();
+                let projected = req.mode != Some(VIDEO_FOCUS_NATIVE);
+                let focus = if projected {
+                    VIDEO_FOCUS_PROJECTED
+                } else {
+                    VIDEO_FOCUS_NATIVE
+                };
                 self.emit_proto(
                     out,
                     CH_VIDEO,
                     false,
                     MEDIA_VIDEO_FOCUS_NOTIFICATION,
                     &VideoFocusNotification {
-                        focus: Some(VIDEO_FOCUS_PROJECTED),
+                        focus: Some(focus),
                         unsolicited: Some(false),
                     },
                 )?;
+                out.push(AaEvent::VideoFocusChanged { projected });
             }
             _ => {}
         }
@@ -1434,5 +1485,120 @@ mod tests {
         assert_eq!(cfg_msg.message_id(), Some(MEDIA_CONFIG));
         let mc = MediaConfig::decode(cfg_msg.body()).unwrap();
         assert_eq!(mc.max_unacked, Some(4));
+    }
+
+    #[test]
+    fn video_focus_request_native_and_session_helpers_emit_expected_frames() {
+        let mut s = AaSession::new(AaConfig::default(), Box::new(XorTls { done: false }));
+        let _ = s.start().unwrap();
+        s.on_bytes(&phone_pkt(
+            0,
+            false,
+            false,
+            MSG_VERSION_RESPONSE,
+            &[0, 1, 0, 7, 0, 0],
+        ))
+        .unwrap();
+        s.on_bytes(&phone_pkt(0, false, false, MSG_ENCAPSULATED_SSL, b"SHLO"))
+            .unwrap();
+        let open_video = ChannelOpenRequest {
+            priority: 0,
+            service_id: i32::from(CH_VIDEO),
+        }
+        .encode_to_vec();
+        s.on_bytes(&phone_pkt(
+            CH_VIDEO,
+            true,
+            true,
+            MSG_CHANNEL_OPEN_REQUEST,
+            &open_video,
+        ))
+        .unwrap();
+
+        let mut c = XorTls { done: true };
+        let mut cipher = CipherBorrow(&mut c);
+
+        // Phone requests VIDEO_FOCUS_NATIVE (e.g. user tapped Car/Exit icon in Android Auto).
+        let native_req = VideoFocusRequestNotification {
+            disp_channel_id: Some(0),
+            mode: Some(VIDEO_FOCUS_NATIVE),
+            reason: None,
+        }
+        .encode_to_vec();
+        let evs = s
+            .on_bytes(&phone_pkt(
+                CH_VIDEO,
+                false,
+                true,
+                MEDIA_VIDEO_FOCUS_REQUEST,
+                &native_req,
+            ))
+            .unwrap();
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, AaEvent::VideoFocusChanged { projected: false })));
+        let mut def = EncryptedDeframer::new();
+        for e in &evs {
+            if let AaEvent::Write(w) = e {
+                def.push(w);
+            }
+        }
+        let m = def.next_message(Some(&mut cipher)).unwrap().unwrap();
+        assert_eq!(m.message_id(), Some(MEDIA_VIDEO_FOCUS_NOTIFICATION));
+        let n = VideoFocusNotification::decode(m.body()).unwrap();
+        assert_eq!(n.focus, Some(VIDEO_FOCUS_NATIVE));
+        assert_eq!(n.unsolicited, Some(false));
+
+        // Phone requests VIDEO_FOCUS_PROJECTED (or unspecified mode).
+        let proj_req = VideoFocusRequestNotification {
+            disp_channel_id: Some(0),
+            mode: Some(VIDEO_FOCUS_PROJECTED),
+            reason: None,
+        }
+        .encode_to_vec();
+        let evs2 = s
+            .on_bytes(&phone_pkt(
+                CH_VIDEO,
+                false,
+                true,
+                MEDIA_VIDEO_FOCUS_REQUEST,
+                &proj_req,
+            ))
+            .unwrap();
+        assert!(evs2
+            .iter()
+            .any(|e| matches!(e, AaEvent::VideoFocusChanged { projected: true })));
+
+        // Unsolicited set_video_focus(true) restores VIDEO_FOCUS_PROJECTED.
+        let evs3 = s.set_video_focus(true).unwrap();
+        assert!(evs3
+            .iter()
+            .any(|e| matches!(e, AaEvent::VideoFocusChanged { projected: true })));
+        let mut def3 = EncryptedDeframer::new();
+        for e in &evs3 {
+            if let AaEvent::Write(w) = e {
+                def3.push(w);
+            }
+        }
+        let m3 = def3.next_message(Some(&mut cipher)).unwrap().unwrap();
+        assert_eq!(m3.message_id(), Some(MEDIA_VIDEO_FOCUS_NOTIFICATION));
+        let n3 = VideoFocusNotification::decode(m3.body()).unwrap();
+        assert_eq!(n3.focus, Some(VIDEO_FOCUS_PROJECTED));
+        assert_eq!(n3.unsolicited, Some(true));
+
+        // release_media_audio_focus notifies AUDIO_FOCUS_STATE_LOSS on CH_CONTROL.
+        let evs4 = s.release_media_audio_focus().unwrap();
+        let mut def4 = EncryptedDeframer::new();
+        for e in &evs4 {
+            if let AaEvent::Write(w) = e {
+                def4.push(w);
+            }
+        }
+        let m4 = def4.next_message(Some(&mut cipher)).unwrap().unwrap();
+        assert_eq!(m4.channel, CH_CONTROL);
+        assert_eq!(m4.message_id(), Some(MSG_AUDIO_FOCUS_NOTIFICATION));
+        let a4 = AudioFocusNotification::decode(m4.body()).unwrap();
+        assert_eq!(a4.focus_state, AUDIO_FOCUS_STATE_LOSS);
+        assert_eq!(a4.unsolicited, Some(true));
     }
 }

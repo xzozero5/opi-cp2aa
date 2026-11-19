@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -35,6 +35,7 @@ prost = "0.13"
 qrcode = { version = "0.14", default-features = false }
 ab_glyph = "0.2"
 openh264 = "0.6"
+zune-jpeg = "0.4"
 zbus = { version = "4", default-features = false, features = ["tokio"] }
 carplay-target = { path = "crates/carplay-target" }
 aa-sink = { path = "crates/aa-sink" }

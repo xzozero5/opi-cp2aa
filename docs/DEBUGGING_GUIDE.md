@@ -1,65 +1,50 @@
-# OPi-CP2AA — Debugging Guide (`v0.7.0`)
+# OPi-CP2AA — Debugging Guide (`v0.8.0`)
 
 Two ways in without Ethernet or UART:
 
 | Where | Cable | Board address | Internet via |
 |---|---|---|---|
-| In the car | none (Wi-Fi `OPi-CP2AA`) | `192.168.50.1` / `opi-cp2aa.local` | phone **cellular** (Companion dual-net) or **USB tethering** (laptop) |
-| At the desk | USB-C cable (`dev` mode) | `192.168.66.1` | laptop home Wi-Fi as usual |
+| In the car (`AP` mode) | none (`OPi-CP2AA` Wi-Fi + BT) | `192.168.50.1` / `opi-cp2aa.local` | Phone **Bluetooth Tethering (`bnep0`)** (`RouteMetric=200`) |
+| In the car (`Hotspot` mode) | external Wi-Fi router/hotspot | DHCP IP on hotspot (`mdns`) | Hotspot Wi-Fi (`wlan0` `RouteMetric=100`) |
+| At the desk | USB-C cable (`dev` mode) | `192.168.66.1` | Laptop Wi-Fi as usual |
 
 Default credentials: SSH `root` / `cp2aa`, Wi-Fi **`OPi-CP2AA`** / **`88888888`**, Bluetooth name **`OPi-CP2AA`**.
 
 ---
 
-## 1. Wireless Android Auto (`Bluetooth RFCOMM` + `2.4 / 5 GHz` AP)
+## 1. Zero-App Wireless Android Auto + Bluetooth Tethering (`bnep0`)
 
-1. Pair your Android phone with Bluetooth device **`OPi-CP2AA`** (`JustWorks` auto-pairing, `PairableTimeout=0`).
-2. `cp2aa-bt-init` + `bluetoothd` expose Google's Wireless AA SPP profile (`4de17a00-52cb-11e6-bdf4-0800200c9a66`)
-   and HFP AG (`0000111f-...`). When paired, `aa-sink` pushes live Wi-Fi AP credentials (`WifiInfoResponse`)
-   over RFCOMM and hands off cleanly to TCP `:5288`.
-3. **Switching `2.4 GHz` <-> `5 GHz`:**
-   - Default AP starts on `2.4 GHz (ch 6)` for broad compatibility; switch to non-DFS `5 GHz (ch 149` or `ch 36)`
-     for higher wireless Android Auto / Cast throughput via:
-     - **Standby HUD:** tap **System Health** -> **Wi-Fi Band (2.4G / 5G)**, or
-     - **Web UI (`http://192.168.50.1`):** Wireless AA & Wi-Fi Band panel, or
-     - **SSH CLI:**
-       ```bash
-       cp2aa-wifi-band status
-       cp2aa-wifi-band set 5g 149   # or 36; reverts cleanly via `set 2.4g`
-       ```
-   - Avoid DFS channels (`52–144`) on `UWE5622` (`DFS_MASTER` disabled). Note Wi-Fi drops ~2 s while `hostapd` restarts.
+1. Enable **Bluetooth Tethering** (*Hotspot & Tethering -> Bluetooth tethering*) once in Android Settings.
+2. Pair your Android phone with Bluetooth **`OPi-CP2AA`** (`JustWorks` auto-pairing, `PairableTimeout=0`).
+3. Every boot, `cp2aa-bt-init` loads `rfcomm` + `bnep` and `aa-sink::bt_wireless`:
+   - exposes Wireless AA SPP (`4de17a00-52cb-11e6-bdf4-0800200c9a66`) -> hands off cleanly to TCP `:5288`, AND
+   - runs a `5 s` BlueZ `Network1.Connect("nap")` loop bringing up **`bnep0`** via `systemd-networkd` (`25-bnep.network`, `RouteMetric=200`) + `systemd-resolved` (`10-cp2aa.conf`), sharing mobile data directly to the board while `wlan0` AP (`192.168.50.1`) runs simultaneously.
+4. **Switching `2.4 GHz` <-> `5 GHz` (AP Mode):**
+   - **Standby HUD Diagnostics** -> **Wi-Fi Band (2.4G / 5G)**, Web Remote **`http://192.168.50.1/`**, or SSH (`cp2aa-wifi-band set 5g 149` / `36` / `2.4g`; avoid DFS channels `52–144` on `UWE5622`).
 
 ---
 
-## 2. Android Companion APK, Screen-Off YouTube Cast & Dual-Network
+## 2. Built-in YouTube Engine, Thai HUD & Optional Wi-Fi Hotspot Mode
 
-1. Connect phone Wi-Fi to **`OPi-CP2AA`** and download **`http://192.168.50.1/api/companion.apk`** (button in Web UI).
-2. **Keeping 4G/5G Mobile Data Active While on `OPi-CP2AA` Wi-Fi:**
-   - `OPi-CP2AA` `dnsmasq` advertises **no default gateway or DNS** (`dhcp-option=option:router`,
-     `dhcp-option=option:dns-server`), so Android keeps cellular mobile data available.
-   - Inside `CP2AA Companion`, `DualNetworkManager` binds TCP `192.168.50.1:5290` (`0xC2AA`) explicitly to
-     `TRANSPORT_WIFI` while ExoPlayer/HTTP fetch binds to `TRANSPORT_CELLULAR`. If your Android skin prompts
-     *"This Wi-Fi has no internet, stay connected?"*, tap **Keep / Stay connected**.
-3. **Background / Screen-Off Playback & Accessibility Touch-Back:**
-   - Grant Notification permission (Android 13+) for `CastForegroundService` (`mediaPlayback | mediaProjection`),
-     and disable aggressive battery optimization for **`CP2AA Companion`** if your phone OEM kills background MediaCodec.
-   - For **Mode 2 (Screen Mirror + OLED Blackout)** touch control from the car touchscreen, enable
-     **`CP2AA Touch-Back`** under *Android Settings -> Accessibility*.
-4. **Remote Control from Web UI:** Open `http://192.168.50.1/` -> **YouTube & Direct Cast Controller** to search,
-   paste URLs, check live state (`GET /api/cast/status`), or send `Play/Pause`, `-10s`, `+10s`, and `Stop` (`POST /api/cast/control`).
-
----
-
-## 3. Laptop Wi-Fi + Phone USB Tethering (In-Car Debugging)
-
-`dnsmasq` never overrides your default route; if Windows or macOS still prefers Wi-Fi over USB tether:
-* **Windows:** `Set-NetIPInterface -InterfaceAlias "Wi-Fi" -InterfaceMetric 100` and `"Ethernet N"` metric `10`.
-* **macOS:** *System Settings -> Network -> Set Service Order* -> phone USB tether above Wi-Fi.
-* **Linux:** `nmcli con mod OPi-CP2AA ipv4.never-default yes ipv4.ignore-auto-dns yes`.
+1. **YouTube Playback (`cp2aa-daemon::youtube`, zero phone app):**
+   - Open the **YouTube** tile on the CarPlay `800×480` HUD (or use any browser on **`http://192.168.50.1/`** -> YouTube Web Remote).
+   - Quality defaults to `Auto` (`format_id == "18"` `360p` zero-copy over `bnep0` for low cellular/CPU load) and allows switching between `Auto`, `Smooth360p`, and `Sharp480p` in the `5 s` overlay.
+   - Update `yt-dlp` anytime online via **Diagnostics -> `[ Update YouTube ]`** (or `POST /api/youtube/control` `{"cmd":"UpdateEngine"}` -> atomically updates `/data/bin/yt-dlp` without touching RO `/`).
+2. **AA <-> YouTube Switching:**
+   - Inside Android Auto, tap **AA's native Car / Exit icon** (`VIDEO_FOCUS_NATIVE`) to pause AA cleanly (keeping TLS alive) and open the YouTube HUD.
+   - Tap the floating translucent **`[ ◀ Android Auto ]`** pill on the HUD/overlay to stop YouTube and jump straight back into AA (`VIDEO_FOCUS_PROJECTED`).
+3. **Optional Wi-Fi Hotspot Client Mode (`cp2aa-wifi-mode`):**
+   - Switch between AP (`hostapd`) and Wi-Fi Client (`wpa_supplicant`) from Web Remote (`POST /api/wifi/mode`) or SSH:
+     ```bash
+     cp2aa-wifi-mode status
+     cp2aa-wifi-mode set-hotspot "<SSID>" "<PSK>"   # omits PSK for open networks
+     cp2aa-wifi-mode set-ap
+     ```
+   - Note: Switching `wlan0` to Hotspot Client pauses Wireless AA over `wlan0` AP until reverted (`set-ap`), while Wired USB-A Android Auto continues working.
 
 ---
 
-## 4. Desk: Single-Cable USB-C `dev` Mode
+## 3. Desk: Single-Cable USB-C `dev` Mode
 
 1. Set `/boot/cp2aa-mode.txt` to `dev` (or run `cp2aa-ctl usb-mode dev && reboot`).
 2. Plug USB-C into your laptop (`192.168.66.1`, `CDC-NCM`, `RNDIS`, `ttyGS0` serial console `115200`).
@@ -67,10 +52,13 @@ Default credentials: SSH `root` / `cp2aa`, Wi-Fi **`OPi-CP2AA`** / **`88888888`*
 
 ---
 
-## 5. Building & Deploying Updates Over OTA
+## 4. Building & Deploying Updates Over OTA
 
 ```bash
-make build-companion                # Builds & signs dist/cp2aa-companion*.apk via docker/Dockerfile.android
+make lint
+make test
+make build-daemon
+make build-image                    # Builds dist/OPi-CP2AA-v0.8.0-orangepizero2.img.xz (3072 MiB)
 make deploy-ota                     # Cross-compiles daemon (glibc 2.36) & uploads via SSH to 192.168.50.1
 make deploy-ota BOARD_IP=192.168.66.1
 ```
@@ -86,15 +74,16 @@ Rollback anytime: `ssh root@192.168.50.1 cp2aa-ctl ota-rollback`.
 
 ---
 
-## 6. Bounded Wear-Safe Logs (`<= 16.2 MiB` on `/data/logs`) & Recovery
+## 5. Bounded Wear-Safe Logs (`<= 16.2 MiB` on `/data/logs`) & Recovery
 
 | File | Contents |
 |---|---|
-| `CP2AA-DAEMON.log` + `.previous` | Daemon lifecycle, AA wired/BT RFCOMM, `:5290` Direct Cast, HUD actions, `WARN`/`ERROR` |
-| `CP2AA-CARPLAY.log` + `.previous` | USB gadget, role switch, iAP2 auth/ident, AirPlay RTSP/video/audio/touch/media keys |
+| `CP2AA-DAEMON.log` + `.previous` | Daemon lifecycle, AA wired/BT RFCOMM + `bnep0` PAN, `youtube` engine, HUD/Web actions, `WARN`/`ERROR` |
+| `CP2AA-CARPLAY.log` + `.previous` | USB gadget, role switch, `SoftUsbReset` recovery, iAP2 auth/ident, AirPlay RTSP/video/audio/touch/media keys |
 | `CP2AA-USB.log` + `.previous` | USB sysfs topology, `extcon`, `dmesg` disconnect snapshots & H616 thermals |
 | `CP2AA-USBMON.log` + `.previous` | Filtered bus-1 `usbmon` capture (`-2`/`-115` filtered out) |
-| `CP2AA-DIAG.txt` | Per-boot system health, `df`, network rules, `thermal_zone*`, Bluetooth/systemd status |
+| `CP2AA-DIAG.txt` | Per-boot system health, `df`, `mount` (`overlayroot` + `/boot ro`), network rules (`table 100`, `bnep0`), `thermal_zone*`, Bluetooth/systemd status |
 
 * **One-click bundle:** `http://192.168.50.1/` -> **`Download .log bundle`**, or `ssh root@192.168.50.1 journalctl -fu cp2aa-daemon`.
-* **Fallback recovery:** `eth0` static `192.168.77.1/24`, UART0 `ttyS0` `115200 8N1`, or `/boot/cp2aa-mode.txt = dev` on Windows (never run `chkdsk /f` or write logs to FAT `/boot`).
+* **Offline Windows SD safety:** Never run `chkdsk /f` or write to `/boot` (`E:`); `/boot` stays mounted `ro` during normal operation.
+* **Fallback recovery:** `eth0` static `192.168.77.1/24`, UART0 `ttyS0` `115200 8N1`, or `/boot/cp2aa-mode.txt = dev`.

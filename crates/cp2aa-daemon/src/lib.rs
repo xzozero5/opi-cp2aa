@@ -3,7 +3,6 @@
 //! the hardware.
 
 pub mod carplay;
-pub mod cast;
 pub mod config;
 pub mod diag;
 pub mod hud;
@@ -11,6 +10,7 @@ pub mod logbus;
 pub mod ota;
 pub mod state;
 pub mod web;
+pub mod youtube;
 
 pub use config::Config;
 pub use logbus::LogBus;

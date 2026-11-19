@@ -1,14 +1,15 @@
 //! Live interactive 800x480 H.264 Baseline Standby HUD rendered via `ab_glyph`, `qrcode`,
 //! and `openh264` whenever CarPlay is active on the head unit and no Android phone is streaming.
 
-use crate::cast::CastHandle;
 use crate::config::Config;
 use crate::diag;
 use crate::logbus::LogBus;
 use crate::state::{count_wifi_clients, query_wifi_band, read_thermal_zones, SharedState};
-use crate::web::{first_dhcp_client_ip, ControlCmd};
+use crate::web::first_dhcp_client_ip;
+use crate::web::ControlCmd;
+use crate::youtube::{YoutubeCmd, YoutubeHandle, YoutubeItem, YoutubeQuality, YoutubeState};
 use aa_sink::{AaBridgeHandle, AaConfig, AaInputCmd};
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont};
 use anyhow::{anyhow, Result};
 use bridge_core::ring::{Frame, VideoRing, VideoSource};
 use bytes::Bytes;
@@ -17,7 +18,6 @@ use openh264::encoder::{Encoder, EncoderConfig, RateControlMode, SpsPpsStrategy,
 use openh264::formats::{RgbSliceU8, YUVBuffer};
 use openh264::OpenH264API;
 use qrcode::{EcLevel, QrCode};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
@@ -30,17 +30,21 @@ pub const HUD_DEFAULT_FPS: u32 = 15;
 pub const DEFAULT_HOSTAPD_CONF: &str = "/run/cp2aa/hostapd-wlan0.conf";
 pub const DEFAULT_WEBUI_URL: &str = "http://192.168.50.1/";
 pub const DEFAULT_SNAPSHOT_PATH: &str = "/data/logs/CP2AA-SNAPSHOT.txt";
-const AA_HEAD_UNIT_SERVER_PORT: u16 = 5277;
 const RESTART_CONFIRM_WINDOW: Duration = Duration::from_secs(5);
 const FEEDBACK_DURATION: Duration = Duration::from_secs(4);
+const YT_OVERLAY_DURATION: Duration = Duration::from_secs(5);
 const IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(1000);
 const ACTIVE_UI_WINDOW: Duration = Duration::from_millis(1500);
 const PERIODIC_IDR_INTERVAL: Duration = Duration::from_secs(5);
+const YT_PAGE_SIZE: usize = 4;
+const YT_INITIAL_QUERY: &str = "Trending Thailand";
 pub const DISPLAY_PRESETS: [(u32, u32, u32); 3] =
     [(800, 480, 30), (1280, 720, 30), (1280, 720, 60)];
 
 static ROBOTO_REGULAR: &[u8] = include_bytes!("../assets/Roboto-Regular.ttf");
 static ROBOTO_BOLD: &[u8] = include_bytes!("../assets/Roboto-Bold.ttf");
+static NOTO_THAI_REGULAR: &[u8] = include_bytes!("../assets/NotoSansThai-Regular.ttf");
+static NOTO_THAI_BOLD: &[u8] = include_bytes!("../assets/NotoSansThai-Bold.ttf");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QrMode {
@@ -52,31 +56,75 @@ pub enum QrMode {
 pub enum HudPage {
     Main,
     Diagnostics,
+    Youtube,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YoutubeView {
+    Browse,
+    Keyboard,
+    Overlay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitTarget {
     ToggleWifi,
     ToggleWebUi,
-    CardConnect,
+    CardYoutube,
     CardDisplay,
     CardHealth,
     CardRestart,
     DiagSaveSnapshot,
     DiagDone,
     DiagToggleWifiBand,
+    DiagUpdateYoutube,
+    AaReturnBubble,
+    YtBackHome,
+    YtSearchBar,
+    YtOpenPlayer,
+    YtQuality,
+    YtChip(u8),
+    YtCard(u8),
+    YtPrevPage,
+    YtNextPage,
+    KbKey(char),
+    KbSpace,
+    KbBackspace,
+    KbClear,
+    KbGo,
+    KbCancel,
+    OvPlayPause,
+    OvSeekBack,
+    OvSeekFwd,
+    OvSearch,
+    OvFullscreen,
+    OvStop,
+    OvHome,
+    OvQuality,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HudAction {
     SwitchQr(QrMode),
-    ConnectWireless,
+    OpenYoutube,
+    OpenHome,
     CycleDisplayPreset,
     OpenDiagnostics,
     CloseDiagnostics,
     SaveSnapshot,
     RestartBridge,
     ToggleWifiBand,
+    UpdateYoutubeEngine,
+    ReturnToAndroidAuto,
+    YoutubeSearch(String),
+    YoutubePlayIndex(usize),
+    YoutubeCycleQuality,
+    YoutubePlayPause,
+    YoutubeSeekRel(i64),
+    YoutubeEnterFullscreen,
+    YoutubeStop,
+    YoutubeOpenOverlay,
+    YoutubeHoldOverlay,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -105,7 +153,7 @@ const RECT_TOGGLE_WEB: Rect = Rect {
     w: 110,
     h: 36,
 };
-const RECT_CARD_CONNECT: Rect = Rect {
+const RECT_CARD_YOUTUBE: Rect = Rect {
     x: 284,
     y: 62,
     w: 241,
@@ -144,9 +192,223 @@ const RECT_DIAG_DONE: Rect = Rect {
 const RECT_DIAG_WIFI_BAND: Rect = Rect {
     x: 284,
     y: 394,
-    w: 496,
+    w: 286,
     h: 36,
 };
+const RECT_DIAG_UPDATE_YT: Rect = Rect {
+    x: 582,
+    y: 394,
+    w: 198,
+    h: 36,
+};
+const RECT_AA_RETURN_BUBBLE: Rect = Rect {
+    x: 572,
+    y: 432,
+    w: 212,
+    h: 40,
+};
+
+// YouTube Browse rects
+const RECT_YT_BACK: Rect = Rect {
+    x: 20,
+    y: 56,
+    w: 96,
+    h: 38,
+};
+const RECT_YT_SEARCH_BAR: Rect = Rect {
+    x: 126,
+    y: 56,
+    w: 326,
+    h: 38,
+};
+const RECT_YT_OPEN_PLAYER: Rect = Rect {
+    x: 462,
+    y: 56,
+    w: 162,
+    h: 38,
+};
+const RECT_YT_QUALITY: Rect = Rect {
+    x: 634,
+    y: 56,
+    w: 146,
+    h: 38,
+};
+const YT_CHIPS: [(&str, &str); 4] = [
+    ("Trending", "Trending Thailand"),
+    ("เพลงไทย", "เพลงไทยฮิต"),
+    ("ข่าวสด", "ข่าวสดไทย"),
+    ("Lofi Chill", "lofi chill beats"),
+];
+const RECT_YT_CHIPS: [Rect; 4] = [
+    Rect {
+        x: 20,
+        y: 102,
+        w: 182,
+        h: 32,
+    },
+    Rect {
+        x: 212,
+        y: 102,
+        w: 182,
+        h: 32,
+    },
+    Rect {
+        x: 404,
+        y: 102,
+        w: 182,
+        h: 32,
+    },
+    Rect {
+        x: 596,
+        y: 102,
+        w: 184,
+        h: 32,
+    },
+];
+const RECT_YT_CARDS: [Rect; 4] = [
+    Rect {
+        x: 20,
+        y: 144,
+        w: 372,
+        h: 132,
+    },
+    Rect {
+        x: 408,
+        y: 144,
+        w: 372,
+        h: 132,
+    },
+    Rect {
+        x: 20,
+        y: 290,
+        w: 372,
+        h: 132,
+    },
+    Rect {
+        x: 408,
+        y: 290,
+        w: 372,
+        h: 132,
+    },
+];
+const RECT_YT_PREV_PAGE: Rect = Rect {
+    x: 20,
+    y: 432,
+    w: 112,
+    h: 40,
+};
+const RECT_YT_NEXT_PAGE: Rect = Rect {
+    x: 256,
+    y: 432,
+    w: 112,
+    h: 40,
+};
+
+// YouTube Keyboard rects
+const RECT_KB_CANCEL: Rect = Rect {
+    x: 20,
+    y: 56,
+    w: 104,
+    h: 42,
+};
+const RECT_KB_INPUT: Rect = Rect {
+    x: 134,
+    y: 56,
+    w: 530,
+    h: 42,
+};
+const RECT_KB_GO: Rect = Rect {
+    x: 674,
+    y: 56,
+    w: 106,
+    h: 42,
+};
+const RECT_KB_CLEAR: Rect = Rect {
+    x: 23,
+    y: 362,
+    w: 130,
+    h: 54,
+};
+const RECT_KB_SPACE: Rect = Rect {
+    x: 163,
+    y: 362,
+    w: 460,
+    h: 54,
+};
+const RECT_KB_BKSP: Rect = Rect {
+    x: 633,
+    y: 362,
+    w: 144,
+    h: 54,
+};
+
+// YouTube 5s Player Overlay rects
+const RECT_OV_QUALITY: Rect = Rect {
+    x: 646,
+    y: 72,
+    w: 120,
+    h: 46,
+};
+const RECT_OV_SEEK_BACK: Rect = Rect {
+    x: 130,
+    y: 204,
+    w: 134,
+    h: 72,
+};
+const RECT_OV_PLAY_PAUSE: Rect = Rect {
+    x: 288,
+    y: 194,
+    w: 224,
+    h: 92,
+};
+const RECT_OV_SEEK_FWD: Rect = Rect {
+    x: 536,
+    y: 204,
+    w: 134,
+    h: 72,
+};
+const RECT_OV_SEARCH: Rect = Rect {
+    x: 20,
+    y: 366,
+    w: 176,
+    h: 48,
+};
+const RECT_OV_FULLSCREEN: Rect = Rect {
+    x: 208,
+    y: 366,
+    w: 204,
+    h: 48,
+};
+const RECT_OV_STOP: Rect = Rect {
+    x: 424,
+    y: 366,
+    w: 166,
+    h: 48,
+};
+const RECT_OV_HOME: Rect = Rect {
+    x: 602,
+    y: 366,
+    w: 178,
+    h: 48,
+};
+
+fn keyboard_key_rects() -> Vec<(char, Rect)> {
+    const ROWS: [(i32, &str); 4] = [
+        (23, "1234567890"),
+        (23, "QWERTYUIOP"),
+        (61, "ASDFGHJKL"),
+        (137, "ZXCVBNM"),
+    ];
+    let mut keys = Vec::with_capacity(36);
+    for (row_idx, (x0, chars)) in ROWS.iter().enumerate() {
+        let y = 112 + row_idx as i32 * 62;
+        for (col_idx, ch) in chars.chars().enumerate() {
+            let x = x0 + col_idx as i32 * 76;
+            keys.push((ch, Rect { x, y, w: 70, h: 54 }));
+        }
+    }
+    keys
+}
 
 #[derive(Debug, Clone)]
 pub struct HudSnapshot {
@@ -158,11 +420,14 @@ pub struct HudSnapshot {
     pub wifi_clients: u32,
     pub bt_ready: bool,
     pub bt_connected: bool,
-    pub cast_streaming: bool,
+    pub bt_pan_connected: bool,
+    pub bt_pan_iface: Option<String>,
     pub dhcp_client_ip: Option<String>,
     pub aa_cert_installed: bool,
     pub aa_state: String,
     pub aa_frames: u64,
+    pub aa_session_connected: bool,
+    pub aa_native_paused: bool,
     pub carplay_stage: String,
     pub phase: String,
     pub usb_role: String,
@@ -176,6 +441,25 @@ pub struct HudSnapshot {
     pub ring_depth: usize,
     pub ring_dropped: u64,
     pub uptime_s: u64,
+    pub yt_active: bool,
+    pub yt_playing: bool,
+    pub yt_loading: bool,
+    pub yt_searching: bool,
+    pub yt_fullscreen: bool,
+    pub yt_video_id: Option<String>,
+    pub yt_title: Option<String>,
+    pub yt_channel: Option<String>,
+    pub yt_duration_ms: u64,
+    pub yt_position_ms: u64,
+    pub yt_quality: YoutubeQuality,
+    pub yt_codec_label: String,
+    pub yt_online: bool,
+    pub yt_net_source: String,
+    pub yt_updating: bool,
+    pub yt_update_status: Option<String>,
+    pub yt_query: String,
+    pub yt_results: Vec<YoutubeItem>,
+    pub yt_error: Option<String>,
 }
 
 impl Default for HudSnapshot {
@@ -189,11 +473,14 @@ impl Default for HudSnapshot {
             wifi_clients: 0,
             bt_ready: false,
             bt_connected: false,
-            cast_streaming: false,
+            bt_pan_connected: false,
+            bt_pan_iface: None,
             dhcp_client_ip: None,
             aa_cert_installed: true,
             aa_state: "waiting_for_phone".into(),
             aa_frames: 0,
+            aa_session_connected: false,
+            aa_native_paused: false,
             carplay_stage: "idle".into(),
             phase: "test_pattern".into(),
             usb_role: "host".into(),
@@ -207,17 +494,44 @@ impl Default for HudSnapshot {
             ring_depth: 0,
             ring_dropped: 0,
             uptime_s: 0,
+            yt_active: false,
+            yt_playing: false,
+            yt_loading: false,
+            yt_searching: false,
+            yt_fullscreen: false,
+            yt_video_id: None,
+            yt_title: None,
+            yt_channel: None,
+            yt_duration_ms: 0,
+            yt_position_ms: 0,
+            yt_quality: YoutubeQuality::Auto,
+            yt_codec_label: String::new(),
+            yt_online: false,
+            yt_net_source: "Offline".into(),
+            yt_updating: false,
+            yt_update_status: None,
+            yt_query: String::new(),
+            yt_results: Vec::new(),
+            yt_error: None,
         }
     }
 }
 
-/// Interactive UI state for the Standby HUD (day/night palette, active QR view, diagnostics
-/// subpage, two-tap safety restart confirmation, and hit-testing).
+/// Interactive UI state for the Standby HUD & Built-in YouTube browser (day/night palette,
+/// active QR view, diagnostics, YouTube Browse/Keyboard/5s Overlay, two-tap restart confirm).
 #[derive(Debug, Clone)]
 pub struct HudUiState {
     pub night_mode: bool,
     pub qr_mode: QrMode,
     pub page: HudPage,
+    pub youtube_view: YoutubeView,
+    pub yt_page: usize,
+    pub yt_query_input: String,
+    pub overlay_until: Option<Instant>,
+    pub yt_initial_search_done: bool,
+    pub yt_hold_pending: bool,
+    pub aa_session_connected: bool,
+    pub yt_total_results: usize,
     pub pressed: Option<HitTarget>,
     pub restart_armed_until: Option<Instant>,
     pub feedback: Option<(String, Instant)>,
@@ -229,6 +543,14 @@ impl Default for HudUiState {
             night_mode: true,
             qr_mode: QrMode::Wifi,
             page: HudPage::Main,
+            youtube_view: YoutubeView::Browse,
+            yt_page: 0,
+            yt_query_input: String::new(),
+            overlay_until: None,
+            yt_initial_search_done: false,
+            yt_hold_pending: false,
+            aa_session_connected: false,
+            yt_total_results: 0,
             pressed: None,
             restart_armed_until: None,
             feedback: None,
@@ -266,17 +588,33 @@ impl HudUiState {
         changed
     }
 
-    pub fn hit_test(&self, px: i32, py: i32) -> Option<HitTarget> {
-        if RECT_TOGGLE_WIFI.contains(px, py) {
-            return Some(HitTarget::ToggleWifi);
+    pub fn overlay_countdown_secs(&self, now: Instant) -> Option<u64> {
+        self.overlay_until
+            .filter(|&u| now < u)
+            .map(|u| (u - now).as_secs().saturating_add(1).min(5))
+    }
+
+    pub fn take_expired_overlay(&mut self, now: Instant) -> bool {
+        if self.overlay_until.is_some_and(|u| now >= u) {
+            self.overlay_until = None;
+            true
+        } else {
+            false
         }
-        if RECT_TOGGLE_WEB.contains(px, py) {
-            return Some(HitTarget::ToggleWebUi);
+    }
+
+    pub fn hit_test(&self, px: i32, py: i32) -> Option<HitTarget> {
+        if self.aa_session_connected && RECT_AA_RETURN_BUBBLE.contains(px, py) {
+            return Some(HitTarget::AaReturnBubble);
         }
         match self.page {
             HudPage::Main => {
-                if RECT_CARD_CONNECT.contains(px, py) {
-                    Some(HitTarget::CardConnect)
+                if RECT_TOGGLE_WIFI.contains(px, py) {
+                    Some(HitTarget::ToggleWifi)
+                } else if RECT_TOGGLE_WEB.contains(px, py) {
+                    Some(HitTarget::ToggleWebUi)
+                } else if RECT_CARD_YOUTUBE.contains(px, py) {
+                    Some(HitTarget::CardYoutube)
                 } else if RECT_CARD_DISPLAY.contains(px, py) {
                     Some(HitTarget::CardDisplay)
                 } else if RECT_CARD_HEALTH.contains(px, py) {
@@ -288,16 +626,100 @@ impl HudUiState {
                 }
             }
             HudPage::Diagnostics => {
-                if RECT_DIAG_SAVE.contains(px, py) {
+                if RECT_TOGGLE_WIFI.contains(px, py) {
+                    Some(HitTarget::ToggleWifi)
+                } else if RECT_TOGGLE_WEB.contains(px, py) {
+                    Some(HitTarget::ToggleWebUi)
+                } else if RECT_DIAG_SAVE.contains(px, py) {
                     Some(HitTarget::DiagSaveSnapshot)
                 } else if RECT_DIAG_DONE.contains(px, py) {
                     Some(HitTarget::DiagDone)
                 } else if RECT_DIAG_WIFI_BAND.contains(px, py) {
                     Some(HitTarget::DiagToggleWifiBand)
+                } else if RECT_DIAG_UPDATE_YT.contains(px, py) {
+                    Some(HitTarget::DiagUpdateYoutube)
                 } else {
                     None
                 }
             }
+            HudPage::Youtube => match self.youtube_view {
+                YoutubeView::Browse => {
+                    if RECT_YT_BACK.contains(px, py) {
+                        return Some(HitTarget::YtBackHome);
+                    }
+                    if RECT_YT_SEARCH_BAR.contains(px, py) {
+                        return Some(HitTarget::YtSearchBar);
+                    }
+                    if RECT_YT_OPEN_PLAYER.contains(px, py) {
+                        return Some(HitTarget::YtOpenPlayer);
+                    }
+                    if RECT_YT_QUALITY.contains(px, py) {
+                        return Some(HitTarget::YtQuality);
+                    }
+                    for (idx, rect) in RECT_YT_CHIPS.iter().enumerate() {
+                        if rect.contains(px, py) {
+                            return Some(HitTarget::YtChip(idx as u8));
+                        }
+                    }
+                    let page_start = self.yt_page.saturating_mul(YT_PAGE_SIZE);
+                    for (slot, rect) in RECT_YT_CARDS.iter().enumerate() {
+                        if rect.contains(px, py) && page_start + slot < self.yt_total_results {
+                            return Some(HitTarget::YtCard(slot as u8));
+                        }
+                    }
+                    if RECT_YT_PREV_PAGE.contains(px, py) {
+                        return Some(HitTarget::YtPrevPage);
+                    }
+                    if RECT_YT_NEXT_PAGE.contains(px, py) {
+                        return Some(HitTarget::YtNextPage);
+                    }
+                    None
+                }
+                YoutubeView::Keyboard => {
+                    if RECT_KB_CANCEL.contains(px, py) {
+                        return Some(HitTarget::KbCancel);
+                    }
+                    if RECT_KB_GO.contains(px, py) {
+                        return Some(HitTarget::KbGo);
+                    }
+                    if RECT_KB_CLEAR.contains(px, py) {
+                        return Some(HitTarget::KbClear);
+                    }
+                    if RECT_KB_SPACE.contains(px, py) {
+                        return Some(HitTarget::KbSpace);
+                    }
+                    if RECT_KB_BKSP.contains(px, py) {
+                        return Some(HitTarget::KbBackspace);
+                    }
+                    for (ch, rect) in keyboard_key_rects() {
+                        if rect.contains(px, py) {
+                            return Some(HitTarget::KbKey(ch));
+                        }
+                    }
+                    None
+                }
+                YoutubeView::Overlay => {
+                    if RECT_OV_QUALITY.contains(px, py) {
+                        Some(HitTarget::OvQuality)
+                    } else if RECT_OV_SEEK_BACK.contains(px, py) {
+                        Some(HitTarget::OvSeekBack)
+                    } else if RECT_OV_PLAY_PAUSE.contains(px, py) {
+                        Some(HitTarget::OvPlayPause)
+                    } else if RECT_OV_SEEK_FWD.contains(px, py) {
+                        Some(HitTarget::OvSeekFwd)
+                    } else if RECT_OV_SEARCH.contains(px, py) {
+                        Some(HitTarget::OvSearch)
+                    } else if RECT_OV_FULLSCREEN.contains(px, py) {
+                        Some(HitTarget::OvFullscreen)
+                    } else if RECT_OV_STOP.contains(px, py) {
+                        Some(HitTarget::OvStop)
+                    } else if RECT_OV_HOME.contains(px, py) {
+                        Some(HitTarget::OvHome)
+                    } else {
+                        None
+                    }
+                }
+            },
         }
     }
 
@@ -332,39 +754,159 @@ impl HudUiState {
             self.restart_armed_until = None;
         }
 
-        let action = match target {
+        match target {
             HitTarget::ToggleWifi => {
                 self.qr_mode = QrMode::Wifi;
-                HudAction::SwitchQr(QrMode::Wifi)
+                (true, Some(HudAction::SwitchQr(QrMode::Wifi)))
             }
             HitTarget::ToggleWebUi => {
                 self.qr_mode = QrMode::WebUi;
-                HudAction::SwitchQr(QrMode::WebUi)
+                (true, Some(HudAction::SwitchQr(QrMode::WebUi)))
             }
-            HitTarget::CardConnect => HudAction::ConnectWireless,
-            HitTarget::CardDisplay => HudAction::CycleDisplayPreset,
+            HitTarget::CardYoutube => {
+                self.page = HudPage::Youtube;
+                self.youtube_view = YoutubeView::Browse;
+                self.overlay_until = None;
+                (true, Some(HudAction::OpenYoutube))
+            }
+            HitTarget::CardDisplay => (true, Some(HudAction::CycleDisplayPreset)),
             HitTarget::CardHealth => {
                 self.page = HudPage::Diagnostics;
-                HudAction::OpenDiagnostics
+                (true, Some(HudAction::OpenDiagnostics))
             }
             HitTarget::CardRestart => {
                 if self.restart_armed_until.is_some_and(|until| now < until) {
                     self.restart_armed_until = None;
                     self.set_feedback("Restarting bridge...", now);
-                    HudAction::RestartBridge
+                    (true, Some(HudAction::RestartBridge))
                 } else {
                     self.restart_armed_until = Some(now + RESTART_CONFIRM_WINDOW);
-                    return (true, None);
+                    (true, None)
                 }
             }
-            HitTarget::DiagSaveSnapshot => HudAction::SaveSnapshot,
+            HitTarget::DiagSaveSnapshot => (true, Some(HudAction::SaveSnapshot)),
             HitTarget::DiagDone => {
                 self.page = HudPage::Main;
-                HudAction::CloseDiagnostics
+                (true, Some(HudAction::CloseDiagnostics))
             }
-            HitTarget::DiagToggleWifiBand => HudAction::ToggleWifiBand,
-        };
-        (true, Some(action))
+            HitTarget::DiagToggleWifiBand => (true, Some(HudAction::ToggleWifiBand)),
+            HitTarget::DiagUpdateYoutube => (true, Some(HudAction::UpdateYoutubeEngine)),
+            HitTarget::AaReturnBubble => {
+                self.page = HudPage::Main;
+                self.overlay_until = None;
+                (true, Some(HudAction::ReturnToAndroidAuto))
+            }
+            HitTarget::YtBackHome => {
+                self.page = HudPage::Main;
+                self.overlay_until = None;
+                (true, Some(HudAction::OpenHome))
+            }
+            HitTarget::YtSearchBar => {
+                self.youtube_view = YoutubeView::Keyboard;
+                (true, None)
+            }
+            HitTarget::YtOpenPlayer => {
+                self.youtube_view = YoutubeView::Overlay;
+                self.overlay_until = Some(now + YT_OVERLAY_DURATION);
+                (true, Some(HudAction::YoutubeOpenOverlay))
+            }
+            HitTarget::YtQuality => (true, Some(HudAction::YoutubeCycleQuality)),
+            HitTarget::YtChip(idx) => {
+                if let Some(&(_, query)) = YT_CHIPS.get(idx as usize) {
+                    self.yt_page = 0;
+                    self.yt_query_input = query.to_string();
+                    (true, Some(HudAction::YoutubeSearch(query.to_string())))
+                } else {
+                    (false, None)
+                }
+            }
+            HitTarget::YtCard(slot) => {
+                let idx = self.yt_page.saturating_mul(YT_PAGE_SIZE) + slot as usize;
+                self.youtube_view = YoutubeView::Overlay;
+                self.overlay_until = Some(now + YT_OVERLAY_DURATION);
+                (true, Some(HudAction::YoutubePlayIndex(idx)))
+            }
+            HitTarget::YtPrevPage => {
+                self.yt_page = self.yt_page.saturating_sub(1);
+                (true, None)
+            }
+            HitTarget::YtNextPage => {
+                let max_page = self.yt_total_results.saturating_sub(1) / YT_PAGE_SIZE;
+                if self.yt_page < max_page {
+                    self.yt_page += 1;
+                }
+                (true, None)
+            }
+            HitTarget::KbKey(ch) => {
+                if self.yt_query_input.chars().count() < 64 {
+                    self.yt_query_input.push(ch.to_ascii_lowercase());
+                }
+                (true, None)
+            }
+            HitTarget::KbSpace => {
+                if !self.yt_query_input.is_empty() && !self.yt_query_input.ends_with(' ') {
+                    self.yt_query_input.push(' ');
+                }
+                (true, None)
+            }
+            HitTarget::KbBackspace => {
+                self.yt_query_input.pop();
+                (true, None)
+            }
+            HitTarget::KbClear => {
+                self.yt_query_input.clear();
+                (true, None)
+            }
+            HitTarget::KbCancel => {
+                self.youtube_view = YoutubeView::Browse;
+                (true, None)
+            }
+            HitTarget::KbGo => {
+                let q = self.yt_query_input.trim().to_string();
+                self.youtube_view = YoutubeView::Browse;
+                self.yt_page = 0;
+                if q.is_empty() {
+                    (true, None)
+                } else {
+                    (true, Some(HudAction::YoutubeSearch(q)))
+                }
+            }
+            HitTarget::OvPlayPause => {
+                self.overlay_until = Some(now + YT_OVERLAY_DURATION);
+                (true, Some(HudAction::YoutubePlayPause))
+            }
+            HitTarget::OvSeekBack => {
+                self.overlay_until = Some(now + YT_OVERLAY_DURATION);
+                (true, Some(HudAction::YoutubeSeekRel(-15_000)))
+            }
+            HitTarget::OvSeekFwd => {
+                self.overlay_until = Some(now + YT_OVERLAY_DURATION);
+                (true, Some(HudAction::YoutubeSeekRel(15_000)))
+            }
+            HitTarget::OvQuality => {
+                self.overlay_until = Some(now + YT_OVERLAY_DURATION);
+                (true, Some(HudAction::YoutubeCycleQuality))
+            }
+            HitTarget::OvSearch => {
+                self.youtube_view = YoutubeView::Browse;
+                self.overlay_until = None;
+                (true, Some(HudAction::YoutubeHoldOverlay))
+            }
+            HitTarget::OvFullscreen => {
+                self.overlay_until = None;
+                (true, Some(HudAction::YoutubeEnterFullscreen))
+            }
+            HitTarget::OvStop => {
+                self.youtube_view = YoutubeView::Browse;
+                self.overlay_until = None;
+                (true, Some(HudAction::YoutubeStop))
+            }
+            HitTarget::OvHome => {
+                self.page = HudPage::Main;
+                self.overlay_until = None;
+                (true, Some(HudAction::YoutubeHoldOverlay))
+            }
+        }
     }
 
     pub fn restart_countdown_secs(&self, now: Instant) -> Option<u64> {
@@ -506,6 +1048,30 @@ const DAY_PALETTE: Palette = Palette {
 struct HudFonts {
     regular: FontRef<'static>,
     bold: FontRef<'static>,
+    thai_regular: FontRef<'static>,
+    thai_bold: FontRef<'static>,
+}
+
+#[derive(Clone, Copy)]
+struct FontPair<'a> {
+    primary: &'a FontRef<'static>,
+    fallback: &'a FontRef<'static>,
+}
+
+impl HudFonts {
+    fn regular(&self) -> FontPair<'_> {
+        FontPair {
+            primary: &self.regular,
+            fallback: &self.thai_regular,
+        }
+    }
+
+    fn bold(&self) -> FontPair<'_> {
+        FontPair {
+            primary: &self.bold,
+            fallback: &self.thai_bold,
+        }
+    }
 }
 
 pub struct HudRenderer {
@@ -519,8 +1085,17 @@ impl HudRenderer {
             .map_err(|e| anyhow!("invalid Roboto-Regular font: {e}"))?;
         let bold = FontRef::try_from_slice(ROBOTO_BOLD)
             .map_err(|e| anyhow!("invalid Roboto-Bold font: {e}"))?;
+        let thai_regular = FontRef::try_from_slice(NOTO_THAI_REGULAR)
+            .map_err(|e| anyhow!("invalid NotoSansThai-Regular font: {e}"))?;
+        let thai_bold = FontRef::try_from_slice(NOTO_THAI_BOLD)
+            .map_err(|e| anyhow!("invalid NotoSansThai-Bold font: {e}"))?;
         Ok(Self {
-            fonts: HudFonts { regular, bold },
+            fonts: HudFonts {
+                regular,
+                bold,
+                thai_regular,
+                thai_bold,
+            },
             rgb: vec![0u8; HUD_W * HUD_H * 3],
         })
     }
@@ -533,6 +1108,8 @@ impl HudRenderer {
         };
 
         let fonts = &self.fonts;
+        let regular = fonts.regular();
+        let bold = fonts.bold();
         let mut canvas = Canvas::new(&mut self.rgb, HUD_W, HUD_H, pal.bg);
 
         // 1. Top header bar
@@ -540,10 +1117,10 @@ impl HudRenderer {
         canvas.fill_rect(0, 48, HUD_W as i32, 1, pal.card_border);
 
         canvas.fill_rounded_rect(20, 13, 22, 22, 6.0, pal.accent);
-        canvas.draw_text_centered(&fonts.bold, 14.0, 31, 29, [255, 255, 255], "C");
-        canvas.draw_text(&fonts.bold, 19.0, 50, 31, pal.text_primary, "CP2AA");
+        canvas.draw_text_centered(bold, 14.0, 31, 29, [255, 255, 255], "C");
+        canvas.draw_text(bold, 19.0, 50, 31, pal.text_primary, "CP2AA");
         canvas.draw_text(
-            &fonts.regular,
+            regular,
             13.0,
             116,
             30,
@@ -560,25 +1137,19 @@ impl HudRenderer {
         } else {
             status_badge(snap, pal)
         };
-        let pill_w =
-            (measure_text(&fonts.bold, 13.0, pill_label) + 28.0).clamp(120.0, 280.0) as i32;
+        let pill_w = (measure_text(bold, 13.0, pill_label) + 28.0).clamp(120.0, 280.0) as i32;
         let pill_x = 185;
         canvas.fill_rounded_rect(pill_x, 10, pill_w, 28, 14.0, pill_fill);
-        canvas.draw_text_centered(
-            &fonts.bold,
-            13.0,
-            pill_x + pill_w / 2,
-            29,
-            pill_fg,
-            pill_label,
-        );
+        canvas.draw_text_centered(bold, 13.0, pill_x + pill_w / 2, 29, pill_fg, pill_label);
 
         let band_str = if snap.wifi_band.eq_ignore_ascii_case("5g") {
             "5G"
         } else {
             "2.4G"
         };
-        let bt_str = if snap.bt_connected {
+        let bt_str = if snap.bt_pan_connected {
+            "BT PAN"
+        } else if snap.bt_connected {
             "BT Linked"
         } else if snap.bt_ready {
             "BT Ready"
@@ -594,9 +1165,9 @@ impl HudRenderer {
             "{} ({})  ·  {}  ·  {}  ·  {}",
             snap.ssid, band_str, bt_str, temp_str, uptime_str
         );
-        let right_w = measure_text(&fonts.regular, 13.5, &right_info) as i32;
+        let right_w = measure_text(regular, 13.5, &right_info) as i32;
         canvas.draw_text(
-            &fonts.regular,
+            regular,
             13.5,
             (HUD_W as i32 - 20 - right_w).max(455),
             30,
@@ -604,138 +1175,138 @@ impl HudRenderer {
             &right_info,
         );
 
-        // 2. Left QR card
-        let left_card = Rect {
-            x: 20,
-            y: 62,
-            w: 248,
-            h: 368,
-        };
-        canvas.fill_rounded_rect(
-            left_card.x,
-            left_card.y,
-            left_card.w,
-            left_card.h,
-            14.0,
-            pal.card_bg,
-        );
-        canvas.stroke_rounded_rect(
-            left_card.x,
-            left_card.y,
-            left_card.w,
-            left_card.h,
-            14.0,
-            1.2,
-            pal.card_border,
-        );
-
-        // Segmented toggle [ Wi-Fi | Web UI ]
-        canvas.fill_rounded_rect(34, 76, 220, 36, 9.0, pal.pill_bg);
-        match ui.qr_mode {
-            QrMode::Wifi => {
-                canvas.fill_rounded_rect(
-                    RECT_TOGGLE_WIFI.x + 2,
-                    RECT_TOGGLE_WIFI.y + 2,
-                    RECT_TOGGLE_WIFI.w - 4,
-                    RECT_TOGGLE_WIFI.h - 4,
-                    7.0,
-                    pal.accent,
-                );
-                canvas.draw_text_centered(&fonts.bold, 14.0, 89, 99, [255, 255, 255], "Wi-Fi");
-                canvas.draw_text_centered(&fonts.bold, 14.0, 199, 99, pal.text_secondary, "Web UI");
-            }
-            QrMode::WebUi => {
-                canvas.fill_rounded_rect(
-                    RECT_TOGGLE_WEB.x + 2,
-                    RECT_TOGGLE_WEB.y + 2,
-                    RECT_TOGGLE_WEB.w - 4,
-                    RECT_TOGGLE_WEB.h - 4,
-                    7.0,
-                    pal.accent,
-                );
-                canvas.draw_text_centered(&fonts.bold, 14.0, 89, 99, pal.text_secondary, "Wi-Fi");
-                canvas.draw_text_centered(&fonts.bold, 14.0, 199, 99, [255, 255, 255], "Web UI");
-            }
-        }
-
-        let qr_payload = match ui.qr_mode {
-            QrMode::Wifi => format_wifi_qr(&snap.ssid, &snap.password),
-            QrMode::WebUi => snap.webui_url.clone(),
-        };
-        canvas.draw_qr_box(46, 124, 196, &qr_payload);
-
-        match ui.qr_mode {
-            QrMode::Wifi => {
-                canvas.draw_text_centered(
-                    &fonts.bold,
-                    14.5,
-                    144,
-                    344,
-                    pal.text_primary,
-                    "Scan to Join Wi-Fi",
-                );
-                let ssid_line = truncate_chars(&format!("SSID: {}", snap.ssid), 28);
-                let pass_line = truncate_chars(&format!("Pass: {}", snap.password), 28);
-                canvas.draw_text_centered(
-                    &fonts.regular,
-                    13.5,
-                    144,
-                    372,
-                    pal.text_secondary,
-                    &ssid_line,
-                );
-                canvas.draw_text_centered(
-                    &fonts.regular,
-                    13.5,
-                    144,
-                    396,
-                    pal.text_muted,
-                    &pass_line,
-                );
-            }
-            QrMode::WebUi => {
-                canvas.draw_text_centered(
-                    &fonts.bold,
-                    14.5,
-                    144,
-                    344,
-                    pal.text_primary,
-                    "Open Setup Portal",
-                );
-                canvas.draw_text_centered(&fonts.bold, 14.5, 144, 373, pal.accent, &snap.webui_url);
-                canvas.draw_text_centered(
-                    &fonts.regular,
-                    12.5,
-                    144,
-                    398,
-                    pal.text_muted,
-                    "Logs, Presets & OTA Updates",
-                );
-            }
-        }
-
-        // 3. Right area: Main 2x2 grid or 6-cell System Diagnostics page
+        // 2. Main content page
         match ui.page {
-            HudPage::Main => draw_main_cards(fonts, &mut canvas, snap, ui, pal, now),
-            HudPage::Diagnostics => draw_diagnostics_page(fonts, &mut canvas, snap, ui, pal),
+            HudPage::Main | HudPage::Diagnostics => {
+                draw_left_qr_card(fonts, &mut canvas, snap, ui, pal);
+                if ui.page == HudPage::Main {
+                    draw_main_cards(fonts, &mut canvas, snap, ui, pal, now);
+                } else {
+                    draw_diagnostics_page(fonts, &mut canvas, snap, ui, pal);
+                }
+                let hint = if snap.aa_state == "connecting" || snap.aa_state == "handshaking" {
+                    "Android Auto handshake in progress — keep phone unlocked"
+                } else {
+                    "Enable BT Tethering for YouTube & Wireless Android Auto"
+                };
+                if snap.aa_session_connected {
+                    canvas.draw_text(regular, 13.0, 24, 458, pal.text_muted, hint);
+                } else {
+                    canvas.draw_text_centered(
+                        regular,
+                        13.5,
+                        (HUD_W / 2) as i32,
+                        462,
+                        pal.text_muted,
+                        hint,
+                    );
+                }
+            }
+            HudPage::Youtube => draw_youtube_page(fonts, &mut canvas, snap, ui, pal, now),
         }
 
-        // 4. Unboxed bottom status hint directly on background
-        let hint = if snap.aa_state == "connecting" || snap.aa_state == "handshaking" {
-            "Android Auto handshake in progress — keep phone unlocked"
-        } else {
-            "Connect Android phone via USB or scan Wi-Fi QR for wireless setup"
-        };
-        canvas.draw_text_centered(
-            &fonts.regular,
-            13.5,
-            (HUD_W / 2) as i32,
-            462,
-            pal.text_muted,
-            hint,
-        );
+        // 3. Floating translucent [ ◀ Android Auto ] return bubble whenever AA session is live
+        if snap.aa_session_connected {
+            draw_aa_return_bubble(
+                fonts,
+                &mut canvas,
+                ui.pressed == Some(HitTarget::AaReturnBubble),
+                pal,
+            );
+        }
 
         &self.rgb
+    }
+}
+
+fn draw_left_qr_card(
+    fonts: &HudFonts,
+    canvas: &mut Canvas<'_>,
+    snap: &HudSnapshot,
+    ui: &HudUiState,
+    pal: &Palette,
+) {
+    let regular = fonts.regular();
+    let bold = fonts.bold();
+    let left_card = Rect {
+        x: 20,
+        y: 62,
+        w: 248,
+        h: 368,
+    };
+    canvas.fill_rounded_rect(
+        left_card.x,
+        left_card.y,
+        left_card.w,
+        left_card.h,
+        14.0,
+        pal.card_bg,
+    );
+    canvas.stroke_rounded_rect(
+        left_card.x,
+        left_card.y,
+        left_card.w,
+        left_card.h,
+        14.0,
+        1.2,
+        pal.card_border,
+    );
+
+    // Segmented toggle [ Wi-Fi | Web UI ]
+    canvas.fill_rounded_rect(34, 76, 220, 36, 9.0, pal.pill_bg);
+    match ui.qr_mode {
+        QrMode::Wifi => {
+            canvas.fill_rounded_rect(
+                RECT_TOGGLE_WIFI.x + 2,
+                RECT_TOGGLE_WIFI.y + 2,
+                RECT_TOGGLE_WIFI.w - 4,
+                RECT_TOGGLE_WIFI.h - 4,
+                7.0,
+                pal.accent,
+            );
+            canvas.draw_text_centered(bold, 14.0, 89, 99, [255, 255, 255], "Wi-Fi");
+            canvas.draw_text_centered(bold, 14.0, 199, 99, pal.text_secondary, "Web UI");
+        }
+        QrMode::WebUi => {
+            canvas.fill_rounded_rect(
+                RECT_TOGGLE_WEB.x + 2,
+                RECT_TOGGLE_WEB.y + 2,
+                RECT_TOGGLE_WEB.w - 4,
+                RECT_TOGGLE_WEB.h - 4,
+                7.0,
+                pal.accent,
+            );
+            canvas.draw_text_centered(bold, 14.0, 89, 99, pal.text_secondary, "Wi-Fi");
+            canvas.draw_text_centered(bold, 14.0, 199, 99, [255, 255, 255], "Web UI");
+        }
+    }
+
+    let qr_payload = match ui.qr_mode {
+        QrMode::Wifi => format_wifi_qr(&snap.ssid, &snap.password),
+        QrMode::WebUi => snap.webui_url.clone(),
+    };
+    canvas.draw_qr_box(46, 124, 196, &qr_payload);
+
+    match ui.qr_mode {
+        QrMode::Wifi => {
+            canvas.draw_text_centered(bold, 14.5, 144, 344, pal.text_primary, "Scan to Join Wi-Fi");
+            let ssid_line = truncate_chars(&format!("SSID: {}", snap.ssid), 28);
+            let pass_line = truncate_chars(&format!("Pass: {}", snap.password), 28);
+            canvas.draw_text_centered(regular, 13.5, 144, 372, pal.text_secondary, &ssid_line);
+            canvas.draw_text_centered(regular, 13.5, 144, 396, pal.text_muted, &pass_line);
+        }
+        QrMode::WebUi => {
+            canvas.draw_text_centered(bold, 14.5, 144, 344, pal.text_primary, "Open Web Remote");
+            canvas.draw_text_centered(bold, 14.5, 144, 373, pal.accent, &snap.webui_url);
+            canvas.draw_text_centered(
+                regular,
+                12.5,
+                144,
+                398,
+                pal.text_muted,
+                "YouTube Remote, Hotspot & Logs",
+            );
+        }
     }
 }
 
@@ -747,62 +1318,61 @@ fn draw_main_cards(
     pal: &Palette,
     now: Instant,
 ) {
-    // Card 1: Connect Wireless
-    let aa_cert_missing = !snap.aa_cert_installed || snap.aa_state == "waiting_for_cert";
-    let connect_sub1 = if aa_cert_missing {
-        "Upload AA TLS cert in Web UI".into()
-    } else if let Some(ref ip) = snap.dhcp_client_ip {
-        format!("Client ready: {ip}")
+    let regular = fonts.regular();
+    let bold = fonts.bold();
+
+    // Card 1: Built-in YouTube (Zero Phone App)
+    let yt_sub1 = if snap.yt_active {
+        snap.yt_title
+            .as_deref()
+            .unwrap_or("YouTube Playing")
+            .to_string()
+    } else if snap.yt_online {
+        format!("Internet: {}", snap.yt_net_source)
+    } else if snap.bt_pan_connected {
+        "BT PAN linked (checking net)".into()
     } else {
-        format!("AP: {} ({} clients)", snap.ssid, snap.wifi_clients)
+        "Built-in Video Browser".into()
     };
-    let connect_sub2 = if aa_cert_missing {
-        "http://192.168.50.1/ (AA Cert)"
-    } else if snap.dhcp_client_ip.is_some() {
-        "Tap to connect Android Auto"
+    let yt_sub2 = if snap.yt_active {
+        if snap.yt_playing {
+            "Tap to open player & queue"
+        } else {
+            "Paused — tap to resume or browse"
+        }
+    } else if snap.yt_online {
+        "Tap to watch & search YouTube"
     } else {
-        "Join Wi-Fi first, then tap to connect"
+        "Pair BT Tethering or Wi-Fi Hotspot"
     };
     draw_card_chrome(
         canvas,
-        RECT_CARD_CONNECT,
-        ui.pressed == Some(HitTarget::CardConnect),
+        RECT_CARD_YOUTUBE,
+        ui.pressed == Some(HitTarget::CardYoutube),
         false,
         pal,
     );
-    draw_wifi_icon(
-        canvas,
-        320,
-        102,
-        if aa_cert_missing {
-            pal.danger
-        } else {
-            pal.accent
-        },
-    );
+    draw_youtube_icon(canvas, 320, 102, pal.danger);
+    canvas.draw_text(bold, 18.0, 356, 108, pal.text_primary, "YouTube");
     canvas.draw_text(
-        &fonts.bold,
-        18.0,
-        356,
-        108,
-        pal.text_primary,
-        "Connect Wireless",
-    );
-    canvas.draw_text(
-        &fonts.regular,
+        regular,
         14.0,
         304,
         152,
         pal.text_secondary,
-        &truncate_chars(&connect_sub1, 29),
+        &truncate_chars(&yt_sub1, 29),
     );
-    canvas.draw_text(&fonts.regular, 13.0, 304, 178, pal.text_muted, connect_sub2);
-    let (tag_bg, tag_fg, tag_text) = if aa_cert_missing {
-        (pal.danger_bg, pal.danger, "CERT REQUIRED")
+    canvas.draw_text(regular, 13.0, 304, 178, pal.text_muted, yt_sub2);
+    let (tag_bg, tag_fg, tag_text) = if snap.yt_active {
+        (pal.ok, [255, 255, 255], "YT PLAYING")
+    } else if snap.yt_online && snap.bt_pan_connected {
+        (pal.accent_soft, pal.ok, "BT NET READY")
+    } else if snap.yt_online {
+        (pal.accent_soft, pal.accent, "HOTSPOT READY")
     } else {
-        (pal.accent_soft, pal.accent, "WIRELESS AA")
+        (pal.pill_bg, pal.text_secondary, "BUILT-IN VIDEO")
     };
-    draw_pill_tag(canvas, &fonts.bold, 304, 200, tag_bg, tag_fg, tag_text);
+    draw_pill_tag(canvas, bold, 304, 200, tag_bg, tag_fg, tag_text);
 
     // Card 2: Display Preset
     let disp_main = format!("{} x {}  @  {} fps", snap.screen_w, snap.screen_h, snap.fps);
@@ -814,17 +1384,10 @@ fn draw_main_cards(
         pal,
     );
     draw_display_icon(canvas, 575, 102, pal.ok);
+    canvas.draw_text(bold, 18.0, 611, 108, pal.text_primary, "Display Preset");
+    canvas.draw_text(bold, 15.0, 559, 152, pal.text_primary, &disp_main);
     canvas.draw_text(
-        &fonts.bold,
-        18.0,
-        611,
-        108,
-        pal.text_primary,
-        "Display Preset",
-    );
-    canvas.draw_text(&fonts.bold, 15.0, 559, 152, pal.text_primary, &disp_main);
-    canvas.draw_text(
-        &fonts.regular,
+        regular,
         13.0,
         559,
         178,
@@ -833,7 +1396,7 @@ fn draw_main_cards(
     );
     draw_pill_tag(
         canvas,
-        &fonts.bold,
+        bold,
         559,
         200,
         pal.pill_bg,
@@ -846,8 +1409,13 @@ fn draw_main_cards(
         .cpu_temp_c
         .map(|t| format!("{t:.1}°C"))
         .unwrap_or_else(|| "n/a".into());
+    let pan_txt = if snap.bt_pan_connected {
+        snap.bt_pan_iface.as_deref().unwrap_or("bnep0")
+    } else {
+        "off"
+    };
     let health_line1 = format!("USB: {}  ·  Temp: {temp_txt}", snap.usb_role);
-    let health_line2 = format!("AirPlay: {}", snap.carplay_stage);
+    let health_line2 = format!("BT PAN: {pan_txt}  ·  AA: {}", snap.aa_state);
     draw_card_chrome(
         canvas,
         RECT_CARD_HEALTH,
@@ -856,16 +1424,9 @@ fn draw_main_cards(
         pal,
     );
     draw_pulse_icon(canvas, 320, 293, pal.ok);
+    canvas.draw_text(bold, 18.0, 356, 299, pal.text_primary, "System Health");
     canvas.draw_text(
-        &fonts.bold,
-        18.0,
-        356,
-        299,
-        pal.text_primary,
-        "System Health",
-    );
-    canvas.draw_text(
-        &fonts.regular,
+        regular,
         14.0,
         304,
         343,
@@ -873,7 +1434,7 @@ fn draw_main_cards(
         &truncate_chars(&health_line1, 30),
     );
     canvas.draw_text(
-        &fonts.regular,
+        regular,
         13.0,
         304,
         369,
@@ -882,7 +1443,7 @@ fn draw_main_cards(
     );
     draw_pill_tag(
         canvas,
-        &fonts.bold,
+        bold,
         304,
         391,
         pal.pill_bg,
@@ -902,9 +1463,9 @@ fn draw_main_cards(
     );
     draw_restart_icon(canvas, 575, 293, if armed { pal.danger } else { pal.warn });
     if let Some(secs) = countdown {
-        canvas.draw_text(&fonts.bold, 18.0, 611, 299, pal.danger, "Confirm Restart?");
+        canvas.draw_text(bold, 18.0, 611, 299, pal.danger, "Confirm Restart?");
         canvas.draw_text(
-            &fonts.bold,
+            bold,
             14.5,
             559,
             343,
@@ -912,33 +1473,18 @@ fn draw_main_cards(
             &format!("Tap again within {secs}s to reset"),
         );
         canvas.draw_text(
-            &fonts.regular,
+            regular,
             13.0,
             559,
             369,
             pal.text_secondary,
             "Resets USB gadget & bridge services",
         );
-        draw_pill_tag(
-            canvas,
-            &fonts.bold,
-            559,
-            391,
-            pal.danger,
-            [255, 255, 255],
-            "ARMED",
-        );
+        draw_pill_tag(canvas, bold, 559, 391, pal.danger, [255, 255, 255], "ARMED");
     } else {
+        canvas.draw_text(bold, 18.0, 611, 299, pal.text_primary, "Restart Bridge");
         canvas.draw_text(
-            &fonts.bold,
-            18.0,
-            611,
-            299,
-            pal.text_primary,
-            "Restart Bridge",
-        );
-        canvas.draw_text(
-            &fonts.regular,
+            regular,
             14.0,
             559,
             343,
@@ -946,7 +1492,7 @@ fn draw_main_cards(
             "Recover CarPlay or USB session",
         );
         canvas.draw_text(
-            &fonts.regular,
+            regular,
             13.0,
             559,
             369,
@@ -955,7 +1501,7 @@ fn draw_main_cards(
         );
         draw_pill_tag(
             canvas,
-            &fonts.bold,
+            bold,
             559,
             391,
             pal.pill_bg,
@@ -972,14 +1518,8 @@ fn draw_diagnostics_page(
     ui: &HudUiState,
     pal: &Palette,
 ) {
-    canvas.draw_text(
-        &fonts.bold,
-        19.0,
-        286,
-        88,
-        pal.text_primary,
-        "System Diagnostics",
-    );
+    let bold = fonts.bold();
+    canvas.draw_text(bold, 19.0, 286, 88, pal.text_primary, "System Diagnostics");
 
     // Save Snapshot button
     let save_bg = if ui.pressed == Some(HitTarget::DiagSaveSnapshot) {
@@ -1005,7 +1545,7 @@ fn draw_diagnostics_page(
         pal.card_border,
     );
     canvas.draw_text_centered(
-        &fonts.bold,
+        bold,
         13.5,
         RECT_DIAG_SAVE.x + RECT_DIAG_SAVE.w / 2,
         RECT_DIAG_SAVE.y + 24,
@@ -1028,7 +1568,7 @@ fn draw_diagnostics_page(
         done_bg,
     );
     canvas.draw_text_centered(
-        &fonts.bold,
+        bold,
         14.0,
         RECT_DIAG_DONE.x + RECT_DIAG_DONE.w / 2,
         RECT_DIAG_DONE.y + 24,
@@ -1036,6 +1576,20 @@ fn draw_diagnostics_page(
         "Done",
     );
 
+    let aa_diag = if snap.aa_native_paused {
+        format!("native_paused ({} frm)", snap.aa_frames)
+    } else {
+        format!("{} ({} frm)", snap.aa_state, snap.aa_frames)
+    };
+    let pan_diag = if snap.bt_pan_connected {
+        format!(
+            "{} · {}",
+            snap.bt_pan_iface.as_deref().unwrap_or("bnep0"),
+            snap.yt_net_source
+        )
+    } else {
+        format!("Down · {} Wi-Fi cli", snap.wifi_clients)
+    };
     let cells: [(&str, String); 6] = [
         (
             "USB ROLE & MODE",
@@ -1045,18 +1599,8 @@ fn draw_diagnostics_page(
             "CARPLAY STAGE",
             format!("{} · {}", snap.carplay_stage, snap.phase),
         ),
-        (
-            "ANDROID AUTO",
-            format!("{} ({} frm)", snap.aa_state, snap.aa_frames),
-        ),
-        (
-            "WI-FI AP CLIENTS",
-            format!(
-                "{} online ({})",
-                snap.wifi_clients,
-                snap.dhcp_client_ip.as_deref().unwrap_or("none")
-            ),
-        ),
+        ("ANDROID AUTO", aa_diag),
+        ("BT PAN & NET", pan_diag),
         (
             "THERMAL & LOAD",
             format!(
@@ -1087,9 +1631,9 @@ fn draw_diagnostics_page(
         let cy = 112 + row * (ch + 8);
         canvas.fill_rounded_rect(cx, cy, cw, ch, 12.0, pal.card_bg);
         canvas.stroke_rounded_rect(cx, cy, cw, ch, 12.0, 1.0, pal.card_border);
-        canvas.draw_text(&fonts.bold, 11.5, cx + 16, cy + 26, pal.text_muted, label);
+        canvas.draw_text(bold, 11.5, cx + 16, cy + 26, pal.text_muted, label);
         canvas.draw_text(
-            &fonts.bold,
+            bold,
             15.0,
             cx + 16,
             cy + 56,
@@ -1098,8 +1642,8 @@ fn draw_diagnostics_page(
         );
     }
 
-    let band_pressed = ui.pressed == Some(HitTarget::DiagToggleWifiBand);
-    let band_bg = if band_pressed {
+    // Bottom Left: Wi-Fi Band toggle
+    let band_bg = if ui.pressed == Some(HitTarget::DiagToggleWifiBand) {
         pal.card_pressed
     } else {
         pal.card_bg
@@ -1127,32 +1671,839 @@ fn draw_diagnostics_page(
         band_border,
     );
     let band_label = if snap.wifi_band.eq_ignore_ascii_case("5g") {
-        format!("Wi-Fi Band: 5G (ch {})  ·  Tap for 2.4G", snap.wifi_channel)
+        format!("Wi-Fi: 5G (ch {})  ->  2.4G", snap.wifi_channel)
     } else {
-        format!(
-            "Wi-Fi Band: 2.4G (ch {})  ·  Tap for 5G (ch 149)",
-            snap.wifi_channel
-        )
+        format!("Wi-Fi: 2.4G (ch {})  ->  5G", snap.wifi_channel)
     };
     canvas.draw_text_centered(
-        &fonts.bold,
-        13.5,
+        bold,
+        13.0,
         RECT_DIAG_WIFI_BAND.x + RECT_DIAG_WIFI_BAND.w / 2,
         RECT_DIAG_WIFI_BAND.y + 23,
         pal.text_primary,
         &band_label,
     );
+
+    // Bottom Right: Update YouTube (yt-dlp)
+    let upd_bg = if ui.pressed == Some(HitTarget::DiagUpdateYoutube) {
+        pal.card_pressed
+    } else {
+        pal.card_bg
+    };
+    canvas.fill_rounded_rect(
+        RECT_DIAG_UPDATE_YT.x,
+        RECT_DIAG_UPDATE_YT.y,
+        RECT_DIAG_UPDATE_YT.w,
+        RECT_DIAG_UPDATE_YT.h,
+        10.0,
+        upd_bg,
+    );
+    canvas.stroke_rounded_rect(
+        RECT_DIAG_UPDATE_YT.x,
+        RECT_DIAG_UPDATE_YT.y,
+        RECT_DIAG_UPDATE_YT.w,
+        RECT_DIAG_UPDATE_YT.h,
+        10.0,
+        1.5,
+        if snap.yt_updating {
+            pal.accent
+        } else {
+            pal.card_border
+        },
+    );
+    let upd_label = if snap.yt_updating {
+        "Updating yt-dlp..."
+    } else {
+        "Update YouTube"
+    };
+    canvas.draw_text_centered(
+        bold,
+        13.0,
+        RECT_DIAG_UPDATE_YT.x + RECT_DIAG_UPDATE_YT.w / 2,
+        RECT_DIAG_UPDATE_YT.y + 23,
+        pal.text_primary,
+        upd_label,
+    );
+}
+
+fn draw_aa_return_bubble(fonts: &HudFonts, canvas: &mut Canvas<'_>, pressed: bool, pal: &Palette) {
+    let bg = if pressed { pal.accent } else { [15, 23, 42] };
+    canvas.draw_translucent_pill_rgba(RECT_AA_RETURN_BUBBLE, 20.0, bg, 0.84, pal.accent);
+    canvas.draw_text_centered(
+        fonts.bold(),
+        14.0,
+        RECT_AA_RETURN_BUBBLE.x + RECT_AA_RETURN_BUBBLE.w / 2,
+        RECT_AA_RETURN_BUBBLE.y + 25,
+        [248, 250, 252],
+        "< Android Auto",
+    );
+}
+
+fn draw_youtube_page(
+    fonts: &HudFonts,
+    canvas: &mut Canvas<'_>,
+    snap: &HudSnapshot,
+    ui: &HudUiState,
+    pal: &Palette,
+    now: Instant,
+) {
+    match ui.youtube_view {
+        YoutubeView::Browse => draw_youtube_browse(fonts, canvas, snap, ui, pal),
+        YoutubeView::Keyboard => draw_youtube_keyboard(fonts, canvas, ui, pal),
+        YoutubeView::Overlay => draw_youtube_overlay(fonts, canvas, snap, ui, pal, now),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BtnStyle {
+    pressed: bool,
+    primary: bool,
+}
+
+fn draw_button_rect(
+    canvas: &mut Canvas<'_>,
+    fonts: FontPair<'_>,
+    r: Rect,
+    style: BtnStyle,
+    pal: &Palette,
+    label: &str,
+    px_size: f32,
+) {
+    let bg = if style.primary {
+        if style.pressed {
+            pal.text_secondary
+        } else {
+            pal.accent
+        }
+    } else if style.pressed {
+        pal.card_pressed
+    } else {
+        pal.card_bg
+    };
+    let fg = if style.primary {
+        [255, 255, 255]
+    } else {
+        pal.text_primary
+    };
+    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 10.0, bg);
+    if !style.primary {
+        canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 10.0, 1.2, pal.card_border);
+    }
+    canvas.draw_text_centered(fonts, px_size, r.x + r.w / 2, r.y + r.h / 2 + 5, fg, label);
+}
+
+fn draw_youtube_browse(
+    fonts: &HudFonts,
+    canvas: &mut Canvas<'_>,
+    snap: &HudSnapshot,
+    ui: &HudUiState,
+    pal: &Palette,
+) {
+    let bold = fonts.bold();
+    let regular = fonts.regular();
+
+    // 1. Sub-header toolbar
+    draw_button_rect(
+        canvas,
+        bold,
+        RECT_YT_BACK,
+        BtnStyle {
+            pressed: ui.pressed == Some(HitTarget::YtBackHome),
+            primary: false,
+        },
+        pal,
+        "< Home",
+        13.5,
+    );
+
+    let sb_bg = if ui.pressed == Some(HitTarget::YtSearchBar) {
+        pal.card_pressed
+    } else {
+        pal.card_bg
+    };
+    canvas.fill_rounded_rect(
+        RECT_YT_SEARCH_BAR.x,
+        RECT_YT_SEARCH_BAR.y,
+        RECT_YT_SEARCH_BAR.w,
+        RECT_YT_SEARCH_BAR.h,
+        10.0,
+        sb_bg,
+    );
+    canvas.stroke_rounded_rect(
+        RECT_YT_SEARCH_BAR.x,
+        RECT_YT_SEARCH_BAR.y,
+        RECT_YT_SEARCH_BAR.w,
+        RECT_YT_SEARCH_BAR.h,
+        10.0,
+        1.2,
+        pal.card_border,
+    );
+    let search_txt = if !snap.yt_query.is_empty() {
+        format!("Search: {}", snap.yt_query)
+    } else if !ui.yt_query_input.is_empty() {
+        format!("Search: {}", ui.yt_query_input)
+    } else {
+        "Search YouTube (EN / Thai via Web)...".into()
+    };
+    canvas.draw_text(
+        regular,
+        14.0,
+        RECT_YT_SEARCH_BAR.x + 14,
+        RECT_YT_SEARCH_BAR.y + 24,
+        pal.text_secondary,
+        &truncate_chars(&search_txt, 34),
+    );
+
+    draw_button_rect(
+        canvas,
+        bold,
+        RECT_YT_OPEN_PLAYER,
+        BtnStyle {
+            pressed: ui.pressed == Some(HitTarget::YtOpenPlayer),
+            primary: snap.yt_active,
+        },
+        pal,
+        if snap.yt_active {
+            "> Now Playing"
+        } else {
+            "> Player"
+        },
+        13.5,
+    );
+    draw_button_rect(
+        canvas,
+        bold,
+        RECT_YT_QUALITY,
+        BtnStyle {
+            pressed: ui.pressed == Some(HitTarget::YtQuality),
+            primary: false,
+        },
+        pal,
+        snap.yt_quality.label(),
+        12.5,
+    );
+
+    // 2. Quick category chips (Thai & EN)
+    for (idx, ((label, query), rect)) in YT_CHIPS.iter().zip(RECT_YT_CHIPS.iter()).enumerate() {
+        let active = snap.yt_query.eq_ignore_ascii_case(query) || snap.yt_query == *query;
+        draw_button_rect(
+            canvas,
+            bold,
+            *rect,
+            BtnStyle {
+                pressed: ui.pressed == Some(HitTarget::YtChip(idx as u8)),
+                primary: active,
+            },
+            pal,
+            label,
+            13.5,
+        );
+    }
+
+    // 3. 2x2 video results grid
+    let page_start = ui.yt_page.saturating_mul(YT_PAGE_SIZE);
+    if snap.yt_searching {
+        canvas.fill_rounded_rect(20, 144, 760, 278, 14.0, pal.card_bg);
+        canvas.draw_text_centered(
+            bold,
+            18.0,
+            400,
+            274,
+            pal.text_primary,
+            "Searching YouTube...",
+        );
+        canvas.draw_text_centered(
+            regular,
+            14.0,
+            400,
+            306,
+            pal.text_secondary,
+            &truncate_chars(&snap.yt_query, 44),
+        );
+    } else if snap.yt_results.is_empty() {
+        canvas.fill_rounded_rect(20, 144, 760, 278, 14.0, pal.card_bg);
+        canvas.stroke_rounded_rect(20, 144, 760, 278, 14.0, 1.2, pal.card_border);
+        let headline = if !snap.yt_online {
+            "Offline — Enable BT Tethering on phone or Hotspot in Web UI"
+        } else {
+            "Tap a category chip or Search to load videos"
+        };
+        canvas.draw_text_centered(bold, 16.5, 400, 260, pal.text_primary, headline);
+        let sub = snap
+            .yt_error
+            .as_deref()
+            .unwrap_or("Remote control & Thai typing also at http://192.168.50.1/");
+        canvas.draw_text_centered(
+            regular,
+            13.5,
+            400,
+            294,
+            pal.text_muted,
+            &truncate_chars(sub, 68),
+        );
+    } else {
+        for (slot, rect) in RECT_YT_CARDS.iter().enumerate() {
+            let Some(item) = snap.yt_results.get(page_start + slot) else {
+                continue;
+            };
+            let is_playing = snap.yt_video_id.as_deref() == Some(item.video_id.as_str());
+            let bg = if ui.pressed == Some(HitTarget::YtCard(slot as u8)) {
+                pal.card_pressed
+            } else {
+                pal.card_bg
+            };
+            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 12.0, bg);
+            canvas.stroke_rounded_rect(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                12.0,
+                if is_playing { 2.0 } else { 1.2 },
+                if is_playing {
+                    pal.accent
+                } else {
+                    pal.card_border
+                },
+            );
+
+            // 144x81 thumbnail slot
+            let thumb_x = rect.x + 12;
+            let thumb_y = rect.y + 18;
+            if let Some(ref thumb) = item.thumb_rgb {
+                canvas.blit_rgb(
+                    Rect {
+                        x: thumb_x,
+                        y: thumb_y,
+                        w: 144,
+                        h: 81,
+                    },
+                    thumb.0,
+                    thumb.1,
+                    &thumb.2,
+                );
+            } else {
+                canvas.fill_rounded_rect(thumb_x, thumb_y, 144, 81, 8.0, pal.pill_bg);
+                draw_play_triangle(canvas, thumb_x + 72, thumb_y + 40, 14, pal.text_muted);
+            }
+            if !item.duration_text.is_empty() {
+                let dur = truncate_chars(&item.duration_text, 9);
+                let dw = (measure_text(bold, 11.0, &dur) + 12.0).clamp(32.0, 68.0) as i32;
+                canvas.fill_rounded_rect(
+                    thumb_x + 140 - dw,
+                    thumb_y + 59,
+                    dw,
+                    18,
+                    4.0,
+                    [10, 14, 22],
+                );
+                canvas.draw_text_centered(
+                    bold,
+                    11.0,
+                    thumb_x + 140 - dw / 2,
+                    thumb_y + 72,
+                    [255, 255, 255],
+                    &dur,
+                );
+            }
+
+            let text_x = rect.x + 168;
+            let (line1, line2) = wrap_two_lines(bold, 14.0, &item.title, 192.0);
+            canvas.draw_text(bold, 14.0, text_x, rect.y + 34, pal.text_primary, &line1);
+            if !line2.is_empty() {
+                canvas.draw_text(bold, 14.0, text_x, rect.y + 54, pal.text_primary, &line2);
+            }
+            canvas.draw_text(
+                regular,
+                12.5,
+                text_x,
+                rect.y + 80,
+                pal.text_muted,
+                &truncate_chars(&item.channel, 24),
+            );
+            let (p_bg, p_fg, p_txt) = if is_playing {
+                (pal.accent, [255, 255, 255], "NOW PLAYING")
+            } else {
+                (pal.pill_bg, pal.text_secondary, "TAP TO PLAY")
+            };
+            draw_pill_tag(canvas, bold, text_x, rect.y + 96, p_bg, p_fg, p_txt);
+        }
+    }
+
+    // 4. Bottom pager + network badge
+    let total_pages = snap.yt_results.len().max(1).div_ceil(YT_PAGE_SIZE);
+    let cur_page = (ui.yt_page + 1).min(total_pages);
+    draw_button_rect(
+        canvas,
+        bold,
+        RECT_YT_PREV_PAGE,
+        BtnStyle {
+            pressed: ui.pressed == Some(HitTarget::YtPrevPage),
+            primary: false,
+        },
+        pal,
+        "< Prev",
+        13.5,
+    );
+    canvas.draw_text_centered(
+        bold,
+        14.0,
+        194,
+        457,
+        pal.text_secondary,
+        &format!("Page {cur_page}/{total_pages}"),
+    );
+    draw_button_rect(
+        canvas,
+        bold,
+        RECT_YT_NEXT_PAGE,
+        BtnStyle {
+            pressed: ui.pressed == Some(HitTarget::YtNextPage),
+            primary: false,
+        },
+        pal,
+        "Next >",
+        13.5,
+    );
+    let net_label = if snap.yt_online {
+        snap.yt_net_source.as_str()
+    } else {
+        "Offline"
+    };
+    draw_pill_tag(
+        canvas,
+        bold,
+        384,
+        442,
+        if snap.yt_online {
+            pal.accent_soft
+        } else {
+            pal.danger_bg
+        },
+        if snap.yt_online { pal.ok } else { pal.danger },
+        net_label,
+    );
+}
+
+fn draw_youtube_keyboard(
+    fonts: &HudFonts,
+    canvas: &mut Canvas<'_>,
+    ui: &HudUiState,
+    pal: &Palette,
+) {
+    let bold = fonts.bold();
+    let regular = fonts.regular();
+
+    draw_button_rect(
+        canvas,
+        bold,
+        RECT_KB_CANCEL,
+        BtnStyle {
+            pressed: ui.pressed == Some(HitTarget::KbCancel),
+            primary: false,
+        },
+        pal,
+        "< Cancel",
+        13.5,
+    );
+    canvas.fill_rounded_rect(
+        RECT_KB_INPUT.x,
+        RECT_KB_INPUT.y,
+        RECT_KB_INPUT.w,
+        RECT_KB_INPUT.h,
+        10.0,
+        pal.card_bg,
+    );
+    canvas.stroke_rounded_rect(
+        RECT_KB_INPUT.x,
+        RECT_KB_INPUT.y,
+        RECT_KB_INPUT.w,
+        RECT_KB_INPUT.h,
+        10.0,
+        1.5,
+        pal.accent,
+    );
+    let prompt_txt = format!("{}_", ui.yt_query_input);
+    canvas.draw_text(
+        bold,
+        16.5,
+        RECT_KB_INPUT.x + 14,
+        RECT_KB_INPUT.y + 27,
+        pal.text_primary,
+        &truncate_chars(&prompt_txt, 42),
+    );
+    draw_button_rect(
+        canvas,
+        bold,
+        RECT_KB_GO,
+        BtnStyle {
+            pressed: ui.pressed == Some(HitTarget::KbGo),
+            primary: true,
+        },
+        pal,
+        "Search",
+        14.5,
+    );
+
+    for (ch, rect) in keyboard_key_rects() {
+        let mut buf = [0u8; 4];
+        let label = ch.encode_utf8(&mut buf);
+        draw_button_rect(
+            canvas,
+            bold,
+            rect,
+            BtnStyle {
+                pressed: ui.pressed == Some(HitTarget::KbKey(ch)),
+                primary: false,
+            },
+            pal,
+            label,
+            18.0,
+        );
+    }
+
+    draw_button_rect(
+        canvas,
+        bold,
+        RECT_KB_CLEAR,
+        BtnStyle {
+            pressed: ui.pressed == Some(HitTarget::KbClear),
+            primary: false,
+        },
+        pal,
+        "Clear",
+        15.0,
+    );
+    draw_button_rect(
+        canvas,
+        bold,
+        RECT_KB_SPACE,
+        BtnStyle {
+            pressed: ui.pressed == Some(HitTarget::KbSpace),
+            primary: false,
+        },
+        pal,
+        "Space",
+        15.0,
+    );
+    draw_button_rect(
+        canvas,
+        bold,
+        RECT_KB_BKSP,
+        BtnStyle {
+            pressed: ui.pressed == Some(HitTarget::KbBackspace),
+            primary: false,
+        },
+        pal,
+        "Backspace",
+        15.0,
+    );
+
+    canvas.draw_text(
+        regular,
+        13.0,
+        24,
+        458,
+        pal.text_muted,
+        "Search Thai/EN from phone browser at http://192.168.50.1/",
+    );
+}
+
+fn draw_youtube_overlay(
+    fonts: &HudFonts,
+    canvas: &mut Canvas<'_>,
+    snap: &HudSnapshot,
+    ui: &HudUiState,
+    pal: &Palette,
+    now: Instant,
+) {
+    let bold = fonts.bold();
+    let regular = fonts.regular();
+
+    // Dark cinema backdrop + top translucent info card
+    canvas.draw_translucent_pill_rgba(
+        Rect {
+            x: 20,
+            y: 58,
+            w: 760,
+            h: 82,
+        },
+        14.0,
+        [17, 24, 39],
+        0.88,
+        pal.card_border,
+    );
+    if let Some(ref vid) = snap.yt_video_id {
+        if let Some(thumb) = snap
+            .yt_results
+            .iter()
+            .find(|it| it.video_id == *vid)
+            .and_then(|it| it.thumb_rgb.as_ref())
+        {
+            canvas.blit_rgb(
+                Rect {
+                    x: 32,
+                    y: 68,
+                    w: 112,
+                    h: 63,
+                },
+                thumb.0,
+                thumb.1,
+                &thumb.2,
+            );
+        }
+    }
+
+    let title = snap.yt_title.as_deref().unwrap_or("YouTube Player");
+    let channel = snap.yt_channel.as_deref().unwrap_or("Built-in YouTube");
+    let info_x = if snap.yt_video_id.is_some() { 158 } else { 36 };
+    canvas.draw_text(
+        bold,
+        16.5,
+        info_x,
+        88,
+        [248, 250, 252],
+        &truncate_chars(title, 42),
+    );
+    let status_sub = if snap.yt_loading {
+        format!("Loading stream...  ·  {channel}")
+    } else if !snap.yt_codec_label.is_empty() {
+        format!("{channel}  ·  {}", snap.yt_codec_label)
+    } else {
+        channel.to_string()
+    };
+    canvas.draw_text(
+        regular,
+        13.0,
+        info_x,
+        114,
+        [148, 163, 184],
+        &truncate_chars(&status_sub, 52),
+    );
+
+    canvas.draw_translucent_pill_rgba(
+        RECT_OV_QUALITY,
+        12.0,
+        if ui.pressed == Some(HitTarget::OvQuality) {
+            pal.accent
+        } else {
+            pal.pill_bg
+        },
+        0.86,
+        pal.card_border,
+    );
+    canvas.draw_text_centered(
+        bold,
+        12.5,
+        RECT_OV_QUALITY.x + RECT_OV_QUALITY.w / 2,
+        RECT_OV_QUALITY.y + 28,
+        [248, 250, 252],
+        snap.yt_quality.label(),
+    );
+
+    // Center transport buttons
+    let ov_note = if snap.yt_loading {
+        snap.yt_error
+            .as_deref()
+            .unwrap_or("Extracting stream & buffering audio/video...")
+            .to_string()
+    } else if snap.yt_playing {
+        if let Some(secs) = ui.overlay_countdown_secs(now) {
+            format!("Auto Full Screen in {secs}s")
+        } else {
+            "Playing (Audio Live)".into()
+        }
+    } else if let Some(ref err) = snap.yt_error {
+        err.clone()
+    } else {
+        "Paused".into()
+    };
+    canvas.draw_text_centered(
+        regular,
+        13.5,
+        400,
+        172,
+        pal.text_secondary,
+        &truncate_chars(&ov_note, 64),
+    );
+
+    canvas.draw_translucent_pill_rgba(
+        RECT_OV_SEEK_BACK,
+        16.0,
+        if ui.pressed == Some(HitTarget::OvSeekBack) {
+            pal.card_pressed
+        } else {
+            [21, 32, 51]
+        },
+        0.84,
+        pal.card_border,
+    );
+    canvas.draw_text_centered(
+        bold,
+        17.0,
+        RECT_OV_SEEK_BACK.x + RECT_OV_SEEK_BACK.w / 2,
+        RECT_OV_SEEK_BACK.y + 42,
+        [248, 250, 252],
+        "<< 15s",
+    );
+
+    canvas.draw_translucent_pill_rgba(
+        RECT_OV_PLAY_PAUSE,
+        20.0,
+        if ui.pressed == Some(HitTarget::OvPlayPause) {
+            pal.text_secondary
+        } else {
+            pal.accent
+        },
+        0.88,
+        pal.accent,
+    );
+    canvas.draw_text_centered(
+        bold,
+        20.0,
+        RECT_OV_PLAY_PAUSE.x + RECT_OV_PLAY_PAUSE.w / 2,
+        RECT_OV_PLAY_PAUSE.y + 53,
+        [255, 255, 255],
+        if snap.yt_playing {
+            "|| Pause"
+        } else {
+            "> Play"
+        },
+    );
+
+    canvas.draw_translucent_pill_rgba(
+        RECT_OV_SEEK_FWD,
+        16.0,
+        if ui.pressed == Some(HitTarget::OvSeekFwd) {
+            pal.card_pressed
+        } else {
+            [21, 32, 51]
+        },
+        0.84,
+        pal.card_border,
+    );
+    canvas.draw_text_centered(
+        bold,
+        17.0,
+        RECT_OV_SEEK_FWD.x + RECT_OV_SEEK_FWD.w / 2,
+        RECT_OV_SEEK_FWD.y + 42,
+        [248, 250, 252],
+        "15s >>",
+    );
+
+    // Progress bar + timestamp
+    let bar_x = 40;
+    let bar_y = 316;
+    let bar_w = 720;
+    canvas.fill_rounded_rect(bar_x, bar_y, bar_w, 10, 5.0, pal.pill_bg);
+    if snap.yt_duration_ms > 0 {
+        let ratio = (snap.yt_position_ms as f64 / snap.yt_duration_ms as f64).clamp(0.0, 1.0);
+        let fill_w = ((bar_w as f64) * ratio).round() as i32;
+        if fill_w > 6 {
+            canvas.fill_rounded_rect(bar_x, bar_y, fill_w, 10, 5.0, pal.accent);
+        }
+    }
+    canvas.draw_text(
+        regular,
+        13.0,
+        bar_x,
+        348,
+        pal.text_secondary,
+        &format_ms(snap.yt_position_ms),
+    );
+    let dur_txt = if snap.yt_duration_ms > 0 {
+        format_ms(snap.yt_duration_ms)
+    } else {
+        "Live".into()
+    };
+    let dw = measure_text(regular, 13.0, &dur_txt) as i32;
+    canvas.draw_text(
+        regular,
+        13.0,
+        bar_x + bar_w - dw,
+        348,
+        pal.text_secondary,
+        &dur_txt,
+    );
+
+    // Bottom overlay controls
+    draw_button_rect(
+        canvas,
+        bold,
+        RECT_OV_SEARCH,
+        BtnStyle {
+            pressed: ui.pressed == Some(HitTarget::OvSearch),
+            primary: false,
+        },
+        pal,
+        "Browse / Search",
+        13.5,
+    );
+    draw_button_rect(
+        canvas,
+        bold,
+        RECT_OV_FULLSCREEN,
+        BtnStyle {
+            pressed: ui.pressed == Some(HitTarget::OvFullscreen),
+            primary: true,
+        },
+        pal,
+        "Full Screen",
+        14.0,
+    );
+    draw_button_rect(
+        canvas,
+        bold,
+        RECT_OV_STOP,
+        BtnStyle {
+            pressed: ui.pressed == Some(HitTarget::OvStop),
+            primary: false,
+        },
+        pal,
+        "Stop",
+        14.0,
+    );
+    draw_button_rect(
+        canvas,
+        bold,
+        RECT_OV_HOME,
+        BtnStyle {
+            pressed: ui.pressed == Some(HitTarget::OvHome),
+            primary: false,
+        },
+        pal,
+        "Home",
+        14.0,
+    );
+
+    canvas.draw_text(
+        regular,
+        13.0,
+        24,
+        458,
+        pal.text_muted,
+        "Tap anywhere during Full Screen to show controls",
+    );
 }
 
 fn status_badge<'a>(snap: &'a HudSnapshot, pal: &'a Palette) -> (&'a str, [u8; 3], [u8; 3]) {
-    if snap.cast_streaming {
-        return ("CAST ACTIVE", pal.ok, [255, 255, 255]);
+    if snap.yt_active && snap.yt_playing {
+        return ("YOUTUBE PLAYING", pal.ok, [255, 255, 255]);
+    }
+    if snap.yt_active && snap.yt_loading {
+        return ("YOUTUBE LOADING", pal.accent, [255, 255, 255]);
     }
     if !snap.aa_cert_installed || snap.aa_state == "waiting_for_cert" {
         return ("AA CERT MISSING", pal.danger_bg, pal.danger);
     }
+    if snap.aa_native_paused {
+        return ("AA PAUSED (IN MENU)", pal.accent_soft, pal.accent);
+    }
     if snap.aa_state != "waiting_for_phone" && !snap.aa_state.is_empty() {
         return ("ANDROID AUTO LINKING", pal.ok, [255, 255, 255]);
+    }
+    if snap.bt_pan_connected {
+        return ("BT TETHERING READY", pal.accent_soft, pal.ok);
     }
     if snap.wifi_clients > 0 {
         return ("WI-FI CLIENT READY", pal.accent_soft, pal.accent);
@@ -1171,6 +2522,18 @@ fn format_uptime(secs: u64) -> String {
     }
 }
 
+fn format_ms(ms: u64) -> String {
+    let total = ms / 1000;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for (idx, ch) in s.chars().enumerate() {
@@ -1181,6 +2544,37 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+fn wrap_two_lines(font: FontPair<'_>, px_size: f32, text: &str, max_w: f32) -> (String, String) {
+    let mut line1 = String::new();
+    let mut rest_idx = text.len();
+    for (byte_idx, ch) in text.char_indices() {
+        line1.push(ch);
+        if measure_text(font, px_size, &line1) > max_w {
+            line1.pop();
+            rest_idx = byte_idx;
+            break;
+        }
+    }
+    let rem = text[rest_idx..].trim_start();
+    if rem.is_empty() {
+        return (line1, String::new());
+    }
+    let mut line2 = String::new();
+    let mut truncated = false;
+    for ch in rem.chars() {
+        line2.push(ch);
+        if measure_text(font, px_size, &line2) > max_w - 14.0 {
+            line2.pop();
+            truncated = true;
+            break;
+        }
+    }
+    if truncated {
+        line2.push_str("...");
+    }
+    (line1, line2)
 }
 
 fn draw_card_chrome(canvas: &mut Canvas<'_>, r: Rect, pressed: bool, danger: bool, pal: &Palette) {
@@ -1206,7 +2600,7 @@ fn draw_card_chrome(canvas: &mut Canvas<'_>, r: Rect, pressed: bool, danger: boo
 
 fn draw_pill_tag(
     canvas: &mut Canvas<'_>,
-    font: &FontRef<'static>,
+    font: FontPair<'_>,
     x: i32,
     y: i32,
     bg: [u8; 3],
@@ -1218,10 +2612,36 @@ fn draw_pill_tag(
     canvas.draw_text(font, 11.0, x + 9, y + 14, fg, label);
 }
 
-fn draw_wifi_icon(canvas: &mut Canvas<'_>, cx: i32, cy: i32, color: [u8; 3]) {
-    canvas.draw_arc(cx, cy + 8, 16.0, 2.6, -2.35, -0.79, color);
-    canvas.draw_arc(cx, cy + 8, 10.0, 2.5, -2.35, -0.79, color);
-    canvas.fill_circle(cx, cy + 9, 2.7, color);
+fn draw_youtube_icon(canvas: &mut Canvas<'_>, cx: i32, cy: i32, color: [u8; 3]) {
+    canvas.fill_rounded_rect(cx - 16, cy - 11, 32, 22, 6.0, color);
+    draw_play_triangle(canvas, cx + 1, cy, 6, [255, 255, 255]);
+}
+
+fn draw_play_triangle(canvas: &mut Canvas<'_>, cx: i32, cy: i32, half_h: i32, color: [u8; 3]) {
+    let x0 = cx - (half_h / 2).max(2);
+    let w = ((half_h as f32) * 1.4).round() as i32;
+    for dy in -half_h..=half_h {
+        let span = (((half_h - dy.abs()) as f32 / half_h as f32) * w as f32).round() as i32;
+        if span > 0 {
+            canvas.fill_rect(x0, cy + dy, span, 1, color);
+        }
+    }
+}
+
+const fn is_thai_combining_mark(ch: char) -> bool {
+    matches!(ch as u32, 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E)
+}
+
+fn resolve_glyph(fonts: FontPair<'_>, ch: char) -> (&FontRef<'static>, GlyphId, bool) {
+    let p_gid = fonts.primary.glyph_id(ch);
+    if p_gid.0 != 0 {
+        return (fonts.primary, p_gid, false);
+    }
+    let f_gid = fonts.fallback.glyph_id(ch);
+    if f_gid.0 != 0 {
+        return (fonts.fallback, f_gid, true);
+    }
+    (fonts.primary, p_gid, false)
 }
 
 fn draw_display_icon(canvas: &mut Canvas<'_>, cx: i32, cy: i32, color: [u8; 3]) {
@@ -1360,18 +2780,6 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn fill_circle(&mut self, cx: i32, cy: i32, radius: f32, color: [u8; 3]) {
-        let ir = radius.ceil() as i32 + 1;
-        for py in (cy - ir)..=(cy + ir) {
-            for px in (cx - ir)..=(cx + ir) {
-                let d = ((px - cx) as f32).hypot((py - cy) as f32) - radius;
-                if d < 0.5 {
-                    self.blend_px(px, py, color, (0.5 - d).clamp(0.0, 1.0));
-                }
-            }
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn draw_arc(
         &mut self,
@@ -1427,6 +2835,80 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    fn draw_translucent_pill_rgba(
+        &mut self,
+        rect: Rect,
+        r: f32,
+        bg: [u8; 3],
+        alpha: f32,
+        border: [u8; 3],
+    ) {
+        let x0 = rect.x.max(0);
+        let y0 = rect.y.max(0);
+        let x1 = (rect.x + rect.w).min(self.w as i32);
+        let y1 = (rect.y + rect.h).min(self.h as i32);
+        let hw = rect.w as f32 * 0.5;
+        let hh = rect.h as f32 * 0.5;
+        let cx = rect.x as f32 + hw;
+        let cy = rect.y as f32 + hh;
+        let r = r.min(hw).min(hh);
+        let bx = hw - r;
+        let by = hh - r;
+        let border_w = 1.4_f32;
+        for py in y0..y1 {
+            let dy = (py as f32 + 0.5 - cy).abs() - by;
+            for px in x0..x1 {
+                let dx = (px as f32 + 0.5 - cx).abs() - bx;
+                let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
+                if dist < 0.5 {
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    let border_cov = if dist > -border_w {
+                        ((dist + border_w) / border_w).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    self.blend_px(px, py, bg, alpha * cov);
+                    if border_cov > 0.01 {
+                        self.blend_px(px, py, border, (alpha + 0.12).min(1.0) * cov * border_cov);
+                    }
+                }
+            }
+        }
+    }
+
+    fn blit_rgb(&mut self, dst: Rect, src_w: u32, src_h: u32, src_rgb: &[u8]) {
+        if src_w == 0 || src_h == 0 || dst.w <= 0 || dst.h <= 0 {
+            return;
+        }
+        let expected = (src_w as usize)
+            .saturating_mul(src_h as usize)
+            .saturating_mul(3);
+        if src_rgb.len() < expected {
+            return;
+        }
+        let sw = src_w as usize;
+        let sh = src_h as usize;
+        let dw = dst.w as usize;
+        let dh = dst.h as usize;
+        for row in 0..dh {
+            let py = dst.y + row as i32;
+            if py < 0 || py >= self.h as i32 {
+                continue;
+            }
+            let sy = (row * sh / dh).min(sh - 1);
+            for col in 0..dw {
+                let px = dst.x + col as i32;
+                if px < 0 || px >= self.w as i32 {
+                    continue;
+                }
+                let sx = (col * sw / dw).min(sw - 1);
+                let sidx = (sy * sw + sx) * 3;
+                let didx = (py as usize * self.w + px as usize) * 3;
+                self.rgb[didx..didx + 3].copy_from_slice(&src_rgb[sidx..sidx + 3]);
+            }
+        }
+    }
+
     fn draw_qr_box(&mut self, x: i32, y: i32, box_px: i32, payload: &str) {
         self.fill_rounded_rect(x, y, box_px, box_px, 10.0, [255, 255, 255]);
         let Ok(code) = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M) else {
@@ -1456,25 +2938,28 @@ impl<'a> Canvas<'a> {
 
     fn draw_text(
         &mut self,
-        font: &FontRef<'static>,
+        fonts: FontPair<'_>,
         px_size: f32,
         x: i32,
         baseline_y: i32,
         color: [u8; 3],
         text: &str,
     ) {
-        let scaled = font.as_scaled(PxScale::from(px_size));
+        let scale = PxScale::from(px_size);
+        let scaled_p = fonts.primary.as_scaled(scale);
+        let scaled_f = fonts.fallback.as_scaled(scale);
         let mut cursor_x = x as f32;
-        let mut prev_glyph = None;
+        let mut prev_glyph: Option<(bool, GlyphId)> = None;
         for ch in text.chars() {
-            let gid = font.glyph_id(ch);
-            if let Some(prev) = prev_glyph {
-                cursor_x += scaled.kern(prev, gid);
+            let (font, gid, is_fb) = resolve_glyph(fonts, ch);
+            let scaled = if is_fb { &scaled_f } else { &scaled_p };
+            if let Some((prev_fb, prev_gid)) = prev_glyph {
+                if prev_fb == is_fb {
+                    cursor_x += scaled.kern(prev_gid, gid);
+                }
             }
-            let glyph = gid.with_scale_and_position(
-                PxScale::from(px_size),
-                ab_glyph::point(cursor_x, baseline_y as f32),
-            );
+            let glyph =
+                gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y as f32));
             if let Some(outlined) = font.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
                 outlined.draw(|gx, gy, cov| {
@@ -1486,23 +2971,25 @@ impl<'a> Canvas<'a> {
                     );
                 });
             }
-            cursor_x += scaled.h_advance(gid);
-            prev_glyph = Some(gid);
+            if !is_thai_combining_mark(ch) {
+                cursor_x += scaled.h_advance(gid);
+            }
+            prev_glyph = Some((is_fb, gid));
         }
     }
 
     fn draw_text_centered(
         &mut self,
-        font: &FontRef<'static>,
+        fonts: FontPair<'_>,
         px_size: f32,
         center_x: i32,
         baseline_y: i32,
         color: [u8; 3],
         text: &str,
     ) {
-        let w = measure_text(font, px_size, text);
+        let w = measure_text(fonts, px_size, text);
         self.draw_text(
-            font,
+            fonts,
             px_size,
             center_x - (w * 0.5).round() as i32,
             baseline_y,
@@ -1512,17 +2999,24 @@ impl<'a> Canvas<'a> {
     }
 }
 
-fn measure_text(font: &FontRef<'static>, px_size: f32, text: &str) -> f32 {
-    let scaled = font.as_scaled(PxScale::from(px_size));
+fn measure_text(fonts: FontPair<'_>, px_size: f32, text: &str) -> f32 {
+    let scale = PxScale::from(px_size);
+    let scaled_p = fonts.primary.as_scaled(scale);
+    let scaled_f = fonts.fallback.as_scaled(scale);
     let mut w = 0.0;
-    let mut prev = None;
+    let mut prev: Option<(bool, GlyphId)> = None;
     for ch in text.chars() {
-        let gid = font.glyph_id(ch);
-        if let Some(p) = prev {
-            w += scaled.kern(p, gid);
+        let (_, gid, is_fb) = resolve_glyph(fonts, ch);
+        let scaled = if is_fb { &scaled_f } else { &scaled_p };
+        if let Some((prev_fb, p)) = prev {
+            if prev_fb == is_fb {
+                w += scaled.kern(p, gid);
+            }
         }
-        w += scaled.h_advance(gid);
-        prev = Some(gid);
+        if !is_thai_combining_mark(ch) {
+            w += scaled.h_advance(gid);
+        }
+        prev = Some((is_fb, gid));
     }
     w
 }
@@ -1668,6 +3162,37 @@ impl HudHandle {
         action
     }
 
+    pub fn open_youtube(&self) {
+        let (m, cv) = &*self.state;
+        {
+            let mut ui = m.lock().unwrap();
+            ui.page = HudPage::Youtube;
+            ui.youtube_view = YoutubeView::Browse;
+            ui.overlay_until = None;
+            ui.yt_hold_pending = true;
+            ui.restart_armed_until = None;
+            ui.pressed = None;
+        }
+        self.render_dirty.store(true, Ordering::Relaxed);
+        cv.notify_all();
+    }
+
+    pub fn open_youtube_overlay(&self) {
+        let now = Instant::now();
+        let (m, cv) = &*self.state;
+        {
+            let mut ui = m.lock().unwrap();
+            ui.page = HudPage::Youtube;
+            ui.youtube_view = YoutubeView::Overlay;
+            ui.overlay_until = Some(now + YT_OVERLAY_DURATION);
+            ui.yt_hold_pending = false;
+            ui.restart_armed_until = None;
+            ui.pressed = None;
+        }
+        self.render_dirty.store(true, Ordering::Relaxed);
+        cv.notify_all();
+    }
+
     pub fn set_feedback(&self, msg: impl Into<String>) {
         let (m, cv) = &*self.state;
         m.lock().unwrap().set_feedback(msg, Instant::now());
@@ -1678,31 +3203,33 @@ impl HudHandle {
     pub fn execute_action(&self, action: HudAction, deps: &HudActionDeps) {
         match action {
             HudAction::SwitchQr(_) | HudAction::OpenDiagnostics | HudAction::CloseDiagnostics => {}
-            HudAction::ConnectWireless => {
-                if let Some(ref bridge) = deps.aa {
-                    let st = bridge.status();
-                    match evaluate_connect_wireless(
-                        st.cert_installed,
-                        &st.state,
-                        first_dhcp_client_ip(),
-                    ) {
-                        ConnectOutcome::MissingCert => {
-                            tracing::warn!(
-                                "hud: Connect Wireless blocked — missing AA TLS headunit cert"
-                            );
-                            self.set_feedback("Upload AA TLS cert at 192.168.50.1");
-                        }
-                        ConnectOutcome::NoWifiClient => {
-                            self.set_feedback("No phone on Wi-Fi yet");
-                        }
-                        ConnectOutcome::Dial(target) => {
-                            bridge.send_input(AaInputCmd::ConnectTcp(target));
-                            tracing::info!(%target, "hud: dialing wireless Android Auto Head Unit Server");
-                            self.set_feedback(format!("Dialing {}...", target.ip()));
+            HudAction::OpenHome => {
+                if let Some(ref yt) = deps.youtube {
+                    if yt.is_active() {
+                        yt.hold_overlay();
+                    }
+                }
+            }
+            HudAction::OpenYoutube => {
+                let mut should_search = false;
+                if let Some(ref yt) = deps.youtube {
+                    if yt.is_active() {
+                        yt.hold_overlay();
+                    }
+                    let st = yt.status();
+                    if st.online && !st.searching && st.results.is_empty() {
+                        let (m, _) = &*self.state;
+                        let mut ui = m.lock().unwrap();
+                        if !ui.yt_initial_search_done {
+                            ui.yt_initial_search_done = true;
+                            should_search = true;
                         }
                     }
-                } else {
-                    self.set_feedback("AA bridge disabled in dev mode");
+                    if should_search {
+                        let _ = yt.send_cmd(YoutubeCmd::Search {
+                            query: YT_INITIAL_QUERY.to_string(),
+                        });
+                    }
                 }
             }
             HudAction::CycleDisplayPreset => {
@@ -1808,32 +3335,104 @@ impl HudHandle {
                     })
                     .ok();
             }
+            HudAction::UpdateYoutubeEngine => {
+                if let Some(ref yt) = deps.youtube {
+                    match yt.send_cmd(YoutubeCmd::UpdateEngine) {
+                        Ok(()) => self.set_feedback("Updating YouTube engine..."),
+                        Err(e) => self.set_feedback(format!("Update failed: {e}")),
+                    }
+                } else {
+                    self.set_feedback("YouTube engine unavailable");
+                }
+            }
+            HudAction::ReturnToAndroidAuto => {
+                if let Some(ref yt) = deps.youtube {
+                    let _ = yt.send_cmd(YoutubeCmd::Stop);
+                }
+                if let Some(ref bridge) = deps.aa {
+                    bridge.send_input(AaInputCmd::SetYoutubeAudioActive(false));
+                    bridge.send_input(AaInputCmd::SetVideoFocus { projected: true });
+                    self.set_feedback("Returning to Android Auto");
+                }
+            }
+            HudAction::YoutubeSearch(query) => {
+                if let Some(ref yt) = deps.youtube {
+                    if let Err(e) = yt.send_cmd(YoutubeCmd::Search { query }) {
+                        self.set_feedback(format!("Search failed: {e}"));
+                    }
+                }
+            }
+            HudAction::YoutubePlayIndex(idx) => {
+                if let Some(ref yt) = deps.youtube {
+                    let st = yt.status();
+                    if let Some(item) = st.results.get(idx) {
+                        if let Err(e) = yt.send_cmd(YoutubeCmd::PlayVideo {
+                            video_id: item.video_id.clone(),
+                            title: item.title.clone(),
+                            channel: item.channel.clone(),
+                        }) {
+                            self.set_feedback(format!("Play failed: {e}"));
+                        }
+                    } else {
+                        let (m, cv) = &*self.state;
+                        let mut ui = m.lock().unwrap();
+                        ui.youtube_view = YoutubeView::Browse;
+                        ui.overlay_until = None;
+                        self.render_dirty.store(true, Ordering::Relaxed);
+                        cv.notify_all();
+                    }
+                }
+            }
+            HudAction::YoutubeCycleQuality => {
+                if let Some(ref yt) = deps.youtube {
+                    let cur = yt.status().quality;
+                    let next = match cur {
+                        YoutubeQuality::Auto => YoutubeQuality::Smooth360p,
+                        YoutubeQuality::Smooth360p => YoutubeQuality::Sharp480p,
+                        YoutubeQuality::Sharp480p => YoutubeQuality::Auto,
+                    };
+                    if let Err(e) = yt.send_cmd(YoutubeCmd::SetQuality { quality: next }) {
+                        self.set_feedback(format!("Quality change failed: {e}"));
+                    } else {
+                        self.set_feedback(format!("Quality: {}", next.label()));
+                    }
+                }
+            }
+            HudAction::YoutubePlayPause => {
+                if let Some(ref yt) = deps.youtube {
+                    let _ = yt.send_cmd(YoutubeCmd::PlayPause);
+                }
+            }
+            HudAction::YoutubeSeekRel(delta_ms) => {
+                if let Some(ref yt) = deps.youtube {
+                    let _ = yt.send_cmd(YoutubeCmd::SeekRel { delta_ms });
+                }
+            }
+            HudAction::YoutubeEnterFullscreen => {
+                if let Some(ref yt) = deps.youtube {
+                    let _ = yt.send_cmd(YoutubeCmd::EnterFullscreen);
+                }
+            }
+            HudAction::YoutubeStop => {
+                if let Some(ref yt) = deps.youtube {
+                    let _ = yt.send_cmd(YoutubeCmd::Stop);
+                }
+            }
+            HudAction::YoutubeOpenOverlay => {
+                if let Some(ref yt) = deps.youtube {
+                    yt.show_overlay();
+                }
+            }
+            HudAction::YoutubeHoldOverlay => {
+                if let Some(ref yt) = deps.youtube {
+                    yt.hold_overlay();
+                }
+            }
             HudAction::RestartBridge => {
                 tracing::warn!("hud: 2-tap Restart Bridge confirmed");
                 let _ = deps.control.try_send(ControlCmd::SoftUsbReset);
             }
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ConnectOutcome {
-    MissingCert,
-    NoWifiClient,
-    Dial(SocketAddr),
-}
-
-fn evaluate_connect_wireless(
-    cert_installed: bool,
-    aa_state: &str,
-    client_ip: Option<std::net::IpAddr>,
-) -> ConnectOutcome {
-    if !cert_installed || aa_state == "waiting_for_cert" {
-        return ConnectOutcome::MissingCert;
-    }
-    match client_ip {
-        Some(ip) => ConnectOutcome::Dial(SocketAddr::new(ip, AA_HEAD_UNIT_SERVER_PORT)),
-        None => ConnectOutcome::NoWifiClient,
     }
 }
 
@@ -1848,10 +3447,13 @@ struct HudRenderSig {
     wifi_clients: u32,
     bt_ready: bool,
     bt_connected: bool,
-    cast_streaming: bool,
+    bt_pan_connected: bool,
+    bt_pan_iface: Option<String>,
     dhcp_client_ip: Option<String>,
     aa_cert_installed: bool,
     aa_state: String,
+    aa_session_connected: bool,
+    aa_native_paused: bool,
     carplay_stage: String,
     phase: String,
     usb_role: String,
@@ -1865,6 +3467,24 @@ struct HudRenderSig {
     night_mode: bool,
     qr_mode: QrMode,
     page: HudPage,
+    youtube_view: YoutubeView,
+    yt_page: usize,
+    yt_query_input: String,
+    yt_active: bool,
+    yt_playing: bool,
+    yt_loading: bool,
+    yt_searching: bool,
+    yt_video_id: Option<String>,
+    yt_title: Option<String>,
+    yt_quality: YoutubeQuality,
+    yt_codec_label: String,
+    yt_online: bool,
+    yt_net_source: String,
+    yt_updating: bool,
+    yt_error: Option<String>,
+    yt_pos_s: Option<u64>,
+    yt_ov_secs: Option<u64>,
+    yt_results_sig: Vec<(String, bool)>,
     pressed: Option<HitTarget>,
     restart_secs: Option<u64>,
     feedback: Option<String>,
@@ -1873,6 +3493,8 @@ struct HudRenderSig {
 impl HudRenderSig {
     fn from(snap: &HudSnapshot, ui: &HudUiState, now: Instant) -> Self {
         let diag = ui.page == HudPage::Diagnostics;
+        let on_yt = ui.page == HudPage::Youtube;
+        let on_ov = on_yt && ui.youtube_view == YoutubeView::Overlay;
         let temp_bucket = snap.cpu_temp_c.map(|c| {
             let scale = if diag { 10.0 } else { 2.0 };
             (c * scale).round() as i32
@@ -1890,6 +3512,14 @@ impl HudRenderSig {
             .as_ref()
             .filter(|(_, until)| now < *until)
             .map(|(msg, _)| msg.clone());
+        let yt_results_sig = if on_yt {
+            snap.yt_results
+                .iter()
+                .map(|it| (it.video_id.clone(), it.thumb_rgb.is_some()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
             uptime_m: snap.uptime_s / 60,
             ssid: snap.ssid.clone(),
@@ -1900,10 +3530,13 @@ impl HudRenderSig {
             wifi_clients: snap.wifi_clients,
             bt_ready: snap.bt_ready,
             bt_connected: snap.bt_connected,
-            cast_streaming: snap.cast_streaming,
+            bt_pan_connected: snap.bt_pan_connected,
+            bt_pan_iface: snap.bt_pan_iface.clone(),
             dhcp_client_ip: snap.dhcp_client_ip.clone(),
             aa_cert_installed: snap.aa_cert_installed,
             aa_state: snap.aa_state.clone(),
+            aa_session_connected: snap.aa_session_connected,
+            aa_native_paused: snap.aa_native_paused,
             carplay_stage: snap.carplay_stage.clone(),
             phase: snap.phase.clone(),
             usb_role: snap.usb_role.clone(),
@@ -1917,6 +3550,28 @@ impl HudRenderSig {
             night_mode: ui.night_mode,
             qr_mode: ui.qr_mode,
             page: ui.page,
+            youtube_view: ui.youtube_view,
+            yt_page: ui.yt_page,
+            yt_query_input: if on_yt {
+                ui.yt_query_input.clone()
+            } else {
+                String::new()
+            },
+            yt_active: snap.yt_active,
+            yt_playing: snap.yt_playing,
+            yt_loading: snap.yt_loading,
+            yt_searching: snap.yt_searching,
+            yt_video_id: snap.yt_video_id.clone(),
+            yt_title: snap.yt_title.clone(),
+            yt_quality: snap.yt_quality,
+            yt_codec_label: snap.yt_codec_label.clone(),
+            yt_online: snap.yt_online,
+            yt_net_source: snap.yt_net_source.clone(),
+            yt_updating: snap.yt_updating,
+            yt_error: snap.yt_error.clone(),
+            yt_pos_s: on_ov.then_some(snap.yt_position_ms / 1000),
+            yt_ov_secs: on_ov.then(|| ui.overlay_countdown_secs(now)).flatten(),
+            yt_results_sig,
             pressed: ui.pressed,
             restart_secs: ui.restart_countdown_secs(now),
             feedback,
@@ -1932,7 +3587,7 @@ pub struct HudActionDeps {
     pub config_path: PathBuf,
     pub aa: Option<AaBridgeHandle>,
     pub aa_cfg: Arc<StdMutex<AaConfig>>,
-    pub cast: Option<CastHandle>,
+    pub youtube: Option<YoutubeHandle>,
     pub control: mpsc::Sender<ControlCmd>,
 }
 
@@ -1979,8 +3634,11 @@ pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) ->
 
             while !stop.load(Ordering::Relaxed) {
                 let aa_streaming = deps.aa.as_ref().is_some_and(AaBridgeHandle::is_streaming);
-                let cast_streaming = deps.cast.as_ref().is_some_and(CastHandle::is_streaming);
-                if aa_streaming || cast_streaming {
+                let yt_fullscreen = deps
+                    .youtube
+                    .as_ref()
+                    .is_some_and(YoutubeHandle::is_fullscreen_video);
+                if aa_streaming || yt_fullscreen {
                     was_paused = true;
                     let (m, cv) = &*hud_worker.state;
                     let g = m.lock().unwrap();
@@ -2001,13 +3659,77 @@ pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) ->
 
                 let snap = collect_snapshot(&deps, hostapd_path);
                 let mut ui_interactive = now < active_until;
+                let mut trigger_hold_overlay = false;
+                let mut trigger_initial_search = false;
+                let mut trigger_enter_fullscreen = false;
                 let ui_copy = {
                     let (m, _) = &*hud_worker.state;
                     let mut ui = m.lock().unwrap();
                     let _ = ui.tick_timers(now);
+                    if ui.yt_hold_pending {
+                        ui.yt_hold_pending = false;
+                        trigger_hold_overlay = true;
+                    }
+                    ui.aa_session_connected = snap.aa_session_connected;
+                    ui.yt_total_results = snap.yt_results.len();
+                    let max_page = snap.yt_results.len().saturating_sub(1) / YT_PAGE_SIZE;
+                    ui.yt_page = ui.yt_page.min(max_page);
+
+                    if ui.page == HudPage::Youtube
+                        && ui.youtube_view == YoutubeView::Browse
+                        && !ui.yt_initial_search_done
+                        && snap.yt_online
+                        && !snap.yt_searching
+                        && snap.yt_results.is_empty()
+                    {
+                        ui.yt_initial_search_done = true;
+                        trigger_initial_search = true;
+                    }
+
+                    if ui.page == HudPage::Youtube && ui.youtube_view == YoutubeView::Overlay {
+                        if !snap.yt_active && !snap.yt_loading && snap.yt_error.is_none() {
+                            ui.youtube_view = YoutubeView::Browse;
+                            ui.overlay_until = None;
+                        } else if snap.yt_loading && snap.yt_active {
+                            ui.overlay_until = Some(now + YT_OVERLAY_DURATION);
+                        } else if snap.yt_active
+                            && snap.yt_playing
+                            && !snap.yt_loading
+                            && ui.take_expired_overlay(now)
+                        {
+                            trigger_enter_fullscreen = true;
+                        }
+                    }
+
                     ui_interactive |= ui.restart_armed_until.is_some();
+                    ui_interactive |= ui.page == HudPage::Youtube
+                        && ui.youtube_view == YoutubeView::Overlay
+                        && ui.overlay_until.is_some()
+                        && snap.yt_playing
+                        && !snap.yt_loading;
                     ui.clone()
                 };
+
+                if trigger_hold_overlay {
+                    if let Some(ref yt) = deps.youtube {
+                        if yt.is_active() {
+                            yt.hold_overlay();
+                        }
+                    }
+                }
+                if trigger_initial_search {
+                    if let Some(ref yt) = deps.youtube {
+                        let _ = yt.send_cmd(YoutubeCmd::Search {
+                            query: YT_INITIAL_QUERY.to_string(),
+                        });
+                    }
+                }
+                if trigger_enter_fullscreen {
+                    if let Some(ref yt) = deps.youtube {
+                        let _ = yt.send_cmd(YoutubeCmd::EnterFullscreen);
+                    }
+                }
+
                 let sig = HudRenderSig::from(&snap, &ui_copy, now);
                 let dirty =
                     ui_dirty || last_sig.as_ref() != Some(&sig) || encoder.cached_yuv.is_none();
@@ -2065,14 +3787,39 @@ fn collect_snapshot(deps: &HudActionDeps, hostapd_path: &Path) -> HudSnapshot {
         .map(|c| (c.width, c.height))
         .unwrap_or((800, 480));
     let aa_live = deps.aa.as_ref().map(AaBridgeHandle::status);
-    let (aa_cert_installed, aa_state, aa_frames) = match aa_live {
-        Some(st) => (st.cert_installed, st.state, st.frames_forwarded),
+    let (
+        aa_cert_installed,
+        aa_state,
+        aa_frames,
+        aa_session_connected,
+        aa_native_paused,
+        bt_pan_connected,
+        bt_pan_iface,
+    ) = match aa_live {
+        Some(st) => (
+            st.cert_installed,
+            st.state,
+            st.frames_forwarded,
+            st.session_connected,
+            st.native_paused,
+            st.bt_pan_connected,
+            st.bt_pan_iface,
+        ),
         None => (
             telem.aa.cert_installed,
             telem.aa.state,
             telem.aa.frames_forwarded,
+            telem.aa.session_connected,
+            telem.aa.native_paused,
+            telem.aa.bt_pan_connected,
+            telem.aa.bt_pan_iface,
         ),
     };
+    let yt: YoutubeState = deps
+        .youtube
+        .as_ref()
+        .map(YoutubeHandle::status)
+        .unwrap_or(telem.youtube);
     HudSnapshot {
         ssid,
         password,
@@ -2082,12 +3829,14 @@ fn collect_snapshot(deps: &HudActionDeps, hostapd_path: &Path) -> HudSnapshot {
         wifi_clients: count_wifi_clients(),
         bt_ready: telem.aa.bt_ready,
         bt_connected: telem.aa.bt_connected_device.is_some(),
-        cast_streaming: deps.cast.as_ref().is_some_and(CastHandle::is_streaming)
-            || telem.cast.streaming,
+        bt_pan_connected,
+        bt_pan_iface,
         dhcp_client_ip: first_dhcp_client_ip().map(|ip| ip.to_string()),
         aa_cert_installed,
         aa_state,
         aa_frames,
+        aa_session_connected,
+        aa_native_paused,
         carplay_stage: telem.carplay_stage.unwrap_or_else(|| "idle".into()),
         phase: format!("{:?}", telem.phase),
         usb_role: format!("{:?}", telem.usb_role).to_lowercase(),
@@ -2101,6 +3850,25 @@ fn collect_snapshot(deps: &HudActionDeps, hostapd_path: &Path) -> HudSnapshot {
         ring_depth: telem.ring.depth,
         ring_dropped: telem.ring.dropped,
         uptime_s: telem.uptime_s,
+        yt_active: yt.active,
+        yt_playing: yt.playing,
+        yt_loading: yt.loading,
+        yt_searching: yt.searching,
+        yt_fullscreen: yt.fullscreen_video,
+        yt_video_id: yt.video_id,
+        yt_title: yt.title,
+        yt_channel: yt.channel,
+        yt_duration_ms: yt.duration_ms,
+        yt_position_ms: yt.position_ms,
+        yt_quality: yt.quality,
+        yt_codec_label: yt.codec_label,
+        yt_online: yt.online,
+        yt_net_source: yt.net_source,
+        yt_updating: yt.updating_engine,
+        yt_update_status: yt.update_status,
+        yt_query: yt.query,
+        yt_results: yt.results,
+        yt_error: yt.last_error,
     }
 }
 
@@ -2265,7 +4033,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_wifi_band_toggle_and_cast_status_render() {
+    fn diagnostics_wifi_band_toggle_and_youtube_status_render() {
         let mut ui = HudUiState::default();
         let t0 = Instant::now();
 
@@ -2275,13 +4043,20 @@ mod tests {
         assert_eq!(act, Some(HudAction::OpenDiagnostics));
         assert_eq!(ui.page, HudPage::Diagnostics);
 
-        // Tap Wi-Fi Band toggle button inside RECT_DIAG_WIFI_BAND (x: 284..780, y: 394..430)
-        let _ = ui.on_touch(true, 500, 412, 800, 480, t0 + Duration::from_secs(1));
+        // Tap Wi-Fi Band toggle button inside RECT_DIAG_WIFI_BAND (x: 284..570, y: 394..430)
+        let _ = ui.on_touch(true, 420, 412, 800, 480, t0 + Duration::from_secs(1));
         let (changed, act) =
-            ui.on_touch(false, 500, 412, 800, 480, t0 + Duration::from_millis(1040));
+            ui.on_touch(false, 420, 412, 800, 480, t0 + Duration::from_millis(1040));
         assert!(changed);
         assert_eq!(act, Some(HudAction::ToggleWifiBand));
         assert_eq!(ui.page, HudPage::Diagnostics);
+
+        // Tap Update YouTube inside RECT_DIAG_UPDATE_YT (x: 582..780, y: 394..430)
+        let _ = ui.on_touch(true, 680, 412, 800, 480, t0 + Duration::from_millis(1200));
+        let (changed, act) =
+            ui.on_touch(false, 680, 412, 800, 480, t0 + Duration::from_millis(1240));
+        assert!(changed);
+        assert_eq!(act, Some(HudAction::UpdateYoutubeEngine));
 
         let mut renderer = HudRenderer::new().unwrap();
         let base_snap = HudSnapshot::default();
@@ -2290,7 +4065,12 @@ mod tests {
             wifi_channel: 149,
             bt_ready: true,
             bt_connected: true,
-            cast_streaming: true,
+            bt_pan_connected: true,
+            bt_pan_iface: Some("bnep0".into()),
+            yt_online: true,
+            yt_net_source: "BT Tethering".into(),
+            yt_active: true,
+            yt_playing: true,
             ..HudSnapshot::default()
         };
         let base_rgb = renderer
@@ -2304,7 +4084,7 @@ mod tests {
     }
 
     #[test]
-    fn minute_uptime_cert_missing_badge_connect_guard_and_idr_only() {
+    fn minute_uptime_cert_missing_badge_and_idr_only() {
         assert_eq!(format_uptime(0), "0m");
         assert_eq!(format_uptime(59), "0m");
         assert_eq!(format_uptime(65), "1m");
@@ -2320,21 +4100,14 @@ mod tests {
 
         snap.aa_cert_installed = true;
         snap.aa_state = "waiting_for_phone".into();
+        snap.bt_pan_connected = true;
+        assert_eq!(status_badge(&snap, &NIGHT_PALETTE).0, "BT TETHERING READY");
+
+        snap.bt_pan_connected = false;
         assert_eq!(status_badge(&snap, &NIGHT_PALETTE).0, "WI-FI CLIENT READY");
 
-        let client_ip: std::net::IpAddr = "192.168.50.35".parse().unwrap();
-        assert_eq!(
-            evaluate_connect_wireless(false, "waiting_for_cert", Some(client_ip)),
-            ConnectOutcome::MissingCert
-        );
-        assert_eq!(
-            evaluate_connect_wireless(true, "waiting_for_phone", None),
-            ConnectOutcome::NoWifiClient
-        );
-        assert_eq!(
-            evaluate_connect_wireless(true, "waiting_for_phone", Some(client_ip)),
-            ConnectOutcome::Dial(SocketAddr::new(client_ip, AA_HEAD_UNIT_SERVER_PORT))
-        );
+        snap.aa_native_paused = true;
+        assert_eq!(status_badge(&snap, &NIGHT_PALETTE).0, "AA PAUSED (IN MENU)");
 
         let handle = HudHandle::new();
         handle.render_dirty.store(false, Ordering::Relaxed);
@@ -2365,5 +4138,165 @@ mod tests {
             HudRenderSig::from(&s2, &ui, now),
             HudRenderSig::from(&s3, &ui, now)
         );
+    }
+
+    #[test]
+    fn thai_font_fallback_combining_marks_and_translucent_pill_blit() {
+        let mut renderer = HudRenderer::new().unwrap();
+        let bold = renderer.fonts.bold();
+        let (_, gid_a, fb_a) = resolve_glyph(bold, 'A');
+        assert!(!fb_a);
+        assert_ne!(gid_a.0, 0);
+
+        let (_, gid_ko, fb_ko) = resolve_glyph(bold, 'ก');
+        assert!(fb_ko);
+        assert_ne!(gid_ko.0, 0);
+
+        let w_base = measure_text(bold, 16.0, "ก");
+        let w_marks = measure_text(bold, 16.0, "กี้");
+        assert!(
+            (w_base - w_marks).abs() < 0.01,
+            "Thai combining marks must consume zero horizontal advance (base={w_base}, marks={w_marks})"
+        );
+
+        let thumb_bytes = vec![220u8; 144 * 81 * 3];
+        let snap = HudSnapshot {
+            aa_session_connected: true,
+            yt_online: true,
+            yt_net_source: "BT Tethering".into(),
+            yt_results: vec![YoutubeItem {
+                video_id: "dQw4w9WgXcQ".into(),
+                title: "เพลงไทย กี้ ฟังสบาย".into(),
+                channel: "ช่องเพลงไทย".into(),
+                duration_text: "4:12".into(),
+                thumb_rgb: Some(Arc::new((144, 81, thumb_bytes))),
+            }],
+            ..HudSnapshot::default()
+        };
+        let ui = HudUiState {
+            page: HudPage::Youtube,
+            youtube_view: YoutubeView::Browse,
+            aa_session_connected: true,
+            yt_total_results: 1,
+            ..HudUiState::default()
+        };
+        let rgb = renderer.render(&snap, &ui, Instant::now());
+
+        // 1) Blitted thumbnail at RECT_YT_CARDS[0] + (12, 18) -> (32, 162) should match [220, 220, 220]
+        let t_idx = ((162 + 10) * HUD_W + (32 + 10)) * 3;
+        assert_eq!(&rgb[t_idx..t_idx + 3], &[220, 220, 220]);
+
+        // 2) Translucent [ < Android Auto ] pill at bottom-right (interior x=678, y=452) blends bg [11,17,28] + pill [15,23,42] @ 0.84 -> ~[14,22,40], border bright accent
+        let p_idx = (452 * HUD_W + 600) * 3;
+        assert!(rgb[p_idx + 2] > NIGHT_PALETTE.bg[2]);
+
+        // 3) Thai title region (x=188..370, y=162..182) contains lit text pixels
+        let mut lit = 0usize;
+        for py in 162..185 {
+            for px in 188..370 {
+                let i = (py * HUD_W + px) * 3;
+                if rgb[i] > 120 {
+                    lit += 1;
+                }
+            }
+        }
+        assert!(lit > 10, "expected rendered Thai title pixels, found {lit}");
+    }
+
+    #[test]
+    fn youtube_browse_keyboard_overlay_and_aa_return_bubble_touch_routing() {
+        let mut ui = HudUiState::default();
+        let t0 = Instant::now();
+
+        // Bottom-right should NOT hit AaReturnBubble when aa_session_connected == false
+        let _ = ui.on_touch(true, 678, 452, 800, 480, t0);
+        let (_, act) = ui.on_touch(false, 678, 452, 800, 480, t0 + Duration::from_millis(20));
+        assert_eq!(act, None);
+
+        // Tap CardYoutube on Home -> opens HudPage::Youtube (Browse)
+        let _ = ui.on_touch(true, 400, 150, 800, 480, t0 + Duration::from_millis(50));
+        let (_, act) = ui.on_touch(false, 400, 150, 800, 480, t0 + Duration::from_millis(70));
+        assert_eq!(act, Some(HudAction::OpenYoutube));
+        assert_eq!(ui.page, HudPage::Youtube);
+        assert_eq!(ui.youtube_view, YoutubeView::Browse);
+
+        // Tap chip 1 ("เพลงไทยฮิต") -> YoutubeSearch
+        let _ = ui.on_touch(true, 300, 118, 800, 480, t0 + Duration::from_millis(100));
+        let (_, act) = ui.on_touch(false, 300, 118, 800, 480, t0 + Duration::from_millis(120));
+        assert_eq!(act, Some(HudAction::YoutubeSearch("เพลงไทยฮิต".into())));
+
+        // Tap Search Bar -> switches to Keyboard
+        let _ = ui.on_touch(true, 280, 75, 800, 480, t0 + Duration::from_millis(150));
+        let (_, act) = ui.on_touch(false, 280, 75, 800, 480, t0 + Duration::from_millis(170));
+        assert_eq!(act, None);
+        assert_eq!(ui.youtube_view, YoutubeView::Keyboard);
+
+        // Clear, type "AB", Go
+        let _ = ui.on_touch(true, 80, 388, 800, 480, t0 + Duration::from_millis(200));
+        let (_, _) = ui.on_touch(false, 80, 388, 800, 480, t0 + Duration::from_millis(210));
+        assert!(ui.yt_query_input.is_empty());
+
+        // 'A' sits at row 2 col 0: x=61..131, y=236..290 -> center (96, 263)
+        let _ = ui.on_touch(true, 96, 263, 800, 480, t0 + Duration::from_millis(220));
+        let (_, _) = ui.on_touch(false, 96, 263, 800, 480, t0 + Duration::from_millis(230));
+        assert_eq!(ui.yt_query_input, "a");
+
+        // Go button at (720, 75) -> triggers search
+        let _ = ui.on_touch(true, 720, 75, 800, 480, t0 + Duration::from_millis(240));
+        let (_, act) = ui.on_touch(false, 720, 75, 800, 480, t0 + Duration::from_millis(250));
+        assert_eq!(act, Some(HudAction::YoutubeSearch("a".into())));
+        assert_eq!(ui.youtube_view, YoutubeView::Browse);
+
+        // Populate 6 results -> paginate + tap card 0 on page 2 (= index 4)
+        ui.yt_total_results = 6;
+        let _ = ui.on_touch(true, 310, 452, 800, 480, t0 + Duration::from_millis(260));
+        let (_, _) = ui.on_touch(false, 310, 452, 800, 480, t0 + Duration::from_millis(270));
+        assert_eq!(ui.yt_page, 1);
+
+        let _ = ui.on_touch(true, 200, 210, 800, 480, t0 + Duration::from_millis(280));
+        let (_, act) = ui.on_touch(false, 200, 210, 800, 480, t0 + Duration::from_millis(290));
+        assert_eq!(act, Some(HudAction::YoutubePlayIndex(4)));
+        assert_eq!(ui.youtube_view, YoutubeView::Overlay);
+        let ov_t = t0 + Duration::from_millis(290);
+        assert!(ui.overlay_countdown_secs(ov_t).is_some());
+        assert!(!ui.take_expired_overlay(ov_t + Duration::from_secs(4)));
+        assert!(ui.take_expired_overlay(ov_t + Duration::from_secs(5)));
+
+        // Tapping OvSearch leaves Overlay -> Browse and emits YoutubeHoldOverlay
+        let _ = ui.on_touch(true, 100, 390, 800, 480, ov_t + Duration::from_secs(5));
+        let (_, act) = ui.on_touch(false, 100, 390, 800, 480, ov_t + Duration::from_secs(5));
+        assert_eq!(act, Some(HudAction::YoutubeHoldOverlay));
+        assert_eq!(ui.youtube_view, YoutubeView::Browse);
+        assert!(ui.overlay_until.is_none());
+
+        // Re-open Player overlay and tap OvHome -> Main + YoutubeHoldOverlay
+        let _ = ui.on_touch(true, 540, 75, 800, 480, ov_t + Duration::from_secs(5));
+        let (_, act) = ui.on_touch(false, 540, 75, 800, 480, ov_t + Duration::from_secs(5));
+        assert_eq!(act, Some(HudAction::YoutubeOpenOverlay));
+        assert_eq!(ui.youtube_view, YoutubeView::Overlay);
+        assert!(ui.overlay_until.is_some());
+
+        let _ = ui.on_touch(true, 690, 390, 800, 480, ov_t + Duration::from_secs(5));
+        let (_, act) = ui.on_touch(false, 690, 390, 800, 480, ov_t + Duration::from_secs(5));
+        assert_eq!(act, Some(HudAction::YoutubeHoldOverlay));
+        assert_eq!(ui.page, HudPage::Main);
+        assert!(ui.overlay_until.is_none());
+
+        // HudHandle::open_youtube sets hold flag so active YouTube stays paused in Browse
+        let h = HudHandle::new();
+        h.open_youtube();
+        {
+            let guard = h.state.0.lock().unwrap();
+            assert_eq!(guard.page, HudPage::Youtube);
+            assert_eq!(guard.youtube_view, YoutubeView::Browse);
+            assert!(guard.yt_hold_pending);
+        }
+
+        // When aa_session_connected == true, tapping AaReturnBubble triggers ReturnToAndroidAuto
+        ui.aa_session_connected = true;
+        let _ = ui.on_touch(true, 678, 452, 800, 480, ov_t + Duration::from_secs(6));
+        let (_, act) = ui.on_touch(false, 678, 452, 800, 480, ov_t + Duration::from_secs(6));
+        assert_eq!(act, Some(HudAction::ReturnToAndroidAuto));
+        assert_eq!(ui.page, HudPage::Main);
     }
 }

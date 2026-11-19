@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>OPi-CP2AA v0.7.0</title>
+<title>OPi-CP2AA v0.8.0</title>
 <style>
   :root {
     color-scheme: dark;
@@ -17,7 +17,8 @@
   header h1 { font-size:17px; margin:0; font-weight:700; letter-spacing:-.01em; }
   .pill { padding:3px 10px; border-radius:999px; background:var(--card2); border:1px solid var(--border); color:var(--mut); font-size:12px; font-weight:600; }
   .pill.live { color:var(--ok); border-color:rgba(16,185,129,.35); }
-  main { display:grid; grid-template-columns:1fr; gap:14px; padding:16px 20px 32px; max-width:1100px; margin:0 auto; }
+  .pill.warn { color:var(--warn); border-color:rgba(245,158,11,.35); }
+  main { display:grid; grid-template-columns:1fr; gap:14px; padding:16px 20px 32px; max-width:1120px; margin:0 auto; }
   @media (min-width:860px){ main.grid2 { grid-template-columns:1fr 1fr; } }
   .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }
   .card.full { grid-column:1 / -1; }
@@ -37,12 +38,12 @@
   .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
   label { color:var(--mut); font-size:13px; }
   input,select { font:inherit; background:#0b111c; color:var(--ink); border:1px solid var(--border); border-radius:7px; padding:5px 8px; }
-  .cast-list { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:8px; margin-top:10px; }
-  .cast-item { text-align:left; display:flex; gap:10px; align-items:center; padding:8px; border-radius:9px; background:var(--card2); border:1px solid var(--border); cursor:pointer; }
-  .cast-item:hover { border-color:var(--acc); }
-  .cast-item img { width:72px; height:42px; object-fit:cover; border-radius:6px; background:#070b12; flex-shrink:0; }
-  .cast-item .title { font-weight:600; font-size:13px; color:var(--ink); line-height:1.25; }
-  .cast-item .sub { font-size:11.5px; color:var(--mut); margin-top:2px; }
+  .yt-list { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:8px; margin-top:10px; }
+  .yt-item { text-align:left; display:flex; gap:10px; align-items:center; padding:8px; border-radius:9px; background:var(--card2); border:1px solid var(--border); cursor:pointer; }
+  .yt-item:hover { border-color:var(--acc); }
+  .yt-item img { width:84px; height:48px; object-fit:cover; border-radius:6px; background:#070b12; flex-shrink:0; }
+  .yt-item .title { font-weight:600; font-size:13px; color:var(--ink); line-height:1.25; }
+  .yt-item .sub { font-size:11.5px; color:var(--mut); margin-top:2px; }
   details.adv { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:12px 16px; grid-column:1 / -1; }
   details.adv > summary { cursor:pointer; font-weight:600; color:var(--mut); letter-spacing:.03em; user-select:none; }
   details.adv[open] > summary { color:var(--ink); margin-bottom:14px; }
@@ -59,12 +60,13 @@
 <body>
 <header>
   <h1>OPi-CP2AA</h1>
-  <span class="pill" id="ver">v0.7.0</span>
+  <span class="pill" id="ver">v0.8.0</span>
   <span class="pill" id="conn">connecting…</span>
   <span class="pill" id="phase">—</span>
   <span class="pill" id="aapill">aa: —</span>
+  <span class="pill" id="panpill">pan: —</span>
   <span class="pill" id="bandpill">wifi: —</span>
-  <span class="pill" id="btpill">bt: —</span>
+  <span class="pill" id="netpill">net: —</span>
   <span class="pill" id="mode">—</span>
 </header>
 <main class="grid2">
@@ -72,33 +74,42 @@
     <h2>Live Bridge Overview</h2>
     <div class="kpi-grid">
       <div class="kpi"><div class="k">Head Unit Link</div><div class="v" id="k_cp">—</div></div>
-      <div class="kpi"><div class="k">Android Phone</div><div class="v" id="k_aa">—</div></div>
+      <div class="kpi"><div class="k">Android Auto</div><div class="v" id="k_aa">—</div></div>
       <div class="kpi"><div class="k">SoC Thermal</div><div class="v" id="k_temp">—</div></div>
-      <div class="kpi"><div class="k">Wi-Fi / Uptime</div><div class="v" id="k_wifi">—</div></div>
+      <div class="kpi"><div class="k">Network / Uptime</div><div class="v" id="k_wifi">—</div></div>
     </div>
     <div id="cp_err_box" class="alert"></div>
     <dl id="aastatus" style="margin-top:12px"></dl>
   </div>
 
   <div class="card">
-    <h2>Display, Wireless AA &amp; Firmware</h2>
+    <h2>Display, Wireless &amp; Firmware</h2>
     <div class="row">
       <label>Resolution <select id="res" onchange="patchRes(this.value)"><option value="800x480">800x480 (MG3)</option><option value="1280x720">1280x720</option></select></label>
       <label>FPS <select id="fps" onchange="patch({fps:+this.value})"><option>30</option><option>60</option></select></label>
       <label>AA DPI <input id="dpi" type="number" style="width:70px" onchange="patch({aa_dpi:+this.value})"></label>
     </div>
-    <div class="row" style="margin-top:12px">
-      <input id="aaaddr" placeholder="192.168.50.x:5277 (optional)" style="flex:1;min-width:190px">
-      <button class="acc" onclick="dialAa()">Wi-Fi Connect</button>
+    <div class="row" style="margin-top:10px">
+      <input id="aaaddr" placeholder="192.168.50.x:5277 (optional)" style="flex:1;min-width:180px">
+      <button class="acc" onclick="dialAa()">Wi-Fi Dial AA</button>
     </div>
     <div class="row" style="margin-top:10px">
       <span class="t" id="band_lbl">Wi-Fi Band: —</span>
       <button id="btn_24g" onclick="setWifiBand('2.4g', 6)">2.4 GHz (ch 6)</button>
       <button id="btn_5g_149" onclick="setWifiBand('5g', 149)">5 GHz (ch 149)</button>
       <button id="btn_5g_36" onclick="setWifiBand('5g', 36)">5 GHz (ch 36)</button>
-      <a class="btn" href="/api/companion.apk"><button class="acc" type="button">Download Companion APK</button></a>
     </div>
-    <details style="margin-top:12px">
+    <details style="margin-top:10px">
+      <summary class="t" style="cursor:pointer">Internet Mode: BT PAN Tethering / Phone Hotspot Client</summary>
+      <div class="t" id="wifimode_status" style="margin-top:6px">Checking wlan0 / bnep0 route…</div>
+      <div class="row" style="margin-top:8px">
+        <button id="btn_mode_ap" class="acc" onclick="setWifiModeAp()">OPi AP Mode (OPi-CP2AA)</button>
+        <input id="hs_ssid" placeholder="Phone Hotspot SSID" style="flex:1;min-width:130px">
+        <input id="hs_psk" type="password" placeholder="Hotspot Password (optional)" style="flex:1;min-width:130px">
+        <button class="go" onclick="setWifiModeHotspot()">Join Hotspot</button>
+      </div>
+    </details>
+    <details style="margin-top:10px">
       <summary class="t" style="cursor:pointer">Android Auto TLS Certificate (headunit.crt + .key)</summary>
       <div class="row" style="margin-top:8px">
         <label>crt <input id="aacrt" type="file"></label>
@@ -106,12 +117,12 @@
         <button class="go" onclick="uploadAaCert()">Install Cert</button>
       </div>
     </details>
-    <hr style="border:0;border-top:1px solid var(--border);margin:14px 0">
+    <hr style="border:0;border-top:1px solid var(--border);margin:12px 0">
     <div class="row">
       <label>OTA Firmware <input id="ota" type="file" accept="application/octet-stream"></label>
       <button class="go" onclick="uploadOta()">Upload &amp; Restart</button>
     </div>
-    <div class="row" style="margin-top:12px">
+    <div class="row" style="margin-top:10px">
       <a class="btn" href="/api/logbundle"><button>Download .log Bundle</button></a>
       <button onclick="exportSd()">Export Logs to SD</button>
       <button class="warn" onclick="usbReset()">Restart Bridge</button>
@@ -120,18 +131,33 @@
   </div>
 
   <div class="card full">
-    <h2>YouTube &amp; Direct Cast Controller</h2>
+    <h2>Built-in YouTube Remote (Zero Phone App · Runs on OPi via BT Tethering / Hotspot)</h2>
     <div class="row">
-      <input id="cast_input" placeholder="YouTube URL or search query..." style="flex:1;min-width:220px" onkeydown="if(event.key==='Enter')castPlayUrl()">
-      <button class="go" onclick="castPlayUrl()">Cast URL</button>
-      <button class="acc" onclick="castSearch()">Search</button>
-      <button onclick="castCmd({cmd:'seek_rel',delta_ms:-10000})">-10s</button>
-      <button class="acc" onclick="castCmd({cmd:'play_pause'})">Play / Pause</button>
-      <button onclick="castCmd({cmd:'seek_rel',delta_ms:10000})">+10s</button>
-      <button class="warn" onclick="castCmd({cmd:'stop'})">Stop</button>
+      <input id="yt_input" placeholder="Search YouTube (Thai/English) or paste URL…" style="flex:1;min-width:220px" onkeydown="if(event.key==='Enter')ytSubmit()">
+      <button class="acc" onclick="ytSearch()">Search</button>
+      <button class="go" onclick="ytPlayUrl()">Play URL</button>
+      <button onclick="ytQuick('Trending Thailand')">Trending TH</button>
+      <button onclick="ytQuick('เพลงไทย')">เพลงไทย</button>
+      <button onclick="ytQuick('ข่าววันนี้')">ข่าววันนี้</button>
     </div>
-    <div id="cast_meta" class="t" style="margin-top:8px">Direct Cast standby (waiting for Companion on TCP :5290)</div>
-    <div id="cast_results" class="cast-list"></div>
+    <div class="row" style="margin-top:8px">
+      <button onclick="ytCmd({cmd:'seek_rel',delta_ms:-15000})">-15s</button>
+      <button class="acc" onclick="ytCmd({cmd:'play_pause'})">Play / Pause</button>
+      <button onclick="ytCmd({cmd:'seek_rel',delta_ms:15000})">+15s</button>
+      <button onclick="ytCmd({cmd:'show_overlay'})">Show 5s Overlay</button>
+      <button class="go" onclick="ytCmd({cmd:'enter_fullscreen'})">Full Screen</button>
+      <button class="warn" onclick="ytCmd({cmd:'stop'})">Stop</button>
+      <label>Quality
+        <select id="yt_quality" onchange="ytCmd({cmd:'set_quality',quality:this.value})">
+          <option value="auto">Auto (Zero-Copy 360p on PAN)</option>
+          <option value="360p">360p Smooth</option>
+          <option value="480p">480p Sharp</option>
+        </select>
+      </label>
+      <button onclick="ytCmd({cmd:'update_engine'})">Update yt-dlp</button>
+    </div>
+    <div id="yt_meta" class="t" style="margin-top:8px">Built-in YouTube standby</div>
+    <div id="yt_results" class="yt-list"></div>
   </div>
 
   <details class="adv">
@@ -172,7 +198,7 @@
             <label><input id="cp_mic" type="checkbox"> Car Mic</label>
             <label><input id="cp_direct" type="checkbox"> Direct Dial</label>
           </div>
-          <div id="cp_profile_note" class="t mono" style="margin-top:10px;font-size:12px">v0.7.0 Auto-Step (schema 56, 4 profiles): P0 carlinkitFull (single-reset + NTB 12288/15224 + defer NCM post-auth + minimal quirks) · P1 singleReset+fastNcm · P2 stdReset+ncmDefer · P3 ntbIphoneOnly-control</div>
+          <div id="cp_profile_note" class="t mono" style="margin-top:10px;font-size:12px">v0.8.0 Auto-Step (schema 56, 4 profiles): P0 carlinkitFull (single-reset + NTB 12288/15224 + defer NCM post-auth + minimal quirks) · P1 singleReset+fastNcm · P2 stdReset+ncmDefer · P3 ntbIphoneOnly-control</div>
           <div class="row" style="margin-top:10px">
             <label>Invite wait ms <input id="cp_wait" type="number" style="width:72px"></label>
             <label>Power mA <input id="cp_pwr" type="number" style="width:72px"></label>
@@ -208,33 +234,54 @@ function renderWifiBand(wb){
   $('#btn_5g_149').classList.toggle('active', b==='5g' && ch===149);
   $('#btn_5g_36').classList.toggle('active', b==='5g' && ch===36);
 }
-function renderCast(c){
-  c = c || {};
-  const meta = $('#cast_meta');
-  if(!c.streaming && !c.peer){
-    meta.textContent = 'Direct Cast standby (waiting for Companion on TCP :5290)';
-  } else if(!c.streaming){
-    meta.textContent = `Companion connected (${c.peer || 'phone'}) — ready to cast`;
-  } else {
-    const playState = c.playing === false ? 'Paused' : 'Streaming';
-    meta.textContent = `${playState} (${c.mode||'cast'}) · ${c.title||'Untitled'} · ${c.channel||'—'} · ${fmtMs(c.position_ms)}/${fmtMs(c.duration_ms)} · ${c.width||0}x${c.height||0}@${c.fps||0}`;
-  }
-  const list = $('#cast_results');
+function renderWifiMode(wm){
+  if(!wm) return;
+  const m = wm.mode === 'hotspot' ? 'Hotspot Client' : 'OPi AP';
+  $('#wifimode_status').textContent = `Mode: ${m} · SSID: ${wm.ssid || '—'} · IP: ${wm.ip || '—'} · BT PAN: ${wm.bnep_up ? (wm.bnep_ip || 'up') : 'down'} · Route: ${wm.route_dev || 'offline'}`;
+  $('#btn_mode_ap').classList.toggle('active', wm.mode !== 'hotspot');
+}
+let lastYtKey = '';
+function renderYoutube(y){
+  y = y || {};
+  $('#netpill').textContent = y.online ? `net: ${y.net_source || 'online'}` : 'net: offline';
+  $('#netpill').classList.toggle('live', !!y.online);
+  if (y.quality && $('#yt_quality').value !== y.quality) $('#yt_quality').value = y.quality;
+  const meta = $('#yt_meta');
+  const st = y.updating_engine ? `Updating yt-dlp: ${y.update_status || 'downloading…'}` :
+    y.searching ? `Searching "${y.query || ''}"…` :
+    y.loading ? `Buffering ${y.title || y.video_id || 'stream'}…` :
+    y.active ? `${y.playing === false ? 'Paused' : 'Playing'} (${y.codec_label || 'H.264'}) · ${y.title || 'YouTube'} · ${y.channel || '—'} · ${fmtMs(y.position_ms)}/${fmtMs(y.duration_ms)} · ${y.width||0}x${y.height||0}` :
+    `Ready (${y.net_source || 'Offline'}${y.route_dev ? ' via ' + y.route_dev : ''})${y.update_status ? ' · ' + y.update_status : ''}`;
+  meta.textContent = y.last_error ? `${st} · Error: ${y.last_error}` : st;
+
+  const results = y.results || [];
+  const key = JSON.stringify(results.map(r => r.video_id + '|' + r.title));
+  if (key === lastYtKey) return;
+  lastYtKey = key;
+  const list = $('#yt_results');
   list.innerHTML = '';
-  for(const item of (c.results || [])){
+  for(const item of results){
     const vid = String(item.video_id || '');
-    const playTarget = /^https?:\/\//i.test(vid) ? vid : ('https://www.youtube.com/watch?v=' + encodeURIComponent(vid));
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'cast-item';
-    btn.onclick = () => { if(vid) castCmd({cmd:'play_url', url: playTarget}); };
+    btn.className = 'yt-item';
+    btn.onclick = () => {
+      if(vid) ytCmd({cmd:'play_video', video_id: vid, title: item.title || '', channel: item.channel || ''});
+    };
+    if (vid) {
+      const img = document.createElement('img');
+      img.loading = 'lazy';
+      img.src = `https://i.ytimg.com/vi/${encodeURIComponent(vid)}/mqdefault.jpg`;
+      img.onerror = () => { img.style.display = 'none'; };
+      btn.appendChild(img);
+    }
     const info = document.createElement('div');
     const title = document.createElement('div');
     title.className = 'title';
     title.textContent = item.title || vid || 'Video';
     const sub = document.createElement('div');
     sub.className = 'sub';
-    const dur = item.duration ? ` · ${item.duration}` : '';
+    const dur = item.duration_text ? ` · ${item.duration_text}` : '';
     sub.textContent = (item.channel || 'YouTube') + dur;
     info.appendChild(title);
     info.appendChild(sub);
@@ -245,14 +292,15 @@ function renderCast(c){
 async function refresh(){
   try{
     const t = await (await fetch('/api/status')).json();
-    $('#ver').textContent = 'v' + (t.version || '0.7.0');
+    $('#ver').textContent = 'v' + (t.version || '0.8.0');
     $('#phase').textContent = t.phase;
     $('#mode').textContent = t.usb_mode;
     const aa = t.aa || {};
     $('#aapill').textContent = 'aa: ' + (aa.state || '—');
-    $('#btpill').textContent = aa.bt_connected_device ? ('bt: ' + aa.bt_connected_device) : (aa.bt_ready ? 'bt: ready' : 'bt: off');
+    $('#panpill').textContent = aa.bt_pan_connected ? `pan: ${aa.bt_pan_iface || 'bnep0'}` : (aa.bt_connected_device ? `bt: ${aa.bt_connected_device}` : (aa.bt_ready ? 'bt: ready' : 'bt: off'));
+    $('#panpill').classList.toggle('live', !!aa.bt_pan_connected);
     renderWifiBand(t.wifi_band);
-    renderCast(t.cast);
+    renderYoutube(t.youtube);
     $('#k_cp').textContent = `${t.carplay_stage || '—'} (${t.usb_role || '—'})`;
     $('#k_aa').textContent = aa.phone_name ? `${aa.phone_name} (${aa.state})` : (aa.state || 'waiting');
     $('#k_temp').textContent = t.cpu_temp_c != null ? `${t.cpu_temp_c.toFixed(1)} °C` : 'n/a';
@@ -267,7 +315,7 @@ async function refresh(){
     $('#aastatus').innerHTML = [
       ['TLS Cert', aa.cert_installed ? 'installed ✓' : 'missing (!)' ],
       ['Transport', aa.transport || 'USB-A / Wireless :5288'],
-      ['Bluetooth / Wireless', `${aa.bt_connected_device || (aa.bt_ready ? 'ready' : 'off')} (${aa.wireless_stage || 'idle'})`],
+      ['Bluetooth / PAN', `${aa.bt_connected_device || (aa.bt_ready ? 'ready' : 'off')} · ${aa.bt_pan_connected ? ('PAN ' + (aa.bt_pan_iface || 'bnep0')) : 'PAN down'}`],
       ['Video / Audio / Mic', `${aa.frames_forwarded ?? 0} / ${aa.audio_chunks_forwarded ?? 0} / ${aa.mic_chunks_forwarded ?? 0}`],
       ['Last AA Error', aa.last_error || 'none']
     ].map(([k,v])=>`<dt>${k}</dt><dd>${escapeHtml(String(v??'—'))}</dd>`).join('');
@@ -303,18 +351,19 @@ async function loadCfg(){
     $('#cp_pwr').value = cp.power_ma ?? 1000;
   }catch(e){}
   await loadAutoStep();
-  await loadWifiAndCast();
+  await loadWifiAndYoutube();
 }
-async function loadWifiAndCast(){
+async function loadWifiAndYoutube(){
   try{ renderWifiBand(await (await fetch('/api/wifi/band')).json()); }catch(e){}
-  try{ renderCast(await (await fetch('/api/cast/status')).json()); }catch(e){}
+  try{ renderWifiMode(await (await fetch('/api/wifi/mode')).json()); }catch(e){}
+  try{ renderYoutube(await (await fetch('/api/youtube/status')).json()); }catch(e){}
 }
 async function loadAutoStep(){
   try{
     const a = await (await fetch('/api/carplay/autostep')).json();
     const state = a.locked ? 'LOCKED' : (a.in_flight ? 'in-flight' : 'idle');
     const list = (a.profiles || []).map(p => `P${p.index} ${p.name}`).join(' · ');
-    $('#cp_profile_note').textContent = `v${a.version || '0.7.0'} schema=${a.schema} · active P${a.profile} (${a.profile_name}) [${state}]` + (list ? ` · ${list}` : '');
+    $('#cp_profile_note').textContent = `v${a.version || '0.8.0'} schema=${a.schema} · active P${a.profile} (${a.profile_name}) [${state}]` + (list ? ` · ${list}` : '');
   }catch(e){}
 }
 async function saveCpCfg(restart, resetAuto){
@@ -382,23 +431,50 @@ async function setWifiBand(band, channel){
     }
   }catch(e){ msg('wifi band error: '+e); }
 }
-async function castCmd(cmd){
+async function setWifiModeAp(){
+  msg('Switching wlan0 to OPi AP mode…');
   try{
-    const r=await fetch('/api/cast/control',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(cmd)});
-    if(r.ok){ renderCast(await r.json()); }
-    else { msg('cast: '+await r.text()); }
-  }catch(e){ msg('cast error: '+e); }
+    const r=await fetch('/api/wifi/mode',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({mode:'ap'})});
+    msg(r.ok ? 'Switched wlan0 to OPi-CP2AA AP mode' : ('wifi mode error: '+await r.text()));
+    loadWifiAndYoutube();
+  }catch(e){ msg('wifi mode error: '+e); }
 }
-function castPlayUrl(){
-  const v = $('#cast_input').value.trim();
+async function setWifiModeHotspot(){
+  const ssid=$('#hs_ssid').value.trim(), psk=$('#hs_psk').value;
+  if(!ssid){ msg('enter phone hotspot SSID'); return; }
+  msg(`Connecting wlan0 to hotspot "${ssid}"…`);
+  try{
+    const r=await fetch('/api/wifi/mode',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({mode:'hotspot',ssid,psk})});
+    msg(r.ok ? `Connected wlan0 to "${ssid}"` : ('wifi mode error: '+await r.text()));
+    loadWifiAndYoutube();
+  }catch(e){ msg('wifi mode error: '+e); }
+}
+async function ytCmd(cmd){
+  try{
+    const r=await fetch('/api/youtube/control',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(cmd)});
+    if(r.ok){ renderYoutube(await r.json()); }
+    else { msg('youtube: '+await r.text()); }
+  }catch(e){ msg('youtube error: '+e); }
+}
+function ytSubmit(){
+  const v = $('#yt_input').value.trim();
   if(!v){ msg('enter YouTube URL or search query'); return; }
-  if(/^https?:\/\//i.test(v) || v.includes('youtu')){ castCmd({cmd:'play_url', url:v}); }
-  else { castCmd({cmd:'search', query:v}); }
+  if(/^https?:\/\//i.test(v) || v.includes('youtu')){ ytCmd({cmd:'play_url', url:v}); }
+  else { ytCmd({cmd:'search', query:v}); }
 }
-function castSearch(){
-  const v = $('#cast_input').value.trim();
-  if(!v){ msg('enter YouTube search query'); return; }
-  castCmd({cmd:'search', query:v});
+function ytPlayUrl(){
+  const v = $('#yt_input').value.trim();
+  if(!v){ msg('enter YouTube URL'); return; }
+  ytCmd({cmd:'play_url', url:v});
+}
+function ytSearch(){
+  const v = $('#yt_input').value.trim();
+  if(!v){ msg('enter search query'); return; }
+  ytCmd({cmd:'search', query:v});
+}
+function ytQuick(q){
+  $('#yt_input').value = q;
+  ytCmd({cmd:'search', query:q});
 }
 async function usbReset(){ msg(await (await fetch('/api/usb/reset',{method:'POST'})).text()); }
 async function exportSd(){ msg('Exporting logs… Keep power connected.'); msg(await (await fetch('/api/logs/export-sd',{method:'POST'})).text()); }

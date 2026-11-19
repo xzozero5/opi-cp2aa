@@ -30,6 +30,7 @@ futures-util.workspace = true
 qrcode.workspace = true
 ab_glyph.workspace = true
 openh264.workspace = true
+zune-jpeg.workspace = true
 carplay-target.workspace = true
 bridge-core.workspace = true
 aa-sink.workspace = true

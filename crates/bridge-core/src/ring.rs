@@ -17,7 +17,7 @@ pub enum VideoSource {
     #[default]
     TestPattern,
     AndroidAuto,
-    DirectCast,
+    Youtube,
 }
 
 #[derive(Debug, Clone)]
@@ -326,13 +326,13 @@ mod tests {
         r.set_active_source(VideoSource::TestPattern);
         assert!(r.last_idr().is_none());
 
-        // Switching to DirectCast isolates AndroidAuto and TestPattern frames cleanly.
-        r.set_active_source(VideoSource::DirectCast);
-        assert_eq!(r.active_source(), VideoSource::DirectCast);
+        // Switching to Youtube isolates AndroidAuto and TestPattern frames cleanly.
+        r.set_active_source(VideoSource::Youtube);
+        assert_eq!(r.active_source(), VideoSource::Youtube);
         r.push_from(VideoSource::AndroidAuto, f(10, true));
         assert!(r.try_pop().is_none());
-        r.push_from(VideoSource::DirectCast, f(11, true));
-        r.push_from(VideoSource::DirectCast, f(12, false));
+        r.push_from(VideoSource::Youtube, f(11, true));
+        r.push_from(VideoSource::Youtube, f(12, false));
         assert_eq!(r.try_pop().unwrap().data[0], 11);
         assert_eq!(r.try_pop().unwrap().data[0], 12);
     }
