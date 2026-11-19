@@ -7,7 +7,35 @@
 > - [`handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md`](./handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md) — Complete 53-boot matrix (`v0.3.2`–`v0.5.2`) & 8 hypotheses definitively refuted by hardware logs
 > - [`handoff/03-NEXT-ROOT-CAUSE-LEADS.md`](./handoff/03-NEXT-ROOT-CAUSE-LEADS.md) — Ranked next leads (ungated iAP2 `0x4E0E` `usbTransportIdentifier` matching `05ac:12a8` USB serial; isolated 5V power + `usbmon` on `bus 1`)
 
-## Active continuation: Release v0.6.0 — OEM `800×480` Standby HUD, `usbmon` CPU/Flash-Wear Fixes, Dynamic HID Media Keys, Streamlined Web UI, OS Hygiene & Public OSS Repo (`AUTO_STEP_SCHEMA = 56`) (2026-11-19)
+## Active continuation: Dual Releases v0.6.1 (`release/v0.6`) & v0.7.0 (`main`) — `v0.6.0` SD Forensics Root-Cause Fixes (`AUTO_STEP_SCHEMA = 56`) (2026-11-20)
+
+- **`v0.6.0` Live SD Forensics (`dist/MG3-logs/20261120-sd-v060/` — [`FORENSIC_FACTS.md`](./dist/MG3-logs/20261120-sd-v060/FORENSIC_FACTS.md), [`ANALYSIS.md`](./dist/MG3-logs/20261120-sd-v060/ANALYSIS.md)):**
+  - Verified across 4 cold-boot CarPlay bring-ups (`4.33–4.75 s`, `P0` locked `schema=56`, `0` `-2` triggers in `CP2AA-USBMON.log`, `99.66 s` Boot 2, `14/14` HUD touches), and isolated/fixed all root defects across **both** `v0.6.1` (`release/v0.6` `bae1630`) and `v0.7.0` (`main` `a038208`):
+    1. **`/boot` RO & Truncated `armbianEnv.txt` Fix:** `/boot` mounted `defaults,ro 0 0` via `pre_umount_final_image__cp2aa_patch_fstab()` (`os-image/config/userpatches/config-opi-cp2aa.conf`), `armbian-firstrun`, `armbian-firstrun-config`, and `armbian-hardware-optimize` disabled and masked, non-empty OpenSSH host keys ensured via `ssh-keygen -A`, and `-s` validation added in `cp2aa-data-init`.
+    2. **`overlayroot=tmpfs` & Initrd Fix:** Added `busybox` + `BUSYBOX=y` (`conf.d/cp2aa-busybox`) + `overlay` (`modules`) into regenerated `uInitrd`, removed `/var/log/journal` + `/var/log.hdd` (plus `/data/bluetooth` bind mount on `v0.7.0`).
+    3. **`SoftUsbReset` Host Recovery:** `bringup.rs`/`role.rs`/`carplay.rs`/`cp2aa-daemon.rs` + `TimeoutStopSec=5` clear lingering `usb1-port1` / MUSB `b_peripheral` state via a `1500 ms` Hi-Z dwell (`0 ms` cold-boot overhead).
+    4. **Standby HUD Idle CPU & Warnings:** Switched OpenH264 to `UsageType::CameraVideoRealTime` (`0` ParamValidation warnings), minute-precision `format_uptime` + `HudRenderSig` dirty gating, `IDLE_FRAME_INTERVAL = 1000 ms`, and `PERIODIC_IDR_INTERVAL = 5 s` (`hud.rs`).
+    5. **Non-Destructive `forceKeyFrame` IDR Wake:** Added `Client::take_force_keyframe_request()` (`client.rs`) -> `hud_h.request_idr_only()` (`carplay.rs`) without flushing `VideoRing` or disrupting live AA streaming.
+    6. **Persistent Avahi `usb0` Isolation:** Baked `allow-interfaces=wlan0,br-dev` into `/etc/avahi/avahi-daemon.conf` (and early return in `netif.rs`).
+    7. **AA `waiting_for_cert` Guards & Media/BT Hardening:** HUD `"AA CERT MISSING"` badge/toast, Web UI `400` guard (`web.rs`), `runner.rs` command drain, conditional `dist/aa-cert` bundling (`etc/cp2aa/aa`), plus `v0.7.0` `bt_wireless` backoff and `cast.rs`/`runner.rs` `AudioRing` isolation.
+- **Verified `v0.7.0` (`main` `a038208` + Android Companion + `OPi-CP2AA-v0.7.0-orangepizero2.img.xz`):**
+  - Rust Docker gate: `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings` clean (`0` warnings); **`187/187` workspace tests pass** (`aa-sink` 22, `bridge-core` 11, `carplay-target` 119, `cp2aa-daemon` lib 33 + bin 2, `cp2aa-ctl` 0, doc-tests 0); `cargo metadata --locked` = `249` pkgs (`0` GPL/AGPL); `hud::tests` (`6/6`) = `0` OpenH264 warnings.
+  - `dist/cp2aa-daemon` & `dist/cp2aa-daemon-v0.7.0` (`6,986,432 B` stripped ARM64): SHA-256 `dd4e7bcaf71228e42d16f3d12453ea4240ec14518e1d57056acc574508086d01`
+  - `dist/cp2aa-ctl` & `dist/cp2aa-ctl-v0.7.0` (`707,680 B` stripped ARM64): SHA-256 `c5f031dfec726fe00ef29b4df9dbc449184e421260132a606d34f67dd56cee13`
+  - `dist/cp2aa-companion-v0.7.0.apk` == `dist/cp2aa-companion.apk` (`16,808,434 B`, `apksigner verify` v2 `Verifies`, `14/14` unit tests `testDebugUnitTest`): SHA-256 `d1454fb2da934d37b78291bf56226b888c88697ed4c079a16bb443b54c921fdf`
+  - `dist/OPi-CP2AA-v0.7.0-orangepizero2.img.xz` (`434,389,916 B` / `414.27 MiB`): SHA-256 `b7d508edcfa69704fba7a062fb2acd2b9be62b1fcc0dd18be17814da3775d5a2`
+  - **`scripts/verify-rom.sh /tmp/verify070.img /work 0.7.0`: `PASS`** (`fsck.fat` 182 files, `e2fsck` 31081/122640 files, `521M` rootfs avail (`72%`), `uInitrd` `85693` blocks with `busybox`/`grep`/`overlay.ko` + `qemu` chroot checks, `/boot ro 0 0`, masked Armbian services, non-empty SSH keys, Avahi, `/data/bluetooth`, AA certs, Companion APK).
+- **Verified `v0.6.1` (`release/v0.6` `bae1630` — Pure Phase 1 Fixed Release):**
+  - Rust Docker gate: `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings` clean (`0` warnings); **`172/172` workspace tests pass** (`aa-sink` 16, `bridge-core` 11, `carplay-target` 119, `cp2aa-daemon` lib 24 + bin 2, `cp2aa-ctl` 0, doc-tests 0); `cargo metadata --locked` = `204` pkgs (`0` GPL/AGPL, `0` `zbus`); `hud::tests` (`5/5`) = `0` OpenH264 warnings. *(Note: `defer_screen_until_ui` hit one transient mock-ordering failure during parallel `task-1660`, then passed cleanly in full `task-1671` run.)*
+  - `dist/cp2aa-daemon-v0.6.1` (`5,665,184 B` stripped ARM64): SHA-256 `038e5bbd7a0e3a58898b4f9a59aaa7895759b3baa4e7ed020a72486cf54374f3`
+  - `dist/cp2aa-ctl-v0.6.1` (`707,832 B` stripped ARM64): SHA-256 `d5dcf8b8601c03d7f4cd6e2b7da4c70104ed4c4c91c3981750ba959af4b4a52a`
+  - `dist/OPi-CP2AA-v0.6.1-orangepizero2.img.xz` (`431,131,816 B` / `411.16 MiB`): SHA-256 `09c5500f6262fd8733415c7e2e4ba8f1e9f9e580ed3a6dff9331e13a9892b82c`
+  - **`scripts/verify-rom.sh /tmp/verify061.img /work 0.6.1`: `PASS`** (`fsck.fat` 182 files, `e2fsck` 31074/122640 files, `538M` rootfs avail (`71%`), `uInitrd` `85693` blocks with `busybox`/`grep`/`overlay.ko` + `qemu` chroot checks, `/boot ro 0 0`, masked Armbian services, SSH keys, Avahi, AA certs, Phase 2 absent).
+- **Preserved Assets (`dist/aa-cert/`, `dist/cp2aa-daemon-v0.5.7`, and SD card `E:` / `Harddisk1` untouched).**
+
+---
+
+## Previous continuation: Release v0.6.0 — OEM `800×480` Standby HUD, `usbmon` CPU/Flash-Wear Fixes, Dynamic HID Media Keys, Streamlined Web UI, OS Hygiene & Public OSS Repo (`AUTO_STEP_SCHEMA = 56`) (2026-11-19)
 
 - **Built & Verified (`161/161` workspace tests: `aa-sink` `14`, `bridge-core` `11`, `carplay-target` `114`, `cp2aa-daemon` lib `20` + bin `2`; `cargo fmt --all -- --check` & `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo metadata --locked`: `204` packages, `0` GPL/AGPL crates; `aarch64-unknown-linux-gnu.2.36` stripped glibc-only NEEDED `[libm.so.6, libpthread.so.0, libc.so.6, ld-linux-aarch64.so.1]`):**
   - `dist/cp2aa-daemon` & `dist/cp2aa-daemon-v0.6.0` (`5,638,800 B`): SHA-256 `b4ba02ae75d69708deb2701a47729123d4ac0f39f9d3c98458f106909af4575c`
