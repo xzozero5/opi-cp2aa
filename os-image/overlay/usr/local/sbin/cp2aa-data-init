@@ -21,7 +21,7 @@ if [ -z "$dev" ]; then
 fi
 
 mountpoint -q /data || mount -o noatime,commit=1,data=journal "$dev" /data
-mkdir -p /data/ota /data/logs /data/bin /data/youtube
+mkdir -p /data/ota /data/logs /data/bin /data/youtube /data/youtube/cache /data/youtube/deno
 [ -f /data/config.json ] || echo '{}' > /data/config.json
 # Seed the image's test profile only on a fresh data partition; keep later user settings.
 if [ ! -f /data/daemon.env ] && [ -f /usr/share/cp2aa/daemon.env.default ]; then

@@ -7,9 +7,34 @@
 > - [`handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md`](./handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md) — Complete 53-boot matrix (`v0.3.2`–`v0.5.2`) & 8 hypotheses definitively refuted by hardware logs
 > - [`handoff/03-NEXT-ROOT-CAUSE-LEADS.md`](./handoff/03-NEXT-ROOT-CAUSE-LEADS.md) — Ranked next leads (ungated iAP2 `0x4E0E` `usbTransportIdentifier` matching `05ac:12a8` USB serial; isolated 5V power + `usbmon` on `bus 1`)
 
-## Active continuation: OPi-CP2AA v0.8.4 — Unicast `sunxi_addr` BT MAC (`cp2aa-bt-addr-fix`), Hero YouTube Bento HUD & Streaming BT PAN Discipline (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-20)
+## Active continuation: OPi-CP2AA v0.8.5 — 3-Tier Native InnerTube/HLS YouTube Playback, Instant Fullscreen, `#0F0F0F` Dark HUD & Thai Kedmanee Keyboard (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-21)
 
-- **Branches:** `main` (`v0.8.4`, pending final commit; prior `v0.8.3` `1d773d8`, `v0.8.2` `4092b79`), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).
+- **Branches:** `main` (`v0.8.5`, pending final commit; prior `v0.8.4` `6c847c1`, `v0.8.3` `1d773d8`, `v0.8.2` `4092b79`), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).
+- **Rust & Syntax Verification Gates (`opi-cp2aa-cross:latest`, `task-2394`):**
+  - `sh -n` / `bash -n`: OK; `0` CRLF bytes (`CR=0`).
+  - `cargo fmt --all -- --check`: passed (`0` diffs); `cargo clippy --locked --workspace --all-targets -- -D warnings`: passed (`0` warnings).
+  - **`cargo test --locked --workspace`: `225 passed; 0 failed`** (`aa_sink` `35`, `bridge_core` `12`, `carplay_target` `120`, `cp2aa_daemon` lib `56` + bin `2`); `hud::tests` **`11 passed; 0 failed`**, `0` OpenH264 warnings.
+  - `cargo metadata --locked`: `251` pkgs (`0` sole GPL/LGPL/AGPL crates; only `r-efi 6.0.0` `MIT OR Apache-2.0 OR LGPL-2.1-or-later`).
+- **Live Linux Docker YouTube Smoke Test (`ffmpeg 5.1.9-0+deb12u1`, `task-2393`, `YT_SMOKE_ALL_PASS`):**
+  - **VOD (`8XXPxLLgwt8`):** `ANDROID 20.10.38` extract **`183 ms`**, `itag 18` `640x360` `Zero-Copy`, **`268 ms` TTFF**, `25` frames/`1` IDR, `187,180` B PCM (`48 kHz 2ch s16le`), `0` stderr errors.
+  - **Live HLS (`rFZHOHl-L8A`):** `ANDROID 20.10.38` extract **`308 ms`**, `640x360` `is_live=true`, **`1,481 ms` TTFF**, `15` frames/`1` IDR, `191,636` B PCM, `0` stderr errors.
+- **ARM64 ELFs & Armbian `v0.8.5` ROM (`dist/`):**
+  - `dist/cp2aa-daemon` & `dist/cp2aa-daemon-v0.8.5`: `7,507,024` B, SHA-256 `a7d8e0d1d2dc6673dfee0e8a54eb7a02d5484bde31ccfd24d2cc597961d8a79a` (`cp2aa-daemon 0.8.5`)
+  - `dist/cp2aa-ctl` & `dist/cp2aa-ctl-v0.8.5`: `707,768` B, SHA-256 `aaa4e1efcb3475e66e7f55b1cc5a33f30c0ce0139d950d242749b04305aa500f` (`cp2aa-ctl 0.8.5`)
+  - `dist/OPi-CP2AA-v0.8.5-orangepizero2.img.xz`: `594,501,948` B, SHA-256 `56253f1420b70e66da64a75acc2f4b802ec2d9794cdeb34b7b5e58dbdf34c62b`
+  - `dist/OPi-CP2AA-v0.8.5-orangepizero2.img` (pre-decompressed raw image kept in `dist/`): `3,221,225,472` B, SHA-256 `0abf6349befef2894eb3297f5e7e7e83b8256177b4c3dcdc6006c952174ae2f7` (`P1` `afb50c9b...`, `P2` head `a1a178dc...`)
+  - `scripts/verify-rom.sh /work/dist/OPi-CP2AA-v0.8.5-orangepizero2.img /work 0.8.5`: **`PASS: image partitions, binaries, test profile, persistent-log startup, Wi-Fi/UAC1 modules and boot files`** (`uInitrd` `13,768,386` B, `/boot` `128M`/`62M` avail, `/` `2.8G`/`1021M` avail `63%`, `deno 2.9.8`, `yt-dlp 2026.10.26`, `ffmpeg 5.1.9-0+deb12u1`).
+- **`v0.8.4` Live MG3 Forensics & `v0.8.5` Engineering Highlights:**
+  1. **`v0.8.4` Live MG3 Forensics (`dist/MG3-logs/20261120-sd-v084/` — [`FORENSIC_FACTS.md`](./dist/MG3-logs/20261120-sd-v084/FORENSIC_FACTS.md)):** Verified `cp2aa-bt-addr-fix` (`35:DA:9A:F9:56:C0 -> 36:DA:9A:F9:56:C0`), first-try `bnep0` BT PAN (`0` retries), HTTP `Date:` clock sync (`+9,205 s` -> `2026-11-20 16:48:08 UTC`), and live search/`mqdefault.jpg` thumbnails working; isolated playback failures to `/usr/bin/python3` (`yt-dlp`) exact `30 s` timeouts (`CP2AA-DAEMON.log:108, 148`) plus async overlay tap race (`RECT_OV_FULLSCREEN`).
+  2. **3-Tier Native InnerTube `player` + HLS + `ffmpeg` Latency (`crates/cp2aa-daemon/src/youtube.rs`, `os-image/overlay/usr/local/sbin/cp2aa-data-init`, `scripts/verify-rom.sh`):** Direct `ANDROID 20.10.38` -> `IOS 20.10.4` `/youtubei/v1/player` extraction + `.m3u8` master selection (`is_live`), hardened `yt-dlp` fallback (`HOME=/tmp`, `DENO_DIR=/data/youtube/deno`, `--cache-dir /data/youtube/cache`, `45 s`), `192×108` thumbnails, and `-fflags +genpts -analyzeduration 1000000`.
+  3. **YouTube `#0F0F0F` Dark Theme, Instant Fullscreen & 4-Layer Thai Kedmanee / EN Keyboard (`crates/cp2aa-daemon/src/{hud,web}.rs`, `crates/cp2aa-daemon/assets/index.html`, `Cargo.{toml,lock}`, `README.md`, `docs/*.md`):** Full-screen YouTube Dark browse with `184×104` rounded thumbnails & circular channel avatars, Theater `YoutubeView::Loading` + `2 s` launch grace -> automatic immediate Full Screen on first IDR, `4×12` Thai Kedmanee Normal/Shift + EN QWERTY keyboard (default Thai) with logical-order Thai tone-mark stacking (`น้ำ`, `กี้`), `0` missing TTF glyphs (vector icons), `RECT_AA_RETURN_BUBBLE` clearance preserved.
+- **Cleanup & Preserved Assets:** Deleted superseded `v0.8.4` artifacts (`dist/OPi-CP2AA-v0.8.4-orangepizero2.img*`, `dist/cp2aa-daemon-v0.8.4`, `dist/cp2aa-ctl-v0.8.4`); preserved `v0.6.1`, `v0.7.0`, `cp2aa-companion-v0.7.0.apk`, `v0.5.7`, `dist/cp2aa-{daemon,ctl}-v0.6.1`, `dist/cp2aa-{daemon,ctl}-v0.7.0`, `dist/aa-cert/*`, and `dist/MG3-logs/**` (`23` entries).
+
+---
+
+## Previous continuation: OPi-CP2AA v0.8.4 — Unicast `sunxi_addr` BT MAC (`cp2aa-bt-addr-fix`), Hero YouTube Bento HUD & Streaming BT PAN Discipline (`main` `6c847c1`, `AUTO_STEP_SCHEMA = 56`) (2026-11-20)
+
+- **Branches:** `main` (`v0.8.4` `6c847c1`; prior `v0.8.3` `1d773d8`, `v0.8.2` `4092b79`), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).
 - **Rust Docker Gate (`opi-cp2aa-cross:latest`, isolated `:ro` `/src`):**
   - `sh -n`/`bash -n` OK; `cargo fmt --all -- --check`: passed (`0` diffs); `cargo clippy --workspace --all-targets -- -D warnings`: passed (`0` warnings).
   - **`cargo test --workspace --locked`: `220 passed; 0 failed`** (`aa_sink` `35`, `bridge_core` `12`, `carplay_target` `120` including deterministic polling fix in `bringup.rs` after an earlier parallel CPU-contention timing flake on `120 ms` sleep, `cp2aa_daemon` lib `51` + bin `2`).

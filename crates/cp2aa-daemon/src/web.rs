@@ -711,9 +711,9 @@ mod tests {
 
     #[test]
     fn index_html_is_embedded() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.4");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.5");
         assert!(INDEX_HTML.contains("OPi-CP2AA"));
-        assert!(INDEX_HTML.contains("v0.8.4"));
+        assert!(INDEX_HTML.contains("v0.8.5"));
         assert!(INDEX_HTML.contains("Auto-Step 4 Profiles"));
         assert!(INDEX_HTML.contains("/api/logs/ws"));
         assert!(INDEX_HTML.contains("/api/aa/cert"));

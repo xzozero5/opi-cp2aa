@@ -207,6 +207,8 @@ case "$expected_version" in
         grep -q ',256M,L' "$root/usr/local/sbin/cp2aa-data-init"
         grep -q 'udevadm settle --timeout=3' "$root/usr/local/sbin/cp2aa-data-init"
         grep -q '/data/bin/yt-dlp' "$root/usr/local/sbin/cp2aa-data-init"
+        grep -q '/data/youtube/cache' "$root/usr/local/sbin/cp2aa-data-init"
+        grep -q '/data/youtube/deno' "$root/usr/local/sbin/cp2aa-data-init"
         ! grep -q 'systemd-udev-settle.service' "$root/etc/systemd/system/cp2aa-data.service"
         test -x "$root/usr/bin/ffmpeg"
         test -x "$root/usr/bin/python3"

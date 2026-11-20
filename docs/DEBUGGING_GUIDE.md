@@ -1,4 +1,4 @@
-# OPi-CP2AA — Debugging Guide (`v0.8.4`)
+# OPi-CP2AA — Debugging Guide (`v0.8.5`)
 
 Two ways in without Ethernet or UART:
 
@@ -18,7 +18,7 @@ Default credentials: SSH `root` / `cp2aa`, Wi-Fi **`OPi-CP2AA`** / **`88888888`*
    - Enable **Bluetooth Tethering** (*Hotspot & Tethering -> Bluetooth tethering*).
    - Under *Bluetooth -> `OPi-CP2AA`*, ensure **"Allow internet access"** (`Internet access`) is enabled alongside *Call audio*, and **Forget saved `OPi-CP2AA` Wi-Fi** in Android Wi-Fi settings so OS auto-join doesn't contend with AA's `WifiNetworkSpecifier`.
 2. Pair your Android phone with Bluetooth **`OPi-CP2AA`** (`Classic BR/EDR`, `Class = 0x260420` **Car Audio + Networking**, `Privacy = off`, `JustWorks` auto-pairing, `PairableTimeout=0`).
-   - *Upgrading from `v0.8.0`/`v0.8.1`, or an earlier `v0.8.x` board with an odd multicast `addr_bt` (`v0.8.4` normalizes bit `[1:0]` to locally-administered unicast via `cp2aa-bt-addr-fix`)?* **Forget / Unpair `OPi-CP2AA` once** on your phone before pairing `v0.8.4` so Android refreshes **`BD_ADDR`**, **`Class = 0x260420`**, and **`HFP` (`0x111E`)**.
+   - *Upgrading from `v0.8.0`/`v0.8.1`, or an earlier `v0.8.x` board with an odd multicast `addr_bt` (`v0.8.4+` normalizes bit `[1:0]` to locally-administered unicast via `cp2aa-bt-addr-fix`)?* **Forget / Unpair `OPi-CP2AA` once** on your phone before pairing `v0.8.5` so Android refreshes **`BD_ADDR`**, **`Class = 0x260420`**, and **`HFP` (`0x111E`)**.
 3. Every boot, `cp2aa-bt-addr-fix.service` (`Before=aw859a-bluetooth.service`, `ExecStartPre=` drop-in) masks any multicast `/sys/class/addr_mgt/addr_bt` (`(b0 & 0xFE) | 0x02`) so `hciattach_opi` assigns a valid unicast BD_ADDR to `hci0`; then `cp2aa-bt-init.service` (`After=bluetooth.service aw859a-bluetooth.service` + `/etc/modules-load.d/cp2aa-bt.conf`) loads `rfcomm` + `bnep`, waits `1.5 s` for `bluetoothd` (`--noplugin=sap,vcp,mcp,bap,hostname`), syncs `br-pan` MAC with `hci0` (logging warnings if rejected), enforces `0x260420` (`class 4 32`), and `aa-sink::bt_wireless`:
    - exposes **`HFP_HF` (`0x111E`)** + Wireless AA SPP (`4de17a00-52cb-11e6-bdf4-0800200c9a66`, `PublicBrowseRoot` `0x1002`), auto-trusts phones, dials `HFP_AG` (`0x111F`) -> `HFP_HF` (`0x111E`) with `[3s..30s]` exact `sleep_until` pocket reconnect (`500 ms` startup probe), and hands off cleanly to fast-wake TCP `:5288` (`Condvar` + `50 ms` poll + `SO_KEEPALIVE`), AND
    - registers inbound **`PANU` (`0x1115`)** on `br-pan` alongside outbound **`NAP`** (`[5, 10, 15, 30]` capped at `4` attempts while AA actively streams, resuming on AA exit/reconnect or `1 s`-debounced **`Retry BT Net`** / `nudge_bt_pan` with exact `bt_pan_last_error` + `bluetoothd` journal capture) feeding **`br-pan`/`bnep0`** (`MTUBytes=1440`, `RouteMetric=200`) + `systemd-resolved` (`FallbackDNS=1.1.1.1 8.8.8.8`, `/etc/nsswitch.conf` `hosts: files dns`).
@@ -61,7 +61,7 @@ Default credentials: SSH `root` / `cp2aa`, Wi-Fi **`OPi-CP2AA`** / **`88888888`*
 make lint
 make test
 make build-daemon
-make build-image                    # Builds dist/OPi-CP2AA-v0.8.4-orangepizero2.img.xz (3072 MiB)
+make build-image                    # Builds dist/OPi-CP2AA-v0.8.5-orangepizero2.img.xz (3072 MiB)
 make deploy-ota                     # Cross-compiles daemon (glibc 2.36) & uploads via SSH to 192.168.50.1
 make deploy-ota BOARD_IP=192.168.66.1
 ```

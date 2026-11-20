@@ -33,11 +33,23 @@ pub const DEFAULT_SNAPSHOT_PATH: &str = "/data/logs/CP2AA-SNAPSHOT.txt";
 const RESTART_CONFIRM_WINDOW: Duration = Duration::from_secs(5);
 const FEEDBACK_DURATION: Duration = Duration::from_secs(4);
 const YT_OVERLAY_DURATION: Duration = Duration::from_secs(5);
+const YT_LAUNCH_GRACE: Duration = Duration::from_secs(2);
 const IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(1000);
 const ACTIVE_UI_WINDOW: Duration = Duration::from_millis(1500);
 const PERIODIC_IDR_INTERVAL: Duration = Duration::from_secs(5);
 const YT_PAGE_SIZE: usize = 4;
-const YT_INITIAL_QUERY: &str = "Trending Thailand";
+const YT_INITIAL_QUERY: &str = "เพลงฮิต ไทย";
+
+// YouTube Dark Theme (#0F0F0F) palette
+const YT_BG: [u8; 3] = [15, 15, 15];
+const YT_SURFACE: [u8; 3] = [24, 24, 24];
+const YT_SURFACE_ALT: [u8; 3] = [39, 39, 39];
+const YT_SURFACE_PRESSED: [u8; 3] = [63, 63, 63];
+const YT_BORDER: [u8; 3] = [56, 56, 56];
+const YT_TEXT_PRIMARY: [u8; 3] = [241, 241, 241];
+const YT_TEXT_SECONDARY: [u8; 3] = [170, 170, 170];
+const YT_RED: [u8; 3] = [255, 0, 0];
+const YT_RED_PRESSED: [u8; 3] = [204, 0, 0];
 pub const DISPLAY_PRESETS: [(u32, u32, u32); 3] =
     [(800, 480, 30), (1280, 720, 30), (1280, 720, 60)];
 
@@ -59,10 +71,18 @@ pub enum HudPage {
     Youtube,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyboardLang {
+    #[default]
+    Thai,
+    English,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum YoutubeView {
     Browse,
     Keyboard,
+    Loading,
     Overlay,
 }
 
@@ -89,10 +109,13 @@ pub enum HitTarget {
     YtCard(u8),
     YtPrevPage,
     YtNextPage,
+    YtLoadingCancel,
     KbKey(char),
     KbSpace,
     KbBackspace,
     KbClear,
+    KbLang,
+    KbShift,
     KbGo,
     KbCancel,
     OvPlayPause,
@@ -126,7 +149,6 @@ pub enum HudAction {
     YoutubeSeekRel(i64),
     YoutubeEnterFullscreen,
     YoutubeStop,
-    YoutubeOpenOverlay,
     YoutubeHoldOverlay,
 }
 
@@ -217,209 +239,259 @@ const RECT_AA_RETURN_BUBBLE: Rect = Rect {
     h: 40,
 };
 
-// YouTube Browse rects
+// YouTube Browse & Loading rects (#0F0F0F dark full-screen; keeps y=432..472 x=572..784 free for AaReturnBubble)
 const RECT_YT_BACK: Rect = Rect {
-    x: 20,
-    y: 56,
-    w: 96,
-    h: 38,
+    x: 18,
+    y: 12,
+    w: 88,
+    h: 36,
 };
 const RECT_YT_SEARCH_BAR: Rect = Rect {
-    x: 126,
-    y: 56,
-    w: 326,
-    h: 38,
+    x: 222,
+    y: 12,
+    w: 256,
+    h: 36,
 };
 const RECT_YT_OPEN_PLAYER: Rect = Rect {
-    x: 462,
-    y: 56,
-    w: 162,
-    h: 38,
+    x: 486,
+    y: 12,
+    w: 158,
+    h: 36,
 };
 const RECT_YT_QUALITY: Rect = Rect {
-    x: 634,
-    y: 56,
-    w: 146,
-    h: 38,
+    x: 652,
+    y: 12,
+    w: 130,
+    h: 36,
+};
+const RECT_YT_LOADING_CANCEL: Rect = Rect {
+    x: 24,
+    y: 18,
+    w: 132,
+    h: 40,
 };
 const RECT_YT_RETRY_NET: Rect = Rect {
-    x: 290,
-    y: 314,
-    w: 220,
+    x: 280,
+    y: 318,
+    w: 240,
     h: 44,
 };
-const YT_CHIPS: [(&str, &str); 4] = [
-    ("Trending", "Trending Thailand"),
+const YT_CHIPS: [(&str, &str); 5] = [
+    ("ทั้งหมด", "เพลงฮิต ไทย"),
     ("เพลงไทย", "เพลงไทยฮิต"),
-    ("ข่าวสด", "ข่าวสดไทย"),
-    ("Lofi Chill", "lofi chill beats"),
+    ("ข่าวสด", "ข่าวสด วันนี้"),
+    ("การ์ตูน", "การ์ตูน ไทย"),
+    ("Lofi", "lofi chill beats"),
 ];
-const RECT_YT_CHIPS: [Rect; 4] = [
+const RECT_YT_CHIPS: [Rect; 5] = [
     Rect {
-        x: 20,
-        y: 98,
-        w: 182,
-        h: 42,
+        x: 18,
+        y: 58,
+        w: 145,
+        h: 34,
     },
     Rect {
-        x: 212,
-        y: 98,
-        w: 182,
-        h: 42,
+        x: 173,
+        y: 58,
+        w: 145,
+        h: 34,
     },
     Rect {
-        x: 404,
-        y: 98,
-        w: 182,
-        h: 42,
+        x: 328,
+        y: 58,
+        w: 145,
+        h: 34,
     },
     Rect {
-        x: 596,
-        y: 98,
-        w: 184,
-        h: 42,
+        x: 483,
+        y: 58,
+        w: 145,
+        h: 34,
+    },
+    Rect {
+        x: 638,
+        y: 58,
+        w: 144,
+        h: 34,
     },
 ];
 const RECT_YT_CARDS: [Rect; 4] = [
     Rect {
-        x: 20,
-        y: 144,
-        w: 372,
-        h: 132,
+        x: 18,
+        y: 104,
+        w: 376,
+        h: 150,
     },
     Rect {
-        x: 408,
-        y: 144,
-        w: 372,
-        h: 132,
+        x: 406,
+        y: 104,
+        w: 376,
+        h: 150,
     },
     Rect {
-        x: 20,
-        y: 290,
-        w: 372,
-        h: 132,
+        x: 18,
+        y: 266,
+        w: 376,
+        h: 150,
     },
     Rect {
-        x: 408,
-        y: 290,
-        w: 372,
-        h: 132,
+        x: 406,
+        y: 266,
+        w: 376,
+        h: 150,
     },
 ];
 const RECT_YT_PREV_PAGE: Rect = Rect {
-    x: 20,
+    x: 18,
     y: 432,
-    w: 112,
+    w: 108,
     h: 40,
 };
 const RECT_YT_NEXT_PAGE: Rect = Rect {
-    x: 256,
+    x: 244,
     y: 432,
-    w: 112,
+    w: 108,
     h: 40,
 };
 
-// YouTube Keyboard rects
+// YouTube 4x12 Keyboard rects (Kedmanee Thai Normal/Shift + QWERTY EN Normal/Shift)
 const RECT_KB_CANCEL: Rect = Rect {
-    x: 20,
-    y: 56,
-    w: 104,
-    h: 42,
+    x: 18,
+    y: 10,
+    w: 102,
+    h: 40,
 };
 const RECT_KB_INPUT: Rect = Rect {
-    x: 134,
-    y: 56,
+    x: 130,
+    y: 10,
     w: 530,
-    h: 42,
+    h: 40,
 };
 const RECT_KB_GO: Rect = Rect {
-    x: 674,
-    y: 56,
-    w: 106,
-    h: 42,
+    x: 670,
+    y: 10,
+    w: 112,
+    h: 40,
+};
+const RECT_KB_SHIFT: Rect = Rect {
+    x: 18,
+    y: 356,
+    w: 96,
+    h: 58,
+};
+const RECT_KB_LANG: Rect = Rect {
+    x: 122,
+    y: 356,
+    w: 96,
+    h: 58,
 };
 const RECT_KB_CLEAR: Rect = Rect {
-    x: 23,
-    y: 362,
-    w: 130,
-    h: 54,
+    x: 226,
+    y: 356,
+    w: 86,
+    h: 58,
 };
 const RECT_KB_SPACE: Rect = Rect {
-    x: 163,
-    y: 362,
-    w: 460,
-    h: 54,
+    x: 320,
+    y: 356,
+    w: 334,
+    h: 58,
 };
 const RECT_KB_BKSP: Rect = Rect {
-    x: 633,
-    y: 362,
-    w: 144,
-    h: 54,
+    x: 662,
+    y: 356,
+    w: 120,
+    h: 58,
 };
 
-// YouTube 5s Player Overlay rects
+// YouTube 5s Cinema Player Overlay rects
 const RECT_OV_QUALITY: Rect = Rect {
-    x: 646,
-    y: 72,
-    w: 120,
-    h: 46,
+    x: 652,
+    y: 24,
+    w: 128,
+    h: 44,
 };
 const RECT_OV_SEEK_BACK: Rect = Rect {
     x: 130,
-    y: 204,
+    y: 174,
     w: 134,
     h: 72,
 };
 const RECT_OV_PLAY_PAUSE: Rect = Rect {
     x: 288,
-    y: 194,
+    y: 164,
     w: 224,
     h: 92,
 };
 const RECT_OV_SEEK_FWD: Rect = Rect {
     x: 536,
-    y: 204,
+    y: 174,
     w: 134,
     h: 72,
 };
 const RECT_OV_SEARCH: Rect = Rect {
     x: 20,
-    y: 366,
+    y: 356,
     w: 176,
-    h: 48,
+    h: 50,
 };
 const RECT_OV_FULLSCREEN: Rect = Rect {
     x: 208,
-    y: 366,
+    y: 356,
     w: 204,
-    h: 48,
+    h: 50,
 };
 const RECT_OV_STOP: Rect = Rect {
     x: 424,
-    y: 366,
+    y: 356,
     w: 166,
-    h: 48,
+    h: 50,
 };
 const RECT_OV_HOME: Rect = Rect {
     x: 602,
-    y: 366,
+    y: 356,
     w: 178,
-    h: 48,
+    h: 50,
 };
 
-fn keyboard_key_rects() -> Vec<(char, Rect)> {
-    const ROWS: [(i32, &str); 4] = [
-        (23, "1234567890"),
-        (23, "QWERTYUIOP"),
-        (61, "ASDFGHJKL"),
-        (137, "ZXCVBNM"),
-    ];
-    let mut keys = Vec::with_capacity(36);
-    for (row_idx, (x0, chars)) in ROWS.iter().enumerate() {
-        let y = 112 + row_idx as i32 * 62;
-        for (col_idx, ch) in chars.chars().enumerate() {
-            let x = x0 + col_idx as i32 * 76;
-            keys.push((ch, Rect { x, y, w: 70, h: 54 }));
+const KB_THAI_NORMAL: [[char; 12]; 4] = [
+    ['ๅ', '/', '-', 'ภ', 'ถ', 'ุ', 'ึ', 'ค', 'ต', 'จ', 'ข', 'ช'],
+    ['ๆ', 'ไ', 'ำ', 'พ', 'ะ', 'ั', 'ี', 'ร', 'น', 'ย', 'บ', 'ล'],
+    ['ฟ', 'ห', 'ก', 'ด', 'เ', '้', '่', 'า', 'ส', 'ว', 'ง', 'ฃ'],
+    ['ผ', 'ป', 'แ', 'อ', 'ิ', 'ื', 'ท', 'ม', 'ใ', 'ฝ', '.', ','],
+];
+const KB_THAI_SHIFT: [[char; 12]; 4] = [
+    ['+', '๑', '๒', '๓', '๔', 'ู', '฿', '๕', '๖', '๗', '๘', '๙'],
+    ['๐', '"', 'ฎ', 'ฑ', 'ธ', 'ํ', '๊', 'ณ', 'ฯ', 'ญ', 'ฐ', ','],
+    ['ฤ', 'ฆ', 'ฏ', 'โ', 'ฌ', '็', '๋', 'ษ', 'ศ', 'ซ', '.', 'ฅ'],
+    ['(', ')', 'ฉ', 'ฮ', 'ฺ', '์', '?', 'ฒ', 'ฬ', 'ฦ', '_', '!'],
+];
+const KB_EN_NORMAL: [[char; 12]; 4] = [
+    ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '='],
+    ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']'],
+    ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '/'],
+    ['z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '!', '?', '&'],
+];
+const KB_EN_SHIFT: [[char; 12]; 4] = [
+    ['!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+'],
+    ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}'],
+    ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '|'],
+    ['Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '/', '?', '~'],
+];
+
+fn keyboard_key_rects(lang: KeyboardLang, shift: bool) -> Vec<(char, Rect)> {
+    let rows = match (lang, shift) {
+        (KeyboardLang::Thai, false) => &KB_THAI_NORMAL,
+        (KeyboardLang::Thai, true) => &KB_THAI_SHIFT,
+        (KeyboardLang::English, false) => &KB_EN_NORMAL,
+        (KeyboardLang::English, true) => &KB_EN_SHIFT,
+    };
+    let mut keys = Vec::with_capacity(48);
+    for (row_idx, row) in rows.iter().enumerate() {
+        let y = 58 + row_idx as i32 * 74;
+        for (col_idx, &ch) in row.iter().enumerate() {
+            let x = 18 + col_idx as i32 * 64;
+            keys.push((ch, Rect { x, y, w: 60, h: 66 }));
         }
     }
     keys
@@ -539,16 +611,20 @@ impl Default for HudSnapshot {
 }
 
 /// Interactive UI state for the Standby HUD & Built-in YouTube browser (day/night palette,
-/// active QR view, diagnostics, YouTube Browse/Keyboard/5s Overlay, two-tap restart confirm).
+/// active QR view, diagnostics, YouTube Browse/Keyboard/Loading/5s Overlay, two-tap restart confirm).
 #[derive(Debug, Clone)]
 pub struct HudUiState {
     pub night_mode: bool,
     pub qr_mode: QrMode,
     pub page: HudPage,
     pub youtube_view: YoutubeView,
+    pub kb_lang: KeyboardLang,
+    pub kb_shift: bool,
     pub yt_page: usize,
     pub yt_query_input: String,
     pub overlay_until: Option<Instant>,
+    pub yt_launch_grace_until: Option<Instant>,
+    pub yt_loading_preview: Option<(String, String, String)>,
     pub yt_initial_search_done: bool,
     pub yt_hold_pending: bool,
     pub yt_active_or_loading: bool,
@@ -567,9 +643,13 @@ impl Default for HudUiState {
             qr_mode: QrMode::Wifi,
             page: HudPage::Main,
             youtube_view: YoutubeView::Browse,
+            kb_lang: KeyboardLang::Thai,
+            kb_shift: false,
             yt_page: 0,
             yt_query_input: String::new(),
             overlay_until: None,
+            yt_launch_grace_until: None,
+            yt_loading_preview: None,
             yt_initial_search_done: false,
             yt_hold_pending: false,
             yt_active_or_loading: false,
@@ -712,6 +792,12 @@ impl HudUiState {
                     if RECT_KB_GO.contains(px, py) {
                         return Some(HitTarget::KbGo);
                     }
+                    if RECT_KB_SHIFT.contains(px, py) {
+                        return Some(HitTarget::KbShift);
+                    }
+                    if RECT_KB_LANG.contains(px, py) {
+                        return Some(HitTarget::KbLang);
+                    }
                     if RECT_KB_CLEAR.contains(px, py) {
                         return Some(HitTarget::KbClear);
                     }
@@ -721,12 +807,19 @@ impl HudUiState {
                     if RECT_KB_BKSP.contains(px, py) {
                         return Some(HitTarget::KbBackspace);
                     }
-                    for (ch, rect) in keyboard_key_rects() {
+                    for (ch, rect) in keyboard_key_rects(self.kb_lang, self.kb_shift) {
                         if rect.contains(px, py) {
                             return Some(HitTarget::KbKey(ch));
                         }
                     }
                     None
+                }
+                YoutubeView::Loading => {
+                    if RECT_YT_LOADING_CANCEL.contains(px, py) {
+                        Some(HitTarget::YtLoadingCancel)
+                    } else {
+                        None
+                    }
                 }
                 YoutubeView::Overlay => {
                     if RECT_OV_QUALITY.contains(px, py) {
@@ -797,6 +890,8 @@ impl HudUiState {
                 self.page = HudPage::Youtube;
                 self.youtube_view = YoutubeView::Browse;
                 self.overlay_until = None;
+                self.yt_launch_grace_until = None;
+                self.yt_loading_preview = None;
                 (true, Some(HudAction::OpenYoutube))
             }
             HitTarget::CardDisplay => (true, Some(HudAction::CycleDisplayPreset)),
@@ -827,11 +922,15 @@ impl HudUiState {
             HitTarget::AaReturnBubble => {
                 self.page = HudPage::Main;
                 self.overlay_until = None;
+                self.yt_launch_grace_until = None;
+                self.yt_loading_preview = None;
                 (true, Some(HudAction::ReturnToAndroidAuto))
             }
             HitTarget::YtBackHome => {
                 self.page = HudPage::Main;
                 self.overlay_until = None;
+                self.yt_launch_grace_until = None;
+                self.yt_loading_preview = None;
                 (true, Some(HudAction::OpenHome))
             }
             HitTarget::YtSearchBar => {
@@ -839,9 +938,11 @@ impl HudUiState {
                 (true, None)
             }
             HitTarget::YtOpenPlayer => {
-                self.youtube_view = YoutubeView::Overlay;
-                self.overlay_until = Some(now + YT_OVERLAY_DURATION);
-                (true, Some(HudAction::YoutubeOpenOverlay))
+                self.youtube_view = YoutubeView::Loading;
+                self.overlay_until = None;
+                self.yt_launch_grace_until = Some(now + YT_LAUNCH_GRACE);
+                self.yt_loading_preview = None;
+                (true, Some(HudAction::YoutubeEnterFullscreen))
             }
             HitTarget::YtQuality => (true, Some(HudAction::YoutubeCycleQuality)),
             HitTarget::YtChip(idx) => {
@@ -855,9 +956,18 @@ impl HudUiState {
             }
             HitTarget::YtCard(slot) => {
                 let idx = self.yt_page.saturating_mul(YT_PAGE_SIZE) + slot as usize;
-                self.youtube_view = YoutubeView::Overlay;
-                self.overlay_until = Some(now + YT_OVERLAY_DURATION);
+                self.youtube_view = YoutubeView::Loading;
+                self.overlay_until = None;
+                self.yt_launch_grace_until = Some(now + YT_LAUNCH_GRACE);
+                self.yt_loading_preview = None;
                 (true, Some(HudAction::YoutubePlayIndex(idx)))
+            }
+            HitTarget::YtLoadingCancel => {
+                self.youtube_view = YoutubeView::Browse;
+                self.overlay_until = None;
+                self.yt_launch_grace_until = None;
+                self.yt_loading_preview = None;
+                (true, Some(HudAction::YoutubeStop))
             }
             HitTarget::YtPrevPage => {
                 self.yt_page = self.yt_page.saturating_sub(1);
@@ -872,8 +982,9 @@ impl HudUiState {
             }
             HitTarget::KbKey(ch) => {
                 if self.yt_query_input.chars().count() < 64 {
-                    self.yt_query_input.push(ch.to_ascii_lowercase());
+                    self.yt_query_input.push(ch);
                 }
+                self.kb_shift = false;
                 (true, None)
             }
             HitTarget::KbSpace => {
@@ -890,17 +1001,31 @@ impl HudUiState {
                 self.yt_query_input.clear();
                 (true, None)
             }
+            HitTarget::KbShift => {
+                self.kb_shift = !self.kb_shift;
+                (true, None)
+            }
+            HitTarget::KbLang => {
+                self.kb_lang = match self.kb_lang {
+                    KeyboardLang::Thai => KeyboardLang::English,
+                    KeyboardLang::English => KeyboardLang::Thai,
+                };
+                self.kb_shift = false;
+                (true, None)
+            }
             HitTarget::KbCancel => {
                 self.youtube_view = YoutubeView::Browse;
+                self.kb_shift = false;
                 (true, None)
             }
             HitTarget::KbGo => {
                 let q = self.yt_query_input.trim().to_string();
                 if q.is_empty() {
-                    self.set_feedback("Enter a search term first", now);
+                    self.set_feedback("กรุณาพิมพ์คำค้นหาก่อน", now);
                     (true, None)
                 } else {
                     self.youtube_view = YoutubeView::Browse;
+                    self.kb_shift = false;
                     self.yt_page = 0;
                     (true, Some(HudAction::YoutubeSearch(q)))
                 }
@@ -924,20 +1049,27 @@ impl HudUiState {
             HitTarget::OvSearch => {
                 self.youtube_view = YoutubeView::Browse;
                 self.overlay_until = None;
+                self.yt_launch_grace_until = None;
                 (true, Some(HudAction::YoutubeHoldOverlay))
             }
             HitTarget::OvFullscreen => {
+                self.youtube_view = YoutubeView::Loading;
                 self.overlay_until = None;
+                self.yt_launch_grace_until = Some(now + YT_LAUNCH_GRACE);
                 (true, Some(HudAction::YoutubeEnterFullscreen))
             }
             HitTarget::OvStop => {
                 self.youtube_view = YoutubeView::Browse;
                 self.overlay_until = None;
+                self.yt_launch_grace_until = None;
+                self.yt_loading_preview = None;
                 (true, Some(HudAction::YoutubeStop))
             }
             HitTarget::OvHome => {
                 self.page = HudPage::Main;
                 self.overlay_until = None;
+                self.yt_launch_grace_until = None;
+                self.yt_loading_preview = None;
                 (true, Some(HudAction::YoutubeHoldOverlay))
             }
         }
@@ -1189,102 +1321,106 @@ impl HudRenderer {
             .cached_qr
             .as_ref()
             .map(|c| (c.modules, c.dark.as_slice()));
-        let mut canvas = Canvas::new(&mut self.rgb, HUD_W, HUD_H, pal.bg);
+        let base_bg = if ui.page == HudPage::Youtube {
+            YT_BG
+        } else {
+            pal.bg
+        };
+        let mut canvas = Canvas::new(&mut self.rgb, HUD_W, HUD_H, base_bg);
 
-        // 1. Top header bar
-        canvas.fill_rect(0, 0, HUD_W as i32, 48, pal.header_bg);
-        canvas.fill_rect(0, 48, HUD_W as i32, 1, pal.card_border);
+        if ui.page == HudPage::Youtube {
+            draw_youtube_page(fonts, &mut canvas, snap, ui, pal, now);
+        } else {
+            // 1. Top header bar
+            canvas.fill_rect(0, 0, HUD_W as i32, 48, pal.header_bg);
+            canvas.fill_rect(0, 48, HUD_W as i32, 1, pal.card_border);
 
-        canvas.fill_rounded_rect(20, 13, 22, 22, 6.0, pal.accent);
-        canvas.draw_text_centered(bold, 14.0, 31, 29, [255, 255, 255], "C");
-        canvas.draw_text(bold, 19.0, 50, 31, pal.text_primary, "CP2AA");
-        canvas.draw_text(
-            regular,
-            13.0,
-            116,
-            30,
-            pal.text_muted,
-            concat!("v", env!("CARGO_PKG_VERSION")),
-        );
+            canvas.fill_rounded_rect(20, 13, 22, 22, 6.0, pal.accent);
+            canvas.draw_text_centered(bold, 14.0, 31, 29, [255, 255, 255], "C");
+            canvas.draw_text(bold, 19.0, 50, 31, pal.text_primary, "CP2AA");
+            canvas.draw_text(
+                regular,
+                13.0,
+                116,
+                30,
+                pal.text_muted,
+                concat!("v", env!("CARGO_PKG_VERSION")),
+            );
 
-        let (pill_label, pill_fill, pill_fg) = if let Some((msg, until)) = &ui.feedback {
-            if now < *until {
-                (msg.as_str(), pal.accent, [255, 255, 255])
+            let (pill_label, pill_fill, pill_fg) = if let Some((msg, until)) = &ui.feedback {
+                if now < *until {
+                    (msg.as_str(), pal.accent, [255, 255, 255])
+                } else {
+                    status_badge(snap, pal)
+                }
             } else {
                 status_badge(snap, pal)
-            }
-        } else {
-            status_badge(snap, pal)
-        };
-        let pill_w = (measure_text(bold, 13.0, pill_label) + 28.0).clamp(120.0, 280.0) as i32;
-        let pill_x = 185;
-        canvas.fill_rounded_rect(pill_x, 10, pill_w, 28, 14.0, pill_fill);
-        canvas.draw_text_centered(bold, 13.0, pill_x + pill_w / 2, 29, pill_fg, pill_label);
+            };
+            let pill_w = (measure_text(bold, 13.0, pill_label) + 28.0).clamp(120.0, 280.0) as i32;
+            let pill_x = 185;
+            canvas.fill_rounded_rect(pill_x, 10, pill_w, 28, 14.0, pill_fill);
+            canvas.draw_text_centered(bold, 13.0, pill_x + pill_w / 2, 29, pill_fg, pill_label);
 
-        let band_str = if snap.wifi_band.eq_ignore_ascii_case("5g") {
-            "5G"
-        } else {
-            "2.4G"
-        };
-        let bt_str = if snap.bt_pan_connected {
-            "BT PAN"
-        } else if snap.bt_connected {
-            "BT Linked"
-        } else if snap.bt_ready {
-            "BT Ready"
-        } else {
-            "BT Off"
-        };
-        let temp_str = snap
-            .cpu_temp_c
-            .map(|t| format!("{t:.1}°C"))
-            .unwrap_or_else(|| "--°C".into());
-        let uptime_str = format_uptime(snap.uptime_s);
-        let right_info = format!(
-            "{} ({})  ·  {}  ·  {}  ·  {}",
-            snap.ssid, band_str, bt_str, temp_str, uptime_str
-        );
-        let right_w = measure_text(regular, 13.5, &right_info) as i32;
-        canvas.draw_text(
-            regular,
-            13.5,
-            (HUD_W as i32 - 20 - right_w).max(455),
-            30,
-            pal.text_secondary,
-            &right_info,
-        );
+            let band_str = if snap.wifi_band.eq_ignore_ascii_case("5g") {
+                "5G"
+            } else {
+                "2.4G"
+            };
+            let bt_str = if snap.bt_pan_connected {
+                "BT PAN"
+            } else if snap.bt_connected {
+                "BT Linked"
+            } else if snap.bt_ready {
+                "BT Ready"
+            } else {
+                "BT Off"
+            };
+            let temp_str = snap
+                .cpu_temp_c
+                .map(|t| format!("{t:.1}°C"))
+                .unwrap_or_else(|| "--°C".into());
+            let uptime_str = format_uptime(snap.uptime_s);
+            let right_info = format!(
+                "{} ({})  ·  {}  ·  {}  ·  {}",
+                snap.ssid, band_str, bt_str, temp_str, uptime_str
+            );
+            let right_w = measure_text(regular, 13.5, &right_info) as i32;
+            canvas.draw_text(
+                regular,
+                13.5,
+                (HUD_W as i32 - 20 - right_w).max(455),
+                30,
+                pal.text_secondary,
+                &right_info,
+            );
 
-        // 2. Main content page
-        match ui.page {
-            HudPage::Main | HudPage::Diagnostics => {
-                draw_left_qr_card(fonts, &mut canvas, snap, ui, qr_slice, pal);
-                if ui.page == HudPage::Main {
-                    draw_main_cards(fonts, &mut canvas, snap, ui, pal, now);
-                } else {
-                    draw_diagnostics_page(fonts, &mut canvas, snap, ui, pal);
-                }
-                let hint = if snap.aa_state == "connecting" || snap.aa_state == "handshaking" {
-                    "Android Auto handshake in progress — keep phone unlocked"
-                } else {
-                    "Enable BT Tethering for YouTube & Wireless Android Auto"
-                };
-                if snap.aa_session_connected {
-                    canvas.draw_text(regular, 13.0, 24, 458, pal.text_muted, hint);
-                } else {
-                    canvas.draw_text_centered(
-                        regular,
-                        13.5,
-                        (HUD_W / 2) as i32,
-                        462,
-                        pal.text_muted,
-                        hint,
-                    );
-                }
+            // 2. Main content page
+            draw_left_qr_card(fonts, &mut canvas, snap, ui, qr_slice, pal);
+            if ui.page == HudPage::Main {
+                draw_main_cards(fonts, &mut canvas, snap, ui, pal, now);
+            } else {
+                draw_diagnostics_page(fonts, &mut canvas, snap, ui, pal);
             }
-            HudPage::Youtube => draw_youtube_page(fonts, &mut canvas, snap, ui, pal, now),
+            let hint = if snap.aa_state == "connecting" || snap.aa_state == "handshaking" {
+                "Android Auto handshake in progress — keep phone unlocked"
+            } else {
+                "Enable BT Tethering for YouTube & Wireless Android Auto"
+            };
+            if snap.aa_session_connected {
+                canvas.draw_text(regular, 13.0, 24, 458, pal.text_muted, hint);
+            } else {
+                canvas.draw_text_centered(
+                    regular,
+                    13.5,
+                    (HUD_W / 2) as i32,
+                    462,
+                    pal.text_muted,
+                    hint,
+                );
+            }
         }
 
-        // 3. Floating translucent [ ◀ Android Auto ] return bubble whenever AA session is live
+        // 3. Floating translucent [ < Android Auto ] return bubble whenever AA session is live
         if snap.aa_session_connected {
             draw_aa_return_bubble(
                 fonts,
@@ -1963,6 +2099,80 @@ fn draw_aa_return_bubble(fonts: &HudFonts, canvas: &mut Canvas<'_>, pressed: boo
     );
 }
 
+fn channel_avatar_color(channel: &str) -> [u8; 3] {
+    const PALETTE: [[u8; 3]; 6] = [
+        [220, 38, 38],
+        [37, 99, 235],
+        [5, 150, 105],
+        [217, 119, 6],
+        [147, 51, 234],
+        [219, 39, 119],
+    ];
+    let mut h = 0usize;
+    for b in channel.as_bytes() {
+        h = h.wrapping_mul(31).wrapping_add(*b as usize);
+    }
+    PALETTE[h % PALETTE.len()]
+}
+
+fn channel_avatar_initial(channel: &str) -> String {
+    for ch in channel.chars() {
+        if !ch.is_whitespace() && !is_thai_combining_mark(ch) {
+            return ch.to_uppercase().collect();
+        }
+    }
+    "Y".to_string()
+}
+
+fn draw_shift_arrow_icon(canvas: &mut Canvas<'_>, cx: i32, cy: i32, color: [u8; 3]) {
+    // Crisp hollow-stem upward Shift arrow
+    canvas.draw_line(cx, cy - 7, cx - 6, cy, 1.8, color);
+    canvas.draw_line(cx, cy - 7, cx + 6, cy, 1.8, color);
+    canvas.draw_line(cx - 6, cy, cx - 3, cy, 1.8, color);
+    canvas.draw_line(cx + 3, cy, cx + 6, cy, 1.8, color);
+    canvas.draw_line(cx - 3, cy, cx - 3, cy + 7, 1.8, color);
+    canvas.draw_line(cx + 3, cy, cx + 3, cy + 7, 1.8, color);
+    canvas.draw_line(cx - 3, cy + 7, cx + 3, cy + 7, 1.8, color);
+}
+
+fn draw_search_icon(canvas: &mut Canvas<'_>, cx: i32, cy: i32, color: [u8; 3]) {
+    canvas.draw_arc(cx, cy, 5.2, 1.8, 0.0, std::f32::consts::TAU, color);
+    canvas.draw_line(cx + 4, cy + 4, cx + 8, cy + 8, 2.0, color);
+}
+
+fn draw_yt_dark_button(
+    canvas: &mut Canvas<'_>,
+    fonts: FontPair<'_>,
+    r: Rect,
+    pressed: bool,
+    primary: bool,
+    label: &str,
+    px_size: f32,
+) {
+    let bg = if primary {
+        if pressed {
+            YT_RED_PRESSED
+        } else {
+            YT_RED
+        }
+    } else if pressed {
+        YT_SURFACE_PRESSED
+    } else {
+        YT_SURFACE_ALT
+    };
+    let fg = YT_TEXT_PRIMARY;
+    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 10.0, bg);
+    if !primary {
+        canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 10.0, 1.0, YT_BORDER);
+    }
+    canvas.draw_text_centered(fonts, px_size, r.x + r.w / 2, r.y + r.h / 2 + 5, fg, label);
+}
+
+fn draw_yt_brand_mark(canvas: &mut Canvas<'_>, x: i32, y: i32, w: i32, h: i32) {
+    canvas.fill_rounded_rect(x, y, w, h, 6.0, YT_RED);
+    canvas.draw_play_triangle_aa(x + w / 2 + 1, y + h / 2, 10.0, 9.0, [255, 255, 255]);
+}
+
 fn draw_youtube_page(
     fonts: &HudFonts,
     canvas: &mut Canvas<'_>,
@@ -1972,8 +2182,9 @@ fn draw_youtube_page(
     now: Instant,
 ) {
     match ui.youtube_view {
-        YoutubeView::Browse => draw_youtube_browse(fonts, canvas, snap, ui, pal),
-        YoutubeView::Keyboard => draw_youtube_keyboard(fonts, canvas, ui, pal),
+        YoutubeView::Browse => draw_youtube_browse(fonts, canvas, snap, ui),
+        YoutubeView::Keyboard => draw_youtube_keyboard(fonts, canvas, ui),
+        YoutubeView::Loading => draw_youtube_loading(fonts, canvas, snap, ui),
         YoutubeView::Overlay => draw_youtube_overlay(fonts, canvas, snap, ui, pal, now),
     }
 }
@@ -2021,36 +2232,34 @@ fn draw_youtube_browse(
     canvas: &mut Canvas<'_>,
     snap: &HudSnapshot,
     ui: &HudUiState,
-    pal: &Palette,
 ) {
     let bold = fonts.bold();
     let regular = fonts.regular();
 
-    // 1. Sub-header toolbar
-    draw_button_rect(
+    // 1. Dark YouTube Header Bar (#0F0F0F)
+    draw_yt_dark_button(
         canvas,
         bold,
         RECT_YT_BACK,
-        BtnStyle {
-            pressed: ui.pressed == Some(HitTarget::YtBackHome),
-            primary: false,
-        },
-        pal,
-        "< Home",
-        13.5,
+        ui.pressed == Some(HitTarget::YtBackHome),
+        false,
+        "< หน้าแรก",
+        13.0,
     );
+    draw_yt_brand_mark(canvas, 114, 19, 30, 22);
+    canvas.draw_text(bold, 16.0, 150, 35, YT_TEXT_PRIMARY, "YouTube");
 
     let sb_bg = if ui.pressed == Some(HitTarget::YtSearchBar) {
-        pal.card_pressed
+        YT_SURFACE_PRESSED
     } else {
-        pal.card_bg
+        YT_SURFACE
     };
     canvas.fill_rounded_rect(
         RECT_YT_SEARCH_BAR.x,
         RECT_YT_SEARCH_BAR.y,
         RECT_YT_SEARCH_BAR.w,
         RECT_YT_SEARCH_BAR.h,
-        10.0,
+        18.0,
         sb_bg,
     );
     canvas.stroke_rounded_rect(
@@ -2058,123 +2267,139 @@ fn draw_youtube_browse(
         RECT_YT_SEARCH_BAR.y,
         RECT_YT_SEARCH_BAR.w,
         RECT_YT_SEARCH_BAR.h,
-        10.0,
-        1.2,
-        pal.card_border,
+        18.0,
+        1.1,
+        YT_BORDER,
+    );
+    draw_search_icon(
+        canvas,
+        RECT_YT_SEARCH_BAR.x + 17,
+        RECT_YT_SEARCH_BAR.y + 16,
+        YT_TEXT_SECONDARY,
     );
     let search_txt = if !snap.yt_query.is_empty() {
-        format!("Search: {}", snap.yt_query)
+        format!("ค้นหา: {}", snap.yt_query)
     } else if !ui.yt_query_input.is_empty() {
-        format!("Search: {}", ui.yt_query_input)
+        format!("ค้นหา: {}", ui.yt_query_input)
     } else {
-        "Search YouTube (EN / Thai via Web)...".into()
+        "ค้นหา YouTube (ไทย / EN)...".into()
     };
     canvas.draw_text(
         regular,
-        14.0,
-        RECT_YT_SEARCH_BAR.x + 14,
-        RECT_YT_SEARCH_BAR.y + 24,
-        pal.text_secondary,
-        &truncate_chars(&search_txt, 34),
+        13.5,
+        RECT_YT_SEARCH_BAR.x + 34,
+        RECT_YT_SEARCH_BAR.y + 23,
+        if snap.yt_query.is_empty() && ui.yt_query_input.is_empty() {
+            YT_TEXT_SECONDARY
+        } else {
+            YT_TEXT_PRIMARY
+        },
+        &truncate_chars(&search_txt, 24),
     );
 
     if snap.yt_active || snap.yt_loading {
-        draw_button_rect(
-            canvas,
+        let bg = if ui.pressed == Some(HitTarget::YtOpenPlayer) {
+            YT_RED_PRESSED
+        } else {
+            YT_RED
+        };
+        canvas.fill_rounded_rect(
+            RECT_YT_OPEN_PLAYER.x,
+            RECT_YT_OPEN_PLAYER.y,
+            RECT_YT_OPEN_PLAYER.w,
+            RECT_YT_OPEN_PLAYER.h,
+            10.0,
+            bg,
+        );
+        canvas.draw_play_triangle_aa(
+            RECT_YT_OPEN_PLAYER.x + 42,
+            RECT_YT_OPEN_PLAYER.y + 18,
+            12.0,
+            11.0,
+            [255, 255, 255],
+        );
+        canvas.draw_text(
             bold,
-            RECT_YT_OPEN_PLAYER,
-            BtnStyle {
-                pressed: ui.pressed == Some(HitTarget::YtOpenPlayer),
-                primary: true,
-            },
-            pal,
-            "> Now Playing",
             13.5,
+            RECT_YT_OPEN_PLAYER.x + 56,
+            RECT_YT_OPEN_PLAYER.y + 23,
+            YT_TEXT_PRIMARY,
+            "เต็มจอ",
         );
     }
-    draw_button_rect(
+    draw_yt_dark_button(
         canvas,
         bold,
         RECT_YT_QUALITY,
-        BtnStyle {
-            pressed: ui.pressed == Some(HitTarget::YtQuality),
-            primary: false,
-        },
-        pal,
+        ui.pressed == Some(HitTarget::YtQuality),
+        false,
         snap.yt_quality.label(),
         12.5,
     );
 
-    // 2. Quick category chips (Thai & EN)
+    // 2. 5 YouTube-style Filter Chips
     for (idx, ((label, query), rect)) in YT_CHIPS.iter().zip(RECT_YT_CHIPS.iter()).enumerate() {
         let active = snap.yt_query.eq_ignore_ascii_case(query) || snap.yt_query == *query;
-        draw_button_rect(
-            canvas,
-            bold,
-            *rect,
-            BtnStyle {
-                pressed: ui.pressed == Some(HitTarget::YtChip(idx as u8)),
-                primary: active,
-            },
-            pal,
-            label,
-            13.5,
-        );
+        let pressed = ui.pressed == Some(HitTarget::YtChip(idx as u8));
+        let (bg, fg) = if active {
+            if pressed {
+                ([208, 208, 208], YT_BG)
+            } else {
+                (YT_TEXT_PRIMARY, YT_BG)
+            }
+        } else if pressed {
+            (YT_SURFACE_PRESSED, YT_TEXT_PRIMARY)
+        } else {
+            (YT_SURFACE_ALT, YT_TEXT_PRIMARY)
+        };
+        canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 10.0, bg);
+        canvas.draw_text_centered(bold, 13.0, rect.x + rect.w / 2, rect.y + 22, fg, label);
     }
 
-    // 3. 2x2 video results grid
+    // 3. 2x2 Dark Video Cards Grid (y=104..416 — strictly clears bottom-right AaReturnBubble)
     let page_start = ui.yt_page.saturating_mul(YT_PAGE_SIZE);
     if snap.yt_searching {
-        canvas.fill_rounded_rect(20, 144, 760, 278, 14.0, pal.card_bg);
-        canvas.draw_text_centered(
-            bold,
-            18.0,
-            400,
-            274,
-            pal.text_primary,
-            "Searching YouTube...",
-        );
+        canvas.fill_rounded_rect(18, 104, 764, 312, 14.0, YT_SURFACE);
+        canvas.stroke_rounded_rect(18, 104, 764, 312, 14.0, 1.0, YT_BORDER);
+        canvas.draw_text_centered(bold, 18.0, 400, 246, YT_TEXT_PRIMARY, "กำลังค้นหา YouTube...");
         canvas.draw_text_centered(
             regular,
             14.0,
             400,
-            306,
-            pal.text_secondary,
+            278,
+            YT_TEXT_SECONDARY,
             &truncate_chars(&snap.yt_query, 44),
         );
     } else if snap.yt_results.is_empty() {
-        canvas.fill_rounded_rect(20, 144, 760, 278, 14.0, pal.card_bg);
-        canvas.stroke_rounded_rect(20, 144, 760, 278, 14.0, 1.2, pal.card_border);
+        canvas.fill_rounded_rect(18, 104, 764, 312, 14.0, YT_SURFACE);
+        canvas.stroke_rounded_rect(18, 104, 764, 312, 14.0, 1.0, YT_BORDER);
         let headline = if !snap.yt_online {
-            "Offline — Turn on Bluetooth Tethering on phone"
+            "ออฟไลน์ — กรุณาเปิด Bluetooth Tethering บนมือถือ"
         } else {
-            "Tap a category chip or Search to load videos"
+            "แตะหมวดหมู่หรือช่องค้นหาเพื่อโหลดวิดีโอ"
         };
-        canvas.draw_text_centered(bold, 16.5, 400, 232, pal.text_primary, headline);
+        canvas.draw_text_centered(bold, 16.5, 400, 218, YT_TEXT_PRIMARY, headline);
         let (sub, opt_tip) = youtube_empty_subtext(snap);
         canvas.draw_text_centered(
             regular,
             13.5,
             400,
-            264,
-            pal.text_muted,
+            252,
+            YT_TEXT_SECONDARY,
             &truncate_chars(&sub, 68),
         );
         if let Some(tip) = opt_tip {
-            canvas.draw_text_centered(regular, 12.0, 400, 290, pal.text_secondary, tip);
+            canvas.draw_text_centered(regular, 12.0, 400, 280, [148, 163, 184], tip);
         }
         if !snap.yt_online {
-            draw_button_rect(
+            draw_yt_dark_button(
                 canvas,
                 bold,
                 RECT_YT_RETRY_NET,
-                BtnStyle {
-                    pressed: ui.pressed == Some(HitTarget::YtRetryNet),
-                    primary: true,
-                },
-                pal,
-                "Retry BT Net",
-                14.5,
+                ui.pressed == Some(HitTarget::YtRetryNet),
+                true,
+                "ลองเชื่อมต่อ BT PAN ใหม่",
+                14.0,
             );
         }
     } else {
@@ -2184,9 +2409,9 @@ fn draw_youtube_browse(
             };
             let is_playing = snap.yt_video_id.as_deref() == Some(item.video_id.as_str());
             let bg = if ui.pressed == Some(HitTarget::YtCard(slot as u8)) {
-                pal.card_pressed
+                [38, 38, 38]
             } else {
-                pal.card_bg
+                YT_SURFACE
             };
             canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 12.0, bg);
             canvas.stroke_rounded_rect(
@@ -2195,151 +2420,357 @@ fn draw_youtube_browse(
                 rect.w,
                 rect.h,
                 12.0,
-                if is_playing { 2.0 } else { 1.2 },
-                if is_playing {
-                    pal.accent
-                } else {
-                    pal.card_border
-                },
+                if is_playing { 1.8 } else { 1.0 },
+                if is_playing { YT_RED } else { YT_BORDER },
             );
 
-            // 144x81 thumbnail slot
+            // 184x104 crisp 16:9 rounded thumbnail (dynamically scales any Track 3 size)
             let thumb_x = rect.x + 12;
-            let thumb_y = rect.y + 18;
+            let thumb_y = rect.y + 12;
+            let thumb_rect = Rect {
+                x: thumb_x,
+                y: thumb_y,
+                w: 184,
+                h: 104,
+            };
             if let Some(ref thumb) = item.thumb_rgb {
-                canvas.blit_rgb(
-                    Rect {
-                        x: thumb_x,
-                        y: thumb_y,
-                        w: 144,
-                        h: 81,
-                    },
-                    thumb.0,
-                    thumb.1,
-                    &thumb.2,
-                );
+                canvas.blit_rgb_rounded(thumb_rect, 9.0, thumb.0, thumb.1, &thumb.2);
             } else {
-                canvas.fill_rounded_rect(thumb_x, thumb_y, 144, 81, 8.0, pal.pill_bg);
-                draw_play_triangle(canvas, thumb_x + 72, thumb_y + 40, 14, pal.text_muted);
+                canvas.fill_rounded_rect(thumb_x, thumb_y, 184, 104, 9.0, YT_SURFACE_ALT);
+                canvas.draw_play_triangle_aa(
+                    thumb_x + 92,
+                    thumb_y + 52,
+                    24.0,
+                    22.0,
+                    [130, 130, 130],
+                );
             }
-            if !item.duration_text.is_empty() {
-                let dur = truncate_chars(&item.duration_text, 9);
-                let dw = (measure_text(bold, 11.0, &dur) + 12.0).clamp(32.0, 68.0) as i32;
-                canvas.fill_rounded_rect(
-                    thumb_x + 140 - dw,
-                    thumb_y + 59,
-                    dw,
-                    18,
+            if is_playing {
+                canvas.fill_rounded_rect(thumb_x + 4, thumb_y + 98, 176, 4, 2.0, YT_RED);
+            }
+
+            let dur_trimmed = item.duration_text.trim();
+            let is_live = dur_trimmed.eq_ignore_ascii_case("live") || dur_trimmed == "สด";
+            if !dur_trimmed.is_empty() {
+                let dur_label = if is_live {
+                    "LIVE".to_string()
+                } else {
+                    truncate_chars(dur_trimmed, 9)
+                };
+                let dw = (measure_text(bold, 11.0, &dur_label) + 12.0).clamp(32.0, 72.0) as i32;
+                let badge_bg = if is_live {
+                    YT_RED_PRESSED
+                } else {
+                    [12, 12, 12]
+                };
+                canvas.fill_rounded_rect_alpha(
+                    Rect {
+                        x: thumb_x + 178 - dw,
+                        y: thumb_y + 78,
+                        w: dw,
+                        h: 18,
+                    },
                     4.0,
-                    [10, 14, 22],
+                    badge_bg,
+                    if is_live { 0.94 } else { 0.84 },
                 );
                 canvas.draw_text_centered(
                     bold,
                     11.0,
-                    thumb_x + 140 - dw / 2,
-                    thumb_y + 72,
+                    thumb_x + 178 - dw / 2,
+                    thumb_y + 91,
                     [255, 255, 255],
-                    &dur,
+                    &dur_label,
                 );
             }
 
-            let text_x = rect.x + 168;
-            let (line1, line2) = wrap_two_lines(bold, 14.0, &item.title, 192.0);
-            canvas.draw_text(bold, 14.0, text_x, rect.y + 34, pal.text_primary, &line1);
+            let text_x = rect.x + 206;
+            let (line1, line2) = wrap_two_lines(bold, 13.5, &item.title, 156.0);
+            canvas.draw_text(bold, 13.5, text_x, rect.y + 30, YT_TEXT_PRIMARY, &line1);
             if !line2.is_empty() {
-                canvas.draw_text(bold, 14.0, text_x, rect.y + 54, pal.text_primary, &line2);
+                canvas.draw_text(bold, 13.5, text_x, rect.y + 51, YT_TEXT_PRIMARY, &line2);
             }
+
+            // Circular channel avatar initial + channel name
+            let av_bg = channel_avatar_color(&item.channel);
+            let av_txt = channel_avatar_initial(&item.channel);
+            canvas.fill_rounded_rect(text_x, rect.y + 68, 22, 22, 11.0, av_bg);
+            canvas.draw_text_centered(
+                bold,
+                11.5,
+                text_x + 11,
+                rect.y + 83,
+                [255, 255, 255],
+                &av_txt,
+            );
             canvas.draw_text(
                 regular,
-                12.5,
-                text_x,
-                rect.y + 80,
-                pal.text_muted,
-                &truncate_chars(&item.channel, 24),
+                12.0,
+                text_x + 28,
+                rect.y + 83,
+                YT_TEXT_SECONDARY,
+                &truncate_chars(&item.channel, 18),
             );
-            let (p_bg, p_fg, p_txt) = if is_playing {
-                (pal.accent, [255, 255, 255], "NOW PLAYING")
+
+            if is_playing {
+                let px = rect.x + 12;
+                let py = rect.y + 122;
+                let w = (measure_text(bold, 11.0, "กำลังเล่น") + 30.0).round() as i32;
+                canvas.fill_rounded_rect(px, py, w, 20, 6.0, YT_RED);
+                canvas.fill_rounded_rect(px + 9, py + 7, 6, 6, 3.0, [255, 255, 255]);
+                canvas.draw_text(bold, 11.0, px + 21, py + 14, [255, 255, 255], "กำลังเล่น");
+                if is_live {
+                    draw_pill_tag(
+                        canvas,
+                        bold,
+                        px + w + 8,
+                        py,
+                        [68, 20, 20],
+                        [255, 138, 138],
+                        "ถ่ายทอดสด",
+                    );
+                }
+            } else if is_live {
+                draw_pill_tag(
+                    canvas,
+                    bold,
+                    rect.x + 12,
+                    rect.y + 122,
+                    [68, 20, 20],
+                    [255, 138, 138],
+                    "ถ่ายทอดสด",
+                );
+                canvas.draw_text(
+                    regular,
+                    11.5,
+                    rect.x + 92,
+                    rect.y + 136,
+                    YT_TEXT_SECONDARY,
+                    "YouTube",
+                );
             } else {
-                (pal.pill_bg, pal.text_secondary, "TAP TO PLAY")
-            };
-            draw_pill_tag(canvas, bold, text_x, rect.y + 96, p_bg, p_fg, p_txt);
+                canvas.draw_text(
+                    regular,
+                    11.5,
+                    rect.x + 14,
+                    rect.y + 136,
+                    YT_TEXT_SECONDARY,
+                    "YouTube · แตะเล่นเต็มจอ",
+                );
+            }
         }
     }
 
-    // 4. Bottom pager + network badge
+    // 4. Bottom footer bar (clears AaReturnBubble on x=572..784)
     let total_pages = snap.yt_results.len().max(1).div_ceil(YT_PAGE_SIZE);
     let cur_page = (ui.yt_page + 1).min(total_pages);
-    draw_button_rect(
+    draw_yt_dark_button(
         canvas,
         bold,
         RECT_YT_PREV_PAGE,
-        BtnStyle {
-            pressed: ui.pressed == Some(HitTarget::YtPrevPage),
-            primary: false,
-        },
-        pal,
-        "< Prev",
-        13.5,
+        ui.pressed == Some(HitTarget::YtPrevPage),
+        false,
+        "< ก่อนหน้า",
+        13.0,
     );
     canvas.draw_text_centered(
         bold,
-        14.0,
-        194,
+        13.5,
+        186,
         457,
-        pal.text_secondary,
-        &format!("Page {cur_page}/{total_pages}"),
+        YT_TEXT_SECONDARY,
+        &format!("หน้า {cur_page}/{total_pages}"),
     );
-    draw_button_rect(
+    draw_yt_dark_button(
         canvas,
         bold,
         RECT_YT_NEXT_PAGE,
-        BtnStyle {
-            pressed: ui.pressed == Some(HitTarget::YtNextPage),
-            primary: false,
-        },
-        pal,
-        "Next >",
-        13.5,
+        ui.pressed == Some(HitTarget::YtNextPage),
+        false,
+        "ถัดไป >",
+        13.0,
     );
     let net_label = if snap.yt_online {
         snap.yt_net_source.as_str()
     } else {
-        "Offline"
+        "ออฟไลน์"
     };
     draw_pill_tag(
         canvas,
         bold,
-        384,
+        368,
         442,
         if snap.yt_online {
-            pal.accent_soft
+            [20, 48, 36]
         } else {
-            pal.danger_bg
+            [62, 24, 28]
         },
-        if snap.yt_online { pal.ok } else { pal.danger },
+        if snap.yt_online {
+            [52, 211, 153]
+        } else {
+            [252, 165, 165]
+        },
         net_label,
     );
 }
 
-fn draw_youtube_keyboard(
+fn draw_youtube_loading(
     fonts: &HudFonts,
     canvas: &mut Canvas<'_>,
+    snap: &HudSnapshot,
     ui: &HudUiState,
-    pal: &Palette,
 ) {
     let bold = fonts.bold();
     let regular = fonts.regular();
 
-    draw_button_rect(
+    draw_yt_dark_button(
+        canvas,
+        bold,
+        RECT_YT_LOADING_CANCEL,
+        ui.pressed == Some(HitTarget::YtLoadingCancel),
+        false,
+        "< กลับรายการ",
+        13.5,
+    );
+    draw_pill_right(
+        canvas,
+        bold,
+        782,
+        22,
+        32,
+        10.0,
+        YT_SURFACE_ALT,
+        YT_TEXT_PRIMARY,
+        snap.yt_quality.label(),
+    );
+
+    // Center Theater Card (#181818 surface, zero animated spinner for minimal CPU)
+    let card = Rect {
+        x: 88,
+        y: 82,
+        w: 624,
+        h: 318,
+    };
+    canvas.fill_rounded_rect(card.x, card.y, card.w, card.h, 16.0, YT_SURFACE);
+    canvas.stroke_rounded_rect(card.x, card.y, card.w, card.h, 16.0, 1.2, YT_BORDER);
+
+    let active_vid = snap
+        .yt_video_id
+        .as_deref()
+        .or_else(|| ui.yt_loading_preview.as_ref().map(|(v, _, _)| v.as_str()));
+    let title = snap
+        .yt_title
+        .as_deref()
+        .or_else(|| {
+            ui.yt_loading_preview
+                .as_ref()
+                .map(|(_, t, _)| t.as_str())
+                .filter(|t| !t.is_empty())
+        })
+        .unwrap_or("กำลังเตรียมเล่น YouTube");
+    let channel = snap
+        .yt_channel
+        .as_deref()
+        .or_else(|| {
+            ui.yt_loading_preview
+                .as_ref()
+                .map(|(_, _, c)| c.as_str())
+                .filter(|c| !c.is_empty())
+        })
+        .unwrap_or("Built-in YouTube Player");
+
+    let thumb_rect = Rect {
+        x: 288,
+        y: 102,
+        w: 224,
+        h: 126,
+    };
+    let preview_thumb = active_vid.and_then(|vid| {
+        snap.yt_results
+            .iter()
+            .find(|it| it.video_id == vid)
+            .and_then(|it| it.thumb_rgb.as_ref())
+    });
+    if let Some(thumb) = preview_thumb {
+        canvas.blit_rgb_rounded(thumb_rect, 10.0, thumb.0, thumb.1, &thumb.2);
+    } else {
+        canvas.fill_rounded_rect(
+            thumb_rect.x,
+            thumb_rect.y,
+            thumb_rect.w,
+            thumb_rect.h,
+            10.0,
+            YT_SURFACE_ALT,
+        );
+    }
+    canvas.draw_translucent_pill_rgba(
+        Rect {
+            x: 374,
+            y: 145,
+            w: 52,
+            h: 40,
+        },
+        12.0,
+        YT_RED,
+        0.92,
+        [255, 255, 255],
+    );
+    canvas.draw_play_triangle_aa(401, 165, 16.0, 14.0, [255, 255, 255]);
+
+    canvas.draw_text_centered(
+        bold,
+        16.5,
+        400,
+        258,
+        YT_TEXT_PRIMARY,
+        &truncate_chars(title, 44),
+    );
+    canvas.draw_text_centered(
+        regular,
+        13.0,
+        400,
+        286,
+        YT_TEXT_SECONDARY,
+        &truncate_chars(channel, 42),
+    );
+
+    let (status_txt, status_fg) = if let Some(ref err) = snap.yt_error {
+        (truncate_chars(err, 58), [252, 165, 165])
+    } else if snap.yt_playing && !snap.yt_loading && !snap.yt_fullscreen {
+        ("กำลังสลับเข้าสู่โหมดเต็มจอ...".to_string(), YT_TEXT_PRIMARY)
+    } else {
+        (
+            "กำลังเตรียมสตรีมวิดีโอ + เสียงเต็มจอ...".to_string(),
+            YT_TEXT_PRIMARY,
+        )
+    };
+    canvas.draw_text_centered(bold, 13.5, 400, 320, status_fg, &status_txt);
+
+    // Static YouTube red progress bar (no spinner / frame churn)
+    canvas.fill_rounded_rect(220, 342, 360, 6, 3.0, YT_SURFACE_ALT);
+    canvas.fill_rounded_rect(220, 342, 160, 6, 3.0, YT_RED);
+
+    canvas.draw_text_centered(
+        regular,
+        12.0,
+        400,
+        378,
+        YT_TEXT_SECONDARY,
+        "ระบบจะเข้าสู่เต็มจออัตโนมัติทันทีที่ภาพพร้อม",
+    );
+}
+
+fn draw_youtube_keyboard(fonts: &HudFonts, canvas: &mut Canvas<'_>, ui: &HudUiState) {
+    let bold = fonts.bold();
+    let regular = fonts.regular();
+
+    draw_yt_dark_button(
         canvas,
         bold,
         RECT_KB_CANCEL,
-        BtnStyle {
-            pressed: ui.pressed == Some(HitTarget::KbCancel),
-            primary: false,
-        },
-        pal,
-        "< Cancel",
+        ui.pressed == Some(HitTarget::KbCancel),
+        false,
+        "< ยกเลิก",
         13.5,
     );
     canvas.fill_rounded_rect(
@@ -2348,7 +2779,7 @@ fn draw_youtube_keyboard(
         RECT_KB_INPUT.w,
         RECT_KB_INPUT.h,
         10.0,
-        pal.card_bg,
+        YT_SURFACE,
     );
     canvas.stroke_rounded_rect(
         RECT_KB_INPUT.x,
@@ -2356,92 +2787,162 @@ fn draw_youtube_keyboard(
         RECT_KB_INPUT.w,
         RECT_KB_INPUT.h,
         10.0,
-        1.5,
-        pal.accent,
+        1.4,
+        if ui.feedback.is_some() {
+            YT_RED
+        } else {
+            YT_BORDER
+        },
     );
     let prompt_txt = format!("{}_", ui.yt_query_input);
     canvas.draw_text(
         bold,
-        16.5,
+        16.0,
         RECT_KB_INPUT.x + 14,
-        RECT_KB_INPUT.y + 27,
-        pal.text_primary,
-        &truncate_chars(&prompt_txt, 42),
+        RECT_KB_INPUT.y + 26,
+        YT_TEXT_PRIMARY,
+        &truncate_chars(&prompt_txt, 38),
     );
-    draw_button_rect(
+    let lang_badge = match (ui.kb_lang, ui.kb_shift) {
+        (KeyboardLang::Thai, false) => "ไทย",
+        (KeyboardLang::Thai, true) => "ไทย (บน)",
+        (KeyboardLang::English, false) => "EN",
+        (KeyboardLang::English, true) => "EN (SHIFT)",
+    };
+    draw_pill_right(
+        canvas,
+        bold,
+        RECT_KB_INPUT.x + RECT_KB_INPUT.w - 8,
+        RECT_KB_INPUT.y + 8,
+        24,
+        7.0,
+        YT_SURFACE_ALT,
+        YT_TEXT_SECONDARY,
+        lang_badge,
+    );
+
+    draw_yt_dark_button(
         canvas,
         bold,
         RECT_KB_GO,
-        BtnStyle {
-            pressed: ui.pressed == Some(HitTarget::KbGo),
-            primary: true,
-        },
-        pal,
-        "Search",
+        ui.pressed == Some(HitTarget::KbGo),
+        true,
+        "ค้นหา",
         14.5,
     );
 
-    for (ch, rect) in keyboard_key_rects() {
-        let mut buf = [0u8; 4];
-        let label = ch.encode_utf8(&mut buf);
-        draw_button_rect(
-            canvas,
-            bold,
-            rect,
-            BtnStyle {
-                pressed: ui.pressed == Some(HitTarget::KbKey(ch)),
-                primary: false,
-            },
-            pal,
-            label,
-            18.0,
-        );
+    for (ch, rect) in keyboard_key_rects(ui.kb_lang, ui.kb_shift) {
+        let pressed = ui.pressed == Some(HitTarget::KbKey(ch));
+        let bg = if pressed {
+            [82, 82, 82]
+        } else {
+            YT_SURFACE_ALT
+        };
+        canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 8.0, bg);
+        canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, 8.0, 1.0, YT_BORDER);
+        canvas.draw_keycap_glyph(bold, rect, ch, YT_TEXT_PRIMARY);
     }
 
-    draw_button_rect(
+    let shift_pressed = ui.pressed == Some(HitTarget::KbShift);
+    let (shift_bg, shift_fg) = if ui.kb_shift {
+        if shift_pressed {
+            ([212, 212, 212], YT_BG)
+        } else {
+            (YT_TEXT_PRIMARY, YT_BG)
+        }
+    } else if shift_pressed {
+        (YT_SURFACE_PRESSED, YT_TEXT_PRIMARY)
+    } else {
+        (YT_SURFACE, YT_TEXT_PRIMARY)
+    };
+    canvas.fill_rounded_rect(
+        RECT_KB_SHIFT.x,
+        RECT_KB_SHIFT.y,
+        RECT_KB_SHIFT.w,
+        RECT_KB_SHIFT.h,
+        10.0,
+        shift_bg,
+    );
+    canvas.stroke_rounded_rect(
+        RECT_KB_SHIFT.x,
+        RECT_KB_SHIFT.y,
+        RECT_KB_SHIFT.w,
+        RECT_KB_SHIFT.h,
+        10.0,
+        1.1,
+        if ui.kb_shift { YT_RED } else { YT_BORDER },
+    );
+    draw_shift_arrow_icon(canvas, RECT_KB_SHIFT.x + 21, RECT_KB_SHIFT.y + 29, shift_fg);
+    canvas.draw_text_centered(
+        bold,
+        13.5,
+        RECT_KB_SHIFT.x + 60,
+        RECT_KB_SHIFT.y + 34,
+        shift_fg,
+        if ui.kb_lang == KeyboardLang::Thai {
+            "ยกแคร่"
+        } else {
+            "Shift"
+        },
+    );
+
+    draw_yt_dark_button(
+        canvas,
+        bold,
+        RECT_KB_LANG,
+        ui.pressed == Some(HitTarget::KbLang),
+        false,
+        if ui.kb_lang == KeyboardLang::Thai {
+            "ไทย / EN"
+        } else {
+            "EN / ไทย"
+        },
+        13.5,
+    );
+    draw_yt_dark_button(
         canvas,
         bold,
         RECT_KB_CLEAR,
-        BtnStyle {
-            pressed: ui.pressed == Some(HitTarget::KbClear),
-            primary: false,
-        },
-        pal,
-        "Clear",
-        15.0,
+        ui.pressed == Some(HitTarget::KbClear),
+        false,
+        "ล้าง",
+        14.5,
     );
-    draw_button_rect(
+    draw_yt_dark_button(
         canvas,
         bold,
         RECT_KB_SPACE,
-        BtnStyle {
-            pressed: ui.pressed == Some(HitTarget::KbSpace),
-            primary: false,
-        },
-        pal,
-        "Space",
-        15.0,
+        ui.pressed == Some(HitTarget::KbSpace),
+        false,
+        "เว้นวรรค",
+        14.5,
     );
-    draw_button_rect(
+    draw_yt_dark_button(
         canvas,
         bold,
         RECT_KB_BKSP,
-        BtnStyle {
-            pressed: ui.pressed == Some(HitTarget::KbBackspace),
-            primary: false,
-        },
-        pal,
-        "Backspace",
-        15.0,
+        ui.pressed == Some(HitTarget::KbBackspace),
+        false,
+        "< ลบ",
+        14.5,
     );
 
+    let msg = ui
+        .feedback
+        .as_ref()
+        .map(|(m, _)| m.as_str())
+        .unwrap_or("พิมพ์ไทย/อังกฤษบนเว็บ http://192.168.50.1/ ได้เช่นกัน");
     canvas.draw_text(
         regular,
-        13.0,
+        12.5,
         24,
         458,
-        pal.text_muted,
-        "Search Thai/EN from phone browser at http://192.168.50.1/",
+        if ui.feedback.is_some() {
+            [252, 165, 165]
+        } else {
+            YT_TEXT_SECONDARY
+        },
+        &truncate_chars(msg, 46),
     );
 }
 
@@ -2450,24 +2951,24 @@ fn draw_youtube_overlay(
     canvas: &mut Canvas<'_>,
     snap: &HudSnapshot,
     ui: &HudUiState,
-    pal: &Palette,
+    _pal: &Palette,
     now: Instant,
 ) {
     let bold = fonts.bold();
     let regular = fonts.regular();
 
-    // Dark cinema backdrop + top translucent info card
+    // Top translucent dark cinema info card
     canvas.draw_translucent_pill_rgba(
         Rect {
             x: 20,
-            y: 58,
-            w: 760,
-            h: 82,
+            y: 16,
+            w: 620,
+            h: 80,
         },
         14.0,
-        [17, 24, 39],
-        0.88,
-        pal.card_border,
+        YT_SURFACE,
+        0.92,
+        YT_BORDER,
     );
     if let Some(ref vid) = snap.yt_video_id {
         if let Some(thumb) = snap
@@ -2476,13 +2977,14 @@ fn draw_youtube_overlay(
             .find(|it| it.video_id == *vid)
             .and_then(|it| it.thumb_rgb.as_ref())
         {
-            canvas.blit_rgb(
+            canvas.blit_rgb_rounded(
                 Rect {
-                    x: 32,
-                    y: 68,
+                    x: 30,
+                    y: 24,
                     w: 112,
                     h: 63,
                 },
+                8.0,
                 thumb.0,
                 thumb.1,
                 &thumb.2,
@@ -2492,17 +2994,17 @@ fn draw_youtube_overlay(
 
     let title = snap.yt_title.as_deref().unwrap_or("YouTube Player");
     let channel = snap.yt_channel.as_deref().unwrap_or("Built-in YouTube");
-    let info_x = if snap.yt_video_id.is_some() { 158 } else { 36 };
+    let info_x = if snap.yt_video_id.is_some() { 154 } else { 36 };
     canvas.draw_text(
         bold,
-        16.5,
+        16.0,
         info_x,
-        88,
-        [248, 250, 252],
-        &truncate_chars(title, 42),
+        46,
+        YT_TEXT_PRIMARY,
+        &truncate_chars(title, 36),
     );
     let status_sub = if snap.yt_loading {
-        format!("Loading stream...  ·  {channel}")
+        format!("กำลังบัฟเฟอร์...  ·  {channel}")
     } else if !snap.yt_codec_label.is_empty() {
         format!("{channel}  ·  {}", snap.yt_codec_label)
     } else {
@@ -2510,215 +3012,287 @@ fn draw_youtube_overlay(
     };
     canvas.draw_text(
         regular,
-        13.0,
+        12.5,
         info_x,
-        114,
-        [148, 163, 184],
-        &truncate_chars(&status_sub, 52),
+        74,
+        YT_TEXT_SECONDARY,
+        &truncate_chars(&status_sub, 44),
     );
 
     canvas.draw_translucent_pill_rgba(
         RECT_OV_QUALITY,
         12.0,
         if ui.pressed == Some(HitTarget::OvQuality) {
-            pal.accent
+            YT_RED
         } else {
-            pal.pill_bg
+            YT_SURFACE_ALT
         },
-        0.86,
-        pal.card_border,
+        0.90,
+        YT_BORDER,
     );
     canvas.draw_text_centered(
         bold,
         12.5,
         RECT_OV_QUALITY.x + RECT_OV_QUALITY.w / 2,
-        RECT_OV_QUALITY.y + 28,
-        [248, 250, 252],
+        RECT_OV_QUALITY.y + 27,
+        YT_TEXT_PRIMARY,
         snap.yt_quality.label(),
     );
 
-    // Center transport buttons
+    // Center cinema transport controls
     let ov_note = if snap.yt_loading {
         snap.yt_error
             .as_deref()
-            .unwrap_or("Extracting stream & buffering audio/video...")
+            .unwrap_or("กำลังโหลดสตรีมเสียง/ภาพ...")
             .to_string()
     } else if snap.yt_playing {
         if let Some(secs) = ui.overlay_countdown_secs(now) {
-            format!("Auto Full Screen in {secs}s")
+            format!("จะเข้าสู่เต็มจอใน {secs} วิ")
         } else {
-            "Playing (Audio Live)".into()
+            "กำลังเล่น (เสียงสด)".into()
         }
     } else if let Some(ref err) = snap.yt_error {
         err.clone()
     } else {
-        "Paused".into()
+        "หยุดชั่วคราว".into()
     };
     canvas.draw_text_centered(
         regular,
         13.5,
         400,
-        172,
-        pal.text_secondary,
-        &truncate_chars(&ov_note, 64),
+        138,
+        YT_TEXT_SECONDARY,
+        &truncate_chars(&ov_note, 60),
     );
 
     canvas.draw_translucent_pill_rgba(
         RECT_OV_SEEK_BACK,
         16.0,
         if ui.pressed == Some(HitTarget::OvSeekBack) {
-            pal.card_pressed
+            YT_SURFACE_PRESSED
         } else {
-            [21, 32, 51]
+            YT_SURFACE_ALT
         },
-        0.84,
-        pal.card_border,
+        0.88,
+        YT_BORDER,
     );
     canvas.draw_text_centered(
         bold,
-        17.0,
+        16.0,
         RECT_OV_SEEK_BACK.x + RECT_OV_SEEK_BACK.w / 2,
         RECT_OV_SEEK_BACK.y + 42,
-        [248, 250, 252],
-        "<< 15s",
+        YT_TEXT_PRIMARY,
+        "<< 15 วิ",
     );
 
     canvas.draw_translucent_pill_rgba(
         RECT_OV_PLAY_PAUSE,
         20.0,
         if ui.pressed == Some(HitTarget::OvPlayPause) {
-            pal.text_secondary
+            YT_RED_PRESSED
         } else {
-            pal.accent
+            YT_RED
         },
-        0.88,
-        pal.accent,
+        0.92,
+        [255, 110, 110],
     );
-    canvas.draw_text_centered(
-        bold,
-        20.0,
-        RECT_OV_PLAY_PAUSE.x + RECT_OV_PLAY_PAUSE.w / 2,
-        RECT_OV_PLAY_PAUSE.y + 53,
-        [255, 255, 255],
-        if snap.yt_playing {
-            "|| Pause"
-        } else {
-            "> Play"
-        },
-    );
+    if snap.yt_playing {
+        let bar_y = RECT_OV_PLAY_PAUSE.y + 36;
+        canvas.fill_rounded_rect(
+            RECT_OV_PLAY_PAUSE.x + 36,
+            bar_y,
+            5,
+            20,
+            2.0,
+            [255, 255, 255],
+        );
+        canvas.fill_rounded_rect(
+            RECT_OV_PLAY_PAUSE.x + 45,
+            bar_y,
+            5,
+            20,
+            2.0,
+            [255, 255, 255],
+        );
+        canvas.draw_text(
+            bold,
+            19.5,
+            RECT_OV_PLAY_PAUSE.x + 62,
+            RECT_OV_PLAY_PAUSE.y + 53,
+            [255, 255, 255],
+            "หยุดชั่วคราว",
+        );
+    } else {
+        canvas.draw_play_triangle_aa(
+            RECT_OV_PLAY_PAUSE.x + 62,
+            RECT_OV_PLAY_PAUSE.y + 46,
+            16.0,
+            16.0,
+            [255, 255, 255],
+        );
+        canvas.draw_text(
+            bold,
+            20.0,
+            RECT_OV_PLAY_PAUSE.x + 82,
+            RECT_OV_PLAY_PAUSE.y + 53,
+            [255, 255, 255],
+            "เล่นต่อ",
+        );
+    }
 
     canvas.draw_translucent_pill_rgba(
         RECT_OV_SEEK_FWD,
         16.0,
         if ui.pressed == Some(HitTarget::OvSeekFwd) {
-            pal.card_pressed
+            YT_SURFACE_PRESSED
         } else {
-            [21, 32, 51]
+            YT_SURFACE_ALT
         },
-        0.84,
-        pal.card_border,
+        0.88,
+        YT_BORDER,
     );
     canvas.draw_text_centered(
         bold,
-        17.0,
+        16.0,
         RECT_OV_SEEK_FWD.x + RECT_OV_SEEK_FWD.w / 2,
         RECT_OV_SEEK_FWD.y + 42,
-        [248, 250, 252],
-        "15s >>",
+        YT_TEXT_PRIMARY,
+        "15 วิ >>",
     );
 
-    // Progress bar + timestamp
+    // YouTube crimson progress bar + timestamps
     let bar_x = 40;
-    let bar_y = 316;
+    let bar_y = 290;
     let bar_w = 720;
-    canvas.fill_rounded_rect(bar_x, bar_y, bar_w, 10, 5.0, pal.pill_bg);
+    canvas.fill_rounded_rect(bar_x, bar_y, bar_w, 10, 5.0, YT_SURFACE_ALT);
     if snap.yt_duration_ms > 0 {
         let ratio = (snap.yt_position_ms as f64 / snap.yt_duration_ms as f64).clamp(0.0, 1.0);
         let fill_w = ((bar_w as f64) * ratio).round() as i32;
         if fill_w > 6 {
-            canvas.fill_rounded_rect(bar_x, bar_y, fill_w, 10, 5.0, pal.accent);
+            canvas.fill_rounded_rect(bar_x, bar_y, fill_w, 10, 5.0, YT_RED);
         }
     }
     canvas.draw_text(
         regular,
         13.0,
         bar_x,
-        348,
-        pal.text_secondary,
+        324,
+        YT_TEXT_SECONDARY,
         &format_ms(snap.yt_position_ms),
     );
     let dur_txt = if snap.yt_duration_ms > 0 {
         format_ms(snap.yt_duration_ms)
     } else {
-        "Live".into()
+        "LIVE".into()
     };
     let dw = measure_text(regular, 13.0, &dur_txt) as i32;
     canvas.draw_text(
         regular,
         13.0,
         bar_x + bar_w - dw,
-        348,
-        pal.text_secondary,
+        324,
+        if snap.yt_duration_ms > 0 {
+            YT_TEXT_SECONDARY
+        } else {
+            [255, 96, 96]
+        },
         &dur_txt,
     );
 
-    // Bottom overlay controls
-    draw_button_rect(
+    // Bottom overlay controls (y=356..406 clears AaReturnBubble cleanly)
+    draw_yt_dark_button(
         canvas,
         bold,
         RECT_OV_SEARCH,
-        BtnStyle {
-            pressed: ui.pressed == Some(HitTarget::OvSearch),
-            primary: false,
-        },
-        pal,
-        "Browse / Search",
+        ui.pressed == Some(HitTarget::OvSearch),
+        false,
+        "ค้นหา / รายการ",
         13.5,
     );
-    draw_button_rect(
-        canvas,
-        bold,
-        RECT_OV_FULLSCREEN,
-        BtnStyle {
-            pressed: ui.pressed == Some(HitTarget::OvFullscreen),
-            primary: true,
-        },
-        pal,
-        "Full Screen",
-        14.0,
+    let fs_bg = if ui.pressed == Some(HitTarget::OvFullscreen) {
+        YT_RED_PRESSED
+    } else {
+        YT_RED
+    };
+    canvas.fill_rounded_rect(
+        RECT_OV_FULLSCREEN.x,
+        RECT_OV_FULLSCREEN.y,
+        RECT_OV_FULLSCREEN.w,
+        RECT_OV_FULLSCREEN.h,
+        10.0,
+        fs_bg,
     );
-    draw_button_rect(
-        canvas,
-        bold,
-        RECT_OV_STOP,
-        BtnStyle {
-            pressed: ui.pressed == Some(HitTarget::OvStop),
-            primary: false,
-        },
-        pal,
-        "Stop",
-        14.0,
+    canvas.draw_play_triangle_aa(
+        RECT_OV_FULLSCREEN.x + 56,
+        RECT_OV_FULLSCREEN.y + 25,
+        13.0,
+        12.0,
+        [255, 255, 255],
     );
-    draw_button_rect(
+    canvas.draw_text(
+        bold,
+        14.0,
+        RECT_OV_FULLSCREEN.x + 74,
+        RECT_OV_FULLSCREEN.y + 30,
+        YT_TEXT_PRIMARY,
+        "เต็มจอ",
+    );
+
+    let stop_bg = if ui.pressed == Some(HitTarget::OvStop) {
+        YT_SURFACE_PRESSED
+    } else {
+        YT_SURFACE_ALT
+    };
+    canvas.fill_rounded_rect(
+        RECT_OV_STOP.x,
+        RECT_OV_STOP.y,
+        RECT_OV_STOP.w,
+        RECT_OV_STOP.h,
+        10.0,
+        stop_bg,
+    );
+    canvas.stroke_rounded_rect(
+        RECT_OV_STOP.x,
+        RECT_OV_STOP.y,
+        RECT_OV_STOP.w,
+        RECT_OV_STOP.h,
+        10.0,
+        1.0,
+        YT_BORDER,
+    );
+    canvas.fill_rect(
+        RECT_OV_STOP.x + 42,
+        RECT_OV_STOP.y + 20,
+        10,
+        10,
+        YT_TEXT_PRIMARY,
+    );
+    canvas.draw_text(
+        bold,
+        13.5,
+        RECT_OV_STOP.x + 62,
+        RECT_OV_STOP.y + 30,
+        YT_TEXT_PRIMARY,
+        "หยุดเล่น",
+    );
+
+    draw_yt_dark_button(
         canvas,
         bold,
         RECT_OV_HOME,
-        BtnStyle {
-            pressed: ui.pressed == Some(HitTarget::OvHome),
-            primary: false,
-        },
-        pal,
-        "Home",
-        14.0,
+        ui.pressed == Some(HitTarget::OvHome),
+        false,
+        "หน้าแรก",
+        13.5,
     );
 
     canvas.draw_text(
         regular,
-        13.0,
+        12.5,
         24,
         458,
-        pal.text_muted,
-        "Tap anywhere during Full Screen to show controls",
+        YT_TEXT_SECONDARY,
+        "แตะตรงไหนก็ได้ระหว่างเล่นเต็มจอเพื่อแสดงปุ่มควบคุม",
     );
 }
 
@@ -2866,19 +3440,16 @@ fn draw_pill_right(
     canvas.draw_text_centered(font, 11.0, x + w / 2, y + h / 2 + 4, fg, label);
 }
 
-fn draw_play_triangle(canvas: &mut Canvas<'_>, cx: i32, cy: i32, half_h: i32, color: [u8; 3]) {
-    let x0 = cx - (half_h / 2).max(2);
-    let w = ((half_h as f32) * 1.4).round() as i32;
-    for dy in -half_h..=half_h {
-        let span = (((half_h - dy.abs()) as f32 / half_h as f32) * w as f32).round() as i32;
-        if span > 0 {
-            canvas.fill_rect(x0, cy + dy, span, 1, color);
-        }
-    }
-}
-
 const fn is_thai_combining_mark(ch: char) -> bool {
     matches!(ch as u32, 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E)
+}
+
+const fn is_thai_upper_mark(ch: char) -> bool {
+    matches!(ch as u32, 0x0E31 | 0x0E34..=0x0E37 | 0x0E47 | 0x0E4D)
+}
+
+const fn is_thai_tone_mark(ch: char) -> bool {
+    matches!(ch as u32, 0x0E48..=0x0E4C)
 }
 
 fn resolve_glyph(fonts: FontPair<'_>, ch: char) -> (&FontRef<'static>, GlyphId, bool) {
@@ -3211,7 +3782,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn blit_rgb(&mut self, dst: Rect, src_w: u32, src_h: u32, src_rgb: &[u8]) {
+    fn blit_rgb_rounded(&mut self, dst: Rect, r: f32, src_w: u32, src_h: u32, src_rgb: &[u8]) {
         if src_w == 0 || src_h == 0 || dst.w <= 0 || dst.h <= 0 {
             return;
         }
@@ -3225,21 +3796,79 @@ impl<'a> Canvas<'a> {
         let sh = src_h as usize;
         let dw = dst.w as usize;
         let dh = dst.h as usize;
+        let (cx, cy, bx, by, r_clamped) = rounded_rect_params(dst, r.max(0.0));
+        let use_round = r > 0.0;
+        let scale_x = sw as f32 / dw as f32;
+        let scale_y = sh as f32 / dh as f32;
         for row in 0..dh {
             let py = dst.y + row as i32;
             if py < 0 || py >= self.h as i32 {
                 continue;
             }
-            let sy = (row * sh / dh).min(sh - 1);
+            let dy = if use_round {
+                (py as f32 + 0.5 - cy).abs() - by
+            } else {
+                -1.0
+            };
+            let fy = ((row as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let wy1 = fy - y0 as f32;
+            let wy0 = 1.0 - wy1;
             for col in 0..dw {
                 let px = dst.x + col as i32;
                 if px < 0 || px >= self.w as i32 {
                     continue;
                 }
-                let sx = (col * sw / dw).min(sw - 1);
-                let sidx = (sy * sw + sx) * 3;
-                let didx = (py as usize * self.w + px as usize) * 3;
-                self.rgb[didx..didx + 3].copy_from_slice(&src_rgb[sidx..sidx + 3]);
+                let cov = if use_round {
+                    let dx = (px as f32 + 0.5 - cx).abs() - bx;
+                    let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r_clamped;
+                    if dist >= 0.5 {
+                        continue;
+                    }
+                    (0.5 - dist).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let fx = ((col as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(sw - 1);
+                let wx1 = fx - x0 as f32;
+                let wx0 = 1.0 - wx1;
+                let i00 = (y0 * sw + x0) * 3;
+                let i10 = (y0 * sw + x1) * 3;
+                let i01 = (y1 * sw + x0) * 3;
+                let i11 = (y1 * sw + x1) * 3;
+                let w00 = wx0 * wy0;
+                let w10 = wx1 * wy0;
+                let w01 = wx0 * wy1;
+                let w11 = wx1 * wy1;
+                let sample = [
+                    (src_rgb[i00] as f32 * w00
+                        + src_rgb[i10] as f32 * w10
+                        + src_rgb[i01] as f32 * w01
+                        + src_rgb[i11] as f32 * w11)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                    (src_rgb[i00 + 1] as f32 * w00
+                        + src_rgb[i10 + 1] as f32 * w10
+                        + src_rgb[i01 + 1] as f32 * w01
+                        + src_rgb[i11 + 1] as f32 * w11)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                    (src_rgb[i00 + 2] as f32 * w00
+                        + src_rgb[i10 + 2] as f32 * w10
+                        + src_rgb[i01 + 2] as f32 * w01
+                        + src_rgb[i11 + 2] as f32 * w11)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                ];
+                if cov >= 0.999 {
+                    let didx = (py as usize * self.w + px as usize) * 3;
+                    self.rgb[didx..didx + 3].copy_from_slice(&sample);
+                } else {
+                    self.blend_px(px, py, sample, cov);
+                }
             }
         }
     }
@@ -3292,16 +3921,35 @@ impl<'a> Canvas<'a> {
         let scaled_f = fonts.fallback.as_scaled(scale);
         let mut cursor_x = x as f32;
         let mut prev_glyph: Option<(bool, GlyphId)> = None;
-        for ch in text.chars() {
+        let mut prev_advance: f32 = 0.0;
+        let mut has_upper_mark = false;
+        let mut prev_sara_am = false;
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
             let (font, gid, is_fb) = resolve_glyph(fonts, ch);
             let scaled = if is_fb { &scaled_f } else { &scaled_p };
-            if let Some((prev_fb, prev_gid)) = prev_glyph {
-                if prev_fb == is_fb {
-                    cursor_x += scaled.kern(prev_gid, gid);
+            let combining = is_thai_combining_mark(ch);
+            if !combining {
+                if let Some((prev_fb, prev_gid)) = prev_glyph {
+                    if prev_fb == is_fb {
+                        cursor_x += scaled.kern(prev_gid, gid);
+                    }
                 }
+                has_upper_mark = false;
+                prev_sara_am = ch == '\u{0E33}';
             }
-            let glyph =
-                gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y as f32));
+            let sara_am_next = chars.peek() == Some(&'\u{0E33}');
+            let (draw_x, draw_y) = if combining && is_thai_tone_mark(ch) && prev_sara_am {
+                (
+                    cursor_x - prev_advance * 0.42,
+                    baseline_y as f32 - px_size * 0.24,
+                )
+            } else if combining && is_thai_tone_mark(ch) && (has_upper_mark || sara_am_next) {
+                (cursor_x, baseline_y as f32 - px_size * 0.24)
+            } else {
+                (cursor_x, baseline_y as f32)
+            };
+            let glyph = gid.with_scale_and_position(scale, ab_glyph::point(draw_x, draw_y));
             if let Some(outlined) = font.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
                 outlined.draw(|gx, gy, cov| {
@@ -3313,10 +3961,70 @@ impl<'a> Canvas<'a> {
                     );
                 });
             }
-            if !is_thai_combining_mark(ch) {
-                cursor_x += scaled.h_advance(gid);
+            if combining {
+                if is_thai_upper_mark(ch) {
+                    has_upper_mark = true;
+                }
+            } else {
+                let adv = scaled.h_advance(gid);
+                cursor_x += adv;
+                prev_advance = adv;
             }
             prev_glyph = Some((is_fb, gid));
+        }
+    }
+
+    fn draw_keycap_glyph(&mut self, fonts: FontPair<'_>, rect: Rect, ch: char, color: [u8; 3]) {
+        if !is_thai_combining_mark(ch) {
+            let mut buf = [0u8; 4];
+            let label = ch.encode_utf8(&mut buf);
+            let px_size = if ch.is_ascii() { 18.0 } else { 19.5 };
+            self.draw_text_centered(
+                fonts,
+                px_size,
+                rect.x + rect.w / 2,
+                rect.y + rect.h / 2 + 7,
+                color,
+                label,
+            );
+            return;
+        }
+        let cx = rect.x + rect.w / 2;
+        let baseline_y = rect.y + 44;
+        // Subtle 8-dot circular placeholder shows upper vs lower Thai vowel placement at a glance
+        for step in 0..8 {
+            let angle = (step as f32) * std::f32::consts::TAU / 8.0;
+            let dx = (angle.cos() * 7.5).round() as i32;
+            let dy = (angle.sin() * 7.5).round() as i32;
+            self.blend_px(cx + dx, baseline_y - 7 + dy, [120, 120, 120], 0.85);
+            self.blend_px(cx + dx + 1, baseline_y - 7 + dy, [120, 120, 120], 0.45);
+        }
+        let px_size = 26.0;
+        let scale = PxScale::from(px_size);
+        let (font, gid, _) = resolve_glyph(fonts, ch);
+        let probe =
+            gid.with_scale_and_position(scale, ab_glyph::point(cx as f32, baseline_y as f32));
+        let shift_x = font
+            .outline_glyph(probe)
+            .map(|o| {
+                let b = o.px_bounds();
+                cx as f32 - (b.min.x + b.max.x) * 0.5
+            })
+            .unwrap_or(0.0);
+        let glyph = gid.with_scale_and_position(
+            scale,
+            ab_glyph::point(cx as f32 + shift_x, baseline_y as f32),
+        );
+        if let Some(outlined) = font.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            outlined.draw(|gx, gy, cov| {
+                self.blend_px(
+                    bounds.min.x as i32 + gx as i32,
+                    bounds.min.y as i32 + gy as i32,
+                    color,
+                    cov,
+                );
+            });
         }
     }
 
@@ -3535,6 +4243,8 @@ impl HudHandle {
             ui.page = HudPage::Main;
             ui.youtube_view = YoutubeView::Browse;
             ui.overlay_until = None;
+            ui.yt_launch_grace_until = None;
+            ui.yt_loading_preview = None;
             ui.yt_hold_pending = true;
             ui.restart_armed_until = None;
             ui.pressed = None;
@@ -3550,6 +4260,8 @@ impl HudHandle {
             ui.page = HudPage::Youtube;
             ui.youtube_view = YoutubeView::Browse;
             ui.overlay_until = None;
+            ui.yt_launch_grace_until = None;
+            ui.yt_loading_preview = None;
             ui.yt_hold_pending = true;
             ui.restart_armed_until = None;
             ui.pressed = None;
@@ -3566,6 +4278,8 @@ impl HudHandle {
             ui.page = HudPage::Youtube;
             ui.youtube_view = YoutubeView::Overlay;
             ui.overlay_until = Some(now + YT_OVERLAY_DURATION);
+            ui.yt_launch_grace_until = None;
+            ui.yt_loading_preview = None;
             ui.yt_hold_pending = false;
             ui.restart_armed_until = None;
             ui.pressed = None;
@@ -3774,6 +4488,17 @@ impl HudHandle {
                 if let Some(ref yt) = deps.youtube {
                     let st = yt.status();
                     if let Some(item) = st.results.get(idx) {
+                        {
+                            let (m, cv) = &*self.state;
+                            let mut ui = m.lock().unwrap();
+                            ui.yt_loading_preview = Some((
+                                item.video_id.clone(),
+                                item.title.clone(),
+                                item.channel.clone(),
+                            ));
+                            self.render_dirty.store(true, Ordering::Relaxed);
+                            cv.notify_all();
+                        }
                         if let Err(e) = yt.send_cmd(YoutubeCmd::PlayVideo {
                             video_id: item.video_id.clone(),
                             title: item.title.clone(),
@@ -3786,6 +4511,8 @@ impl HudHandle {
                         let mut ui = m.lock().unwrap();
                         ui.youtube_view = YoutubeView::Browse;
                         ui.overlay_until = None;
+                        ui.yt_launch_grace_until = None;
+                        ui.yt_loading_preview = None;
                         self.render_dirty.store(true, Ordering::Relaxed);
                         cv.notify_all();
                     }
@@ -3818,17 +4545,36 @@ impl HudHandle {
             }
             HudAction::YoutubeEnterFullscreen => {
                 if let Some(ref yt) = deps.youtube {
-                    let _ = yt.send_cmd(YoutubeCmd::EnterFullscreen);
+                    let st = yt.status();
+                    if st.active {
+                        if let (Some(vid), Some(title), Some(channel)) =
+                            (st.video_id, st.title, st.channel)
+                        {
+                            let (m, cv) = &*self.state;
+                            let mut ui = m.lock().unwrap();
+                            if ui.yt_loading_preview.is_none() {
+                                ui.yt_loading_preview = Some((vid, title, channel));
+                                self.render_dirty.store(true, Ordering::Relaxed);
+                                cv.notify_all();
+                            }
+                        }
+                        let _ = yt.send_cmd(YoutubeCmd::EnterFullscreen);
+                    } else {
+                        let (m, cv) = &*self.state;
+                        let mut ui = m.lock().unwrap();
+                        if ui.youtube_view == YoutubeView::Loading {
+                            ui.youtube_view = YoutubeView::Browse;
+                        }
+                        ui.yt_launch_grace_until = None;
+                        ui.yt_loading_preview = None;
+                        self.render_dirty.store(true, Ordering::Relaxed);
+                        cv.notify_all();
+                    }
                 }
             }
             HudAction::YoutubeStop => {
                 if let Some(ref yt) = deps.youtube {
                     let _ = yt.send_cmd(YoutubeCmd::Stop);
-                }
-            }
-            HudAction::YoutubeOpenOverlay => {
-                if let Some(ref yt) = deps.youtube {
-                    yt.show_overlay();
                 }
             }
             HudAction::YoutubeHoldOverlay => {
@@ -3877,11 +4623,15 @@ struct HudRenderSig {
     qr_mode: QrMode,
     page: HudPage,
     youtube_view: YoutubeView,
+    kb_lang: KeyboardLang,
+    kb_shift: bool,
     yt_page: usize,
     yt_query_input: String,
+    yt_loading_preview: Option<(String, String, String)>,
     yt_active: bool,
     yt_playing: bool,
     yt_loading: bool,
+    yt_fullscreen: bool,
     yt_searching: bool,
     yt_video_id: Option<String>,
     yt_title: Option<String>,
@@ -3962,15 +4712,23 @@ impl HudRenderSig {
             qr_mode: ui.qr_mode,
             page: ui.page,
             youtube_view: ui.youtube_view,
+            kb_lang: ui.kb_lang,
+            kb_shift: ui.kb_shift,
             yt_page: ui.yt_page,
             yt_query_input: if on_yt {
                 ui.yt_query_input.clone()
             } else {
                 String::new()
             },
+            yt_loading_preview: if on_yt && ui.youtube_view == YoutubeView::Loading {
+                ui.yt_loading_preview.clone()
+            } else {
+                None
+            },
             yt_active: snap.yt_active,
             yt_playing: snap.yt_playing,
             yt_loading: snap.yt_loading,
+            yt_fullscreen: snap.yt_fullscreen,
             yt_searching: snap.yt_searching,
             yt_video_id: snap.yt_video_id.clone(),
             yt_title: snap.yt_title.clone(),
@@ -4069,23 +4827,52 @@ fn hud_browse_auto_search(
     None
 }
 
-fn hud_process_overlay_exit(ui: &mut HudUiState, snap: &HudSnapshot, now: Instant) -> bool {
-    if ui.page != HudPage::Youtube || ui.youtube_view != YoutubeView::Overlay {
+fn hud_sync_youtube_view(ui: &mut HudUiState, snap: &HudSnapshot, now: Instant) -> bool {
+    if ui.page != HudPage::Youtube {
         return false;
     }
-    if !snap.yt_active && !snap.yt_loading {
-        ui.youtube_view = YoutubeView::Browse;
-        ui.overlay_until = None;
-        if let Some(ref err) = snap.yt_error {
-            ui.set_feedback(err.clone(), now);
+    match ui.youtube_view {
+        YoutubeView::Loading => {
+            if snap.yt_active || snap.yt_loading {
+                ui.yt_launch_grace_until = None;
+            }
+            if !snap.yt_active && !snap.yt_loading {
+                if ui.yt_launch_grace_until.is_some_and(|u| now < u) {
+                    return false;
+                }
+                ui.youtube_view = YoutubeView::Browse;
+                ui.overlay_until = None;
+                ui.yt_launch_grace_until = None;
+                ui.yt_loading_preview = None;
+                if let Some(ref err) = snap.yt_error {
+                    ui.set_feedback(err.clone(), now);
+                }
+                return false;
+            }
+            if snap.yt_fullscreen {
+                ui.yt_loading_preview = None;
+            }
+            false
         }
-        return false;
+        YoutubeView::Overlay => {
+            if !snap.yt_active && !snap.yt_loading {
+                ui.youtube_view = YoutubeView::Browse;
+                ui.overlay_until = None;
+                ui.yt_launch_grace_until = None;
+                ui.yt_loading_preview = None;
+                if let Some(ref err) = snap.yt_error {
+                    ui.set_feedback(err.clone(), now);
+                }
+                return false;
+            }
+            if snap.yt_loading && snap.yt_active {
+                ui.overlay_until = Some(now + YT_OVERLAY_DURATION);
+                return false;
+            }
+            snap.yt_active && snap.yt_playing && !snap.yt_loading && ui.take_expired_overlay(now)
+        }
+        YoutubeView::Browse | YoutubeView::Keyboard => false,
     }
-    if snap.yt_loading && snap.yt_active {
-        ui.overlay_until = Some(now + YT_OVERLAY_DURATION);
-        return false;
-    }
-    snap.yt_active && snap.yt_playing && !snap.yt_loading && ui.take_expired_overlay(now)
 }
 
 pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) -> HudHandle {
@@ -4178,7 +4965,7 @@ pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) ->
                     ui.yt_page = ui.yt_page.min(max_page);
 
                     auto_search_query = hud_browse_auto_search(&mut ui, &snap, prev_yt_online);
-                    trigger_enter_fullscreen = hud_process_overlay_exit(&mut ui, &snap, now);
+                    trigger_enter_fullscreen = hud_sync_youtube_view(&mut ui, &snap, now);
 
                     ui_interactive |= ui.restart_armed_until.is_some();
                     ui_interactive |= ui.page == HudPage::Youtube
@@ -4689,17 +5476,17 @@ mod tests {
             "Thai combining marks must consume zero horizontal advance (base={w_base}, marks={w_marks})"
         );
 
-        let thumb_bytes = vec![220u8; 144 * 81 * 3];
+        let thumb_bytes = vec![220u8; 192 * 108 * 3];
         let snap = HudSnapshot {
             aa_session_connected: true,
             yt_online: true,
             yt_net_source: "BT Tethering".into(),
             yt_results: vec![YoutubeItem {
                 video_id: "dQw4w9WgXcQ".into(),
-                title: "เพลงไทย กี้ ฟังสบาย".into(),
+                title: "เพลงไทย กี้ น้ำ ฟังสบาย".into(),
                 channel: "ช่องเพลงไทย".into(),
-                duration_text: "4:12".into(),
-                thumb_rgb: Some(Arc::new((144, 81, thumb_bytes))),
+                duration_text: "LIVE".into(),
+                thumb_rgb: Some(Arc::new((192, 108, thumb_bytes))),
             }],
             ..HudSnapshot::default()
         };
@@ -4712,18 +5499,22 @@ mod tests {
         };
         let rgb = renderer.render(&snap, &ui, Instant::now());
 
-        // 1) Blitted thumbnail at RECT_YT_CARDS[0] + (12, 18) -> (32, 162) should match [220, 220, 220]
-        let t_idx = ((162 + 10) * HUD_W + (32 + 10)) * 3;
+        // 0) YouTube page uses #0F0F0F dark backdrop without generic OPi header
+        let hdr_idx = (10 * HUD_W + 6) * 3;
+        assert_eq!(&rgb[hdr_idx..hdr_idx + 3], &YT_BG);
+
+        // 1) Blitted 192x108 thumbnail dynamically scales into 184x104 at RECT_YT_CARDS[0]+(12,12) -> (30, 116)
+        let t_idx = ((116 + 20) * HUD_W + (30 + 20)) * 3;
         assert_eq!(&rgb[t_idx..t_idx + 3], &[220, 220, 220]);
 
-        // 2) Translucent [ < Android Auto ] pill at bottom-right (interior x=678, y=452) blends bg [11,17,28] + pill [15,23,42] @ 0.84 -> ~[14,22,40], border bright accent
+        // 2) Translucent [ < Android Auto ] pill at bottom-right (x=600, y=452) blends above #0F0F0F backdrop
         let p_idx = (452 * HUD_W + 600) * 3;
-        assert!(rgb[p_idx + 2] > NIGHT_PALETTE.bg[2]);
+        assert!(rgb[p_idx + 2] > YT_BG[2]);
 
-        // 3) Thai title region (x=188..370, y=162..182) contains lit text pixels
+        // 3) Thai title region at text_x = 18 + 206 = 224 (x=224..380, y=116..158) contains lit text pixels
         let mut lit = 0usize;
-        for py in 162..185 {
-            for px in 188..370 {
+        for py in 116..158 {
+            for px in 224..380 {
                 let i = (py * HUD_W + px) * 3;
                 if rgb[i] > 120 {
                     lit += 1;
@@ -4731,10 +5522,42 @@ mod tests {
             }
         }
         assert!(lit > 10, "expected rendered Thai title pixels, found {lit}");
+
+        // 4) Loading Theater renders 224x126 rounded preview thumbnail at (288, 102)
+        let loading_ui = HudUiState {
+            page: HudPage::Youtube,
+            youtube_view: YoutubeView::Loading,
+            yt_loading_preview: Some((
+                "dQw4w9WgXcQ".into(),
+                "เพลงไทย กี้ น้ำ ฟังสบาย".into(),
+                "ช่องเพลงไทย".into(),
+            )),
+            ..HudUiState::default()
+        };
+        let loading_rgb = renderer.render(&snap, &loading_ui, Instant::now());
+        let l_idx = ((102 + 12) * HUD_W + (288 + 12)) * 3;
+        assert_eq!(&loading_rgb[l_idx..l_idx + 3], &[220, 220, 220]);
+
+        // 5) Overlay Cinema renders cleanly with 112x63 thumbnail at (30, 24)
+        let mut ov_snap = snap.clone();
+        ov_snap.yt_active = true;
+        ov_snap.yt_playing = true;
+        ov_snap.yt_video_id = Some("dQw4w9WgXcQ".into());
+        ov_snap.yt_title = Some("เพลงไทย กี้ น้ำ ฟังสบาย".into());
+        ov_snap.yt_duration_ms = 252_000;
+        ov_snap.yt_position_ms = 84_000;
+        let ov_ui = HudUiState {
+            page: HudPage::Youtube,
+            youtube_view: YoutubeView::Overlay,
+            ..HudUiState::default()
+        };
+        let ov_rgb = renderer.render(&ov_snap, &ov_ui, Instant::now());
+        let o_idx = ((24 + 12) * HUD_W + (30 + 12)) * 3;
+        assert_eq!(&ov_rgb[o_idx..o_idx + 3], &[220, 220, 220]);
     }
 
     #[test]
-    fn youtube_browse_keyboard_overlay_and_aa_return_bubble_touch_routing() {
+    fn youtube_browse_keyboard_loading_overlay_and_aa_return_bubble_touch_routing() {
         let mut ui = HudUiState::default();
         let t0 = Instant::now();
 
@@ -4756,69 +5579,110 @@ mod tests {
         assert_eq!(ui.page, HudPage::Youtube);
         assert_eq!(ui.youtube_view, YoutubeView::Browse);
 
-        // Tap chip 1 ("เพลงไทยฮิต") -> YoutubeSearch
-        let _ = ui.on_touch(true, 300, 118, 800, 480, t0 + Duration::from_millis(100));
-        let (_, act) = ui.on_touch(false, 300, 118, 800, 480, t0 + Duration::from_millis(120));
+        // Tap chip 1 ("เพลงไทย" at x=245, y=75) -> YoutubeSearch("เพลงไทยฮิต")
+        let _ = ui.on_touch(true, 245, 75, 800, 480, t0 + Duration::from_millis(100));
+        let (_, act) = ui.on_touch(false, 245, 75, 800, 480, t0 + Duration::from_millis(120));
         assert_eq!(act, Some(HudAction::YoutubeSearch("เพลงไทยฮิต".into())));
 
-        // Tap Search Bar -> switches to Keyboard
-        let _ = ui.on_touch(true, 280, 75, 800, 480, t0 + Duration::from_millis(150));
-        let (_, act) = ui.on_touch(false, 280, 75, 800, 480, t0 + Duration::from_millis(170));
+        // Tap Search Bar (340, 30) -> switches to Keyboard (defaults to Thai)
+        let _ = ui.on_touch(true, 340, 30, 800, 480, t0 + Duration::from_millis(150));
+        let (_, act) = ui.on_touch(false, 340, 30, 800, 480, t0 + Duration::from_millis(170));
         assert_eq!(act, None);
         assert_eq!(ui.youtube_view, YoutubeView::Keyboard);
+        assert_eq!(ui.kb_lang, KeyboardLang::Thai);
+        assert!(!ui.kb_shift);
 
-        // Clear, type "AB", Go
-        let _ = ui.on_touch(true, 80, 388, 800, 480, t0 + Duration::from_millis(200));
-        let (_, _) = ui.on_touch(false, 80, 388, 800, 480, t0 + Duration::from_millis(210));
+        // Clear (269, 385)
+        let _ = ui.on_touch(true, 269, 385, 800, 480, t0 + Duration::from_millis(200));
+        let (_, _) = ui.on_touch(false, 269, 385, 800, 480, t0 + Duration::from_millis(205));
         assert!(ui.yt_query_input.is_empty());
 
-        // 'A' sits at row 2 col 0: x=61..131, y=236..290 -> center (96, 263)
-        let _ = ui.on_touch(true, 96, 263, 800, 480, t0 + Duration::from_millis(220));
-        let (_, _) = ui.on_touch(false, 96, 263, 800, 480, t0 + Duration::from_millis(230));
-        assert_eq!(ui.yt_query_input, "a");
+        // Thai Normal row 2 col 2 = 'ก' at center (176, 239)
+        let _ = ui.on_touch(true, 176, 239, 800, 480, t0 + Duration::from_millis(210));
+        let (_, _) = ui.on_touch(false, 176, 239, 800, 480, t0 + Duration::from_millis(215));
+        assert_eq!(ui.yt_query_input, "ก");
 
-        // Go button at (720, 75) -> triggers search
-        let _ = ui.on_touch(true, 720, 75, 800, 480, t0 + Duration::from_millis(240));
-        let (_, act) = ui.on_touch(false, 720, 75, 800, 480, t0 + Duration::from_millis(250));
-        assert_eq!(act, Some(HudAction::YoutubeSearch("a".into())));
+        // KbShift (66, 385) -> row 2 col 2 becomes 'ฏ', then Shift auto-unshifts
+        let _ = ui.on_touch(true, 66, 385, 800, 480, t0 + Duration::from_millis(220));
+        let (_, _) = ui.on_touch(false, 66, 385, 800, 480, t0 + Duration::from_millis(225));
+        assert!(ui.kb_shift);
+        let _ = ui.on_touch(true, 176, 239, 800, 480, t0 + Duration::from_millis(230));
+        let (_, _) = ui.on_touch(false, 176, 239, 800, 480, t0 + Duration::from_millis(235));
+        assert_eq!(ui.yt_query_input, "กฏ");
+        assert!(!ui.kb_shift);
+
+        // KbLang (170, 385) -> English QWERTY Normal + Shift
+        let _ = ui.on_touch(true, 170, 385, 800, 480, t0 + Duration::from_millis(240));
+        let (_, _) = ui.on_touch(false, 170, 385, 800, 480, t0 + Duration::from_millis(245));
+        assert_eq!(ui.kb_lang, KeyboardLang::English);
+        // English row 2 col 0 = 'a' at center (48, 239)
+        let _ = ui.on_touch(true, 48, 239, 800, 480, t0 + Duration::from_millis(250));
+        let (_, _) = ui.on_touch(false, 48, 239, 800, 480, t0 + Duration::from_millis(255));
+        let _ = ui.on_touch(true, 66, 385, 800, 480, t0 + Duration::from_millis(260));
+        let (_, _) = ui.on_touch(false, 66, 385, 800, 480, t0 + Duration::from_millis(265));
+        let _ = ui.on_touch(true, 48, 239, 800, 480, t0 + Duration::from_millis(270));
+        let (_, _) = ui.on_touch(false, 48, 239, 800, 480, t0 + Duration::from_millis(275));
+        assert_eq!(ui.yt_query_input, "กฏaA");
+
+        // Go button at (726, 30) -> triggers search
+        let _ = ui.on_touch(true, 726, 30, 800, 480, t0 + Duration::from_millis(280));
+        let (_, act) = ui.on_touch(false, 726, 30, 800, 480, t0 + Duration::from_millis(285));
+        assert_eq!(act, Some(HudAction::YoutubeSearch("กฏaA".into())));
         assert_eq!(ui.youtube_view, YoutubeView::Browse);
 
-        // Populate 6 results -> paginate + tap card 0 on page 2 (= index 4)
+        // Populate 6 results -> paginate + tap card 0 on page 2 (= index 4) -> enters Loading immediately!
         ui.yt_total_results = 6;
-        let _ = ui.on_touch(true, 310, 452, 800, 480, t0 + Duration::from_millis(260));
-        let (_, _) = ui.on_touch(false, 310, 452, 800, 480, t0 + Duration::from_millis(270));
+        let _ = ui.on_touch(true, 298, 452, 800, 480, t0 + Duration::from_millis(290));
+        let (_, _) = ui.on_touch(false, 298, 452, 800, 480, t0 + Duration::from_millis(295));
         assert_eq!(ui.yt_page, 1);
 
-        let _ = ui.on_touch(true, 200, 210, 800, 480, t0 + Duration::from_millis(280));
-        let (_, act) = ui.on_touch(false, 200, 210, 800, 480, t0 + Duration::from_millis(290));
+        let _ = ui.on_touch(true, 200, 179, 800, 480, t0 + Duration::from_millis(300));
+        let (_, act) = ui.on_touch(false, 200, 179, 800, 480, t0 + Duration::from_millis(305));
         assert_eq!(act, Some(HudAction::YoutubePlayIndex(4)));
-        assert_eq!(ui.youtube_view, YoutubeView::Overlay);
-        let ov_t = t0 + Duration::from_millis(290);
-        assert!(ui.overlay_countdown_secs(ov_t).is_some());
-        assert!(!ui.take_expired_overlay(ov_t + Duration::from_secs(4)));
-        assert!(ui.take_expired_overlay(ov_t + Duration::from_secs(5)));
+        assert_eq!(ui.youtube_view, YoutubeView::Loading);
+        assert!(ui.yt_launch_grace_until.is_some());
 
-        // Tapping OvSearch leaves Overlay -> Browse and emits YoutubeHoldOverlay
-        let _ = ui.on_touch(true, 100, 390, 800, 480, ov_t + Duration::from_secs(5));
-        let (_, act) = ui.on_touch(false, 100, 390, 800, 480, ov_t + Duration::from_secs(5));
+        // Tap Loading Cancel (< กลับรายการ at (90, 38)) -> Browse + YoutubeStop
+        let _ = ui.on_touch(true, 90, 38, 800, 480, t0 + Duration::from_millis(320));
+        let (_, act) = ui.on_touch(false, 90, 38, 800, 480, t0 + Duration::from_millis(330));
+        assert_eq!(act, Some(HudAction::YoutubeStop));
+        assert_eq!(ui.youtube_view, YoutubeView::Browse);
+        assert!(ui.yt_launch_grace_until.is_none());
+
+        // Tapping YtOpenPlayer (560, 30) does nothing when yt_active_or_loading == false;
+        // when true -> enters Loading + emits YoutubeEnterFullscreen
+        let _ = ui.on_touch(true, 560, 30, 800, 480, t0 + Duration::from_secs(1));
+        let (_, act) = ui.on_touch(false, 560, 30, 800, 480, t0 + Duration::from_secs(1));
+        assert_eq!(act, None);
+
+        ui.yt_active_or_loading = true;
+        let _ = ui.on_touch(true, 560, 30, 800, 480, t0 + Duration::from_secs(1));
+        let (_, act) = ui.on_touch(false, 560, 30, 800, 480, t0 + Duration::from_secs(1));
+        assert_eq!(act, Some(HudAction::YoutubeEnterFullscreen));
+        assert_eq!(ui.youtube_view, YoutubeView::Loading);
+
+        // From Overlay: OvSearch (108, 381) -> Browse + HoldOverlay; OvFullscreen (310, 381) -> Loading + EnterFullscreen
+        ui.youtube_view = YoutubeView::Overlay;
+        ui.overlay_until = Some(t0 + Duration::from_secs(6));
+        assert!(ui
+            .overlay_countdown_secs(t0 + Duration::from_secs(2))
+            .is_some());
+        let _ = ui.on_touch(true, 108, 381, 800, 480, t0 + Duration::from_secs(2));
+        let (_, act) = ui.on_touch(false, 108, 381, 800, 480, t0 + Duration::from_secs(2));
         assert_eq!(act, Some(HudAction::YoutubeHoldOverlay));
         assert_eq!(ui.youtube_view, YoutubeView::Browse);
         assert!(ui.overlay_until.is_none());
 
-        // Tapping YtOpenPlayer does nothing when yt_active_or_loading == false; succeeds when true
-        let _ = ui.on_touch(true, 540, 75, 800, 480, ov_t + Duration::from_secs(5));
-        let (_, act) = ui.on_touch(false, 540, 75, 800, 480, ov_t + Duration::from_secs(5));
-        assert_eq!(act, None);
+        ui.youtube_view = YoutubeView::Overlay;
+        ui.overlay_until = Some(t0 + Duration::from_secs(6));
+        let _ = ui.on_touch(true, 310, 381, 800, 480, t0 + Duration::from_secs(2));
+        let (_, act) = ui.on_touch(false, 310, 381, 800, 480, t0 + Duration::from_secs(2));
+        assert_eq!(act, Some(HudAction::YoutubeEnterFullscreen));
+        assert_eq!(ui.youtube_view, YoutubeView::Loading);
 
-        ui.yt_active_or_loading = true;
-        let _ = ui.on_touch(true, 540, 75, 800, 480, ov_t + Duration::from_secs(5));
-        let (_, act) = ui.on_touch(false, 540, 75, 800, 480, ov_t + Duration::from_secs(5));
-        assert_eq!(act, Some(HudAction::YoutubeOpenOverlay));
-        assert_eq!(ui.youtube_view, YoutubeView::Overlay);
-        assert!(ui.overlay_until.is_some());
-
-        let _ = ui.on_touch(true, 690, 390, 800, 480, ov_t + Duration::from_secs(5));
-        let (_, act) = ui.on_touch(false, 690, 390, 800, 480, ov_t + Duration::from_secs(5));
+        ui.youtube_view = YoutubeView::Overlay;
+        let _ = ui.on_touch(true, 691, 381, 800, 480, t0 + Duration::from_secs(3));
+        let (_, act) = ui.on_touch(false, 691, 381, 800, 480, t0 + Duration::from_secs(3));
         assert_eq!(act, Some(HudAction::YoutubeHoldOverlay));
         assert_eq!(ui.page, HudPage::Main);
         assert!(ui.overlay_until.is_none());
@@ -4841,38 +5705,89 @@ mod tests {
             assert!(guard.overlay_until.is_none());
         }
 
-        // Empty KbGo stays on Keyboard with toast feedback
+        // Empty KbGo stays on Keyboard with feedback toast
         ui.page = HudPage::Youtube;
         ui.youtube_view = YoutubeView::Keyboard;
         ui.yt_query_input.clear();
-        let _ = ui.on_touch(true, 720, 75, 800, 480, ov_t + Duration::from_secs(6));
-        let (changed, act) = ui.on_touch(false, 720, 75, 800, 480, ov_t + Duration::from_secs(6));
+        let _ = ui.on_touch(true, 726, 30, 800, 480, t0 + Duration::from_secs(6));
+        let (changed, act) = ui.on_touch(false, 726, 30, 800, 480, t0 + Duration::from_secs(6));
         assert!(changed);
         assert_eq!(act, None);
         assert_eq!(ui.youtube_view, YoutubeView::Keyboard);
         assert_eq!(
             ui.feedback.as_ref().map(|(m, _)| m.as_str()),
-            Some("Enter a search term first")
+            Some("กรุณาพิมพ์คำค้นหาก่อน")
         );
 
-        // YtRetryNet hits when offline empty banner is active
+        // YtRetryNet hits at (400, 340) when offline empty banner is active
         ui.youtube_view = YoutubeView::Browse;
         ui.show_yt_retry_net = true;
-        let _ = ui.on_touch(true, 400, 336, 800, 480, ov_t + Duration::from_secs(6));
-        let (_, act) = ui.on_touch(false, 400, 336, 800, 480, ov_t + Duration::from_secs(6));
+        let _ = ui.on_touch(true, 400, 340, 800, 480, t0 + Duration::from_secs(6));
+        let (_, act) = ui.on_touch(false, 400, 340, 800, 480, t0 + Duration::from_secs(6));
         assert_eq!(act, Some(HudAction::RetryBtPan));
 
         // When aa_session_connected == true, tapping AaReturnBubble triggers ReturnToAndroidAuto
         ui.aa_session_connected = true;
-        let _ = ui.on_touch(true, 678, 452, 800, 480, ov_t + Duration::from_secs(6));
-        let (_, act) = ui.on_touch(false, 678, 452, 800, 480, ov_t + Duration::from_secs(6));
+        let _ = ui.on_touch(true, 678, 452, 800, 480, t0 + Duration::from_secs(6));
+        let (_, act) = ui.on_touch(false, 678, 452, 800, 480, t0 + Duration::from_secs(6));
         assert_eq!(act, Some(HudAction::ReturnToAndroidAuto));
         assert_eq!(ui.page, HudPage::Main);
     }
 
     #[test]
-    fn overlay_auto_exits_on_error_retries_query_on_online_and_gates_standby_encode() {
+    fn loading_grace_and_overlay_sync_retry_on_online_and_gate_standby_encode() {
         let now = Instant::now();
+        let mut loading_ui = HudUiState {
+            page: HudPage::Youtube,
+            youtube_view: YoutubeView::Loading,
+            yt_launch_grace_until: Some(now + YT_LAUNCH_GRACE),
+            yt_loading_preview: Some(("vid1".into(), "เพลงฮิต".into(), "Ch".into())),
+            ..HudUiState::default()
+        };
+        let idle_snap = HudSnapshot {
+            yt_active: false,
+            yt_loading: false,
+            yt_error: Some("stream failed".into()),
+            ..HudSnapshot::default()
+        };
+        // Within 2s launch grace window, async worker lag must NOT drop Loading back to Browse
+        assert!(!hud_sync_youtube_view(
+            &mut loading_ui,
+            &idle_snap,
+            now + Duration::from_millis(500)
+        ));
+        assert_eq!(loading_ui.youtube_view, YoutubeView::Loading);
+
+        // Once grace window elapses with still-inactive playback, fall back to Browse + show error toast
+        assert!(!hud_sync_youtube_view(
+            &mut loading_ui,
+            &idle_snap,
+            now + YT_LAUNCH_GRACE
+        ));
+        assert_eq!(loading_ui.youtube_view, YoutubeView::Browse);
+        assert!(loading_ui.yt_loading_preview.is_none());
+        assert_eq!(
+            loading_ui.feedback.as_ref().map(|(m, _)| m.as_str()),
+            Some("stream failed")
+        );
+
+        // HudRenderSig stays invariant on position ticks during Loading (no spinner CPU churn)
+        loading_ui.youtube_view = YoutubeView::Loading;
+        let p1 = HudSnapshot {
+            yt_loading: true,
+            yt_position_ms: 1_000,
+            ..HudSnapshot::default()
+        };
+        let p2 = HudSnapshot {
+            yt_loading: true,
+            yt_position_ms: 2_000,
+            ..HudSnapshot::default()
+        };
+        assert_eq!(
+            HudRenderSig::from(&p1, &loading_ui, now),
+            HudRenderSig::from(&p2, &loading_ui, now)
+        );
+
         let mut ui = HudUiState {
             page: HudPage::Youtube,
             youtube_view: YoutubeView::Overlay,
@@ -4885,7 +5800,7 @@ mod tests {
             yt_error: Some("No internet — turn on Bluetooth Tethering on phone".into()),
             ..HudSnapshot::default()
         };
-        assert!(!hud_process_overlay_exit(&mut ui, &err_snap, now));
+        assert!(!hud_sync_youtube_view(&mut ui, &err_snap, now));
         assert_eq!(ui.youtube_view, YoutubeView::Browse);
         assert!(ui.overlay_until.is_none());
         assert_eq!(
@@ -4944,6 +5859,192 @@ mod tests {
         assert_ne!(
             HudRenderSig::from(&ts1, &ui, now),
             HudRenderSig::from(&ts2, &ui, now)
+        );
+    }
+
+    #[test]
+    fn thai_and_english_keyboard_all_layers_glyphs_and_tone_stacking() {
+        let mut renderer = HudRenderer::new().unwrap();
+        let fonts_bold = renderer.fonts.bold();
+        let fonts_reg = renderer.fonts.regular();
+
+        for (lang, shift) in [
+            (KeyboardLang::Thai, false),
+            (KeyboardLang::Thai, true),
+            (KeyboardLang::English, false),
+            (KeyboardLang::English, true),
+        ] {
+            let keys = keyboard_key_rects(lang, shift);
+            assert_eq!(keys.len(), 48);
+            for (ch, rect) in &keys {
+                let (_, gid_b, _) = resolve_glyph(fonts_bold, *ch);
+                let (_, gid_r, _) = resolve_glyph(fonts_reg, *ch);
+                assert_ne!(
+                    gid_b.0, 0,
+                    "missing bold glyph for key '{ch}' ({lang:?} shift={shift})"
+                );
+                assert_ne!(
+                    gid_r.0, 0,
+                    "missing regular glyph for key '{ch}' ({lang:?} shift={shift})"
+                );
+                assert!(
+                    rect.y + rect.h <= 420,
+                    "keycap exceeds AaReturnBubble safety zone"
+                );
+            }
+        }
+
+        // Verify ZERO missing glyphs across ALL YouTube Browse/Keyboard/Loading/Overlay UI labels
+        let ui_labels = [
+            "< หน้าแรก",
+            "YouTube",
+            "ค้นหา YouTube (ไทย / EN)...",
+            "เต็มจอ",
+            "กำลังค้นหา YouTube...",
+            "ออฟไลน์ — กรุณาเปิด Bluetooth Tethering บนมือถือ",
+            "แตะหมวดหมู่หรือช่องค้นหาเพื่อโหลดวิดีโอ",
+            "ลองเชื่อมต่อ BT PAN ใหม่",
+            "กำลังเล่น",
+            "ถ่ายทอดสด",
+            "YouTube · แตะเล่นเต็มจอ",
+            "< ก่อนหน้า",
+            "หน้า 1/2",
+            "ถัดไป >",
+            "ออฟไลน์",
+            "< กลับรายการ",
+            "กำลังเตรียมเล่น YouTube",
+            "กำลังสลับเข้าสู่โหมดเต็มจอ...",
+            "กำลังเตรียมสตรีมวิดีโอ + เสียงเต็มจอ...",
+            "ระบบจะเข้าสู่เต็มจออัตโนมัติทันทีที่ภาพพร้อม",
+            "< ยกเลิก",
+            "ไทย",
+            "ไทย (บน)",
+            "EN",
+            "EN (SHIFT)",
+            "ค้นหา",
+            "ยกแคร่",
+            "Shift",
+            "ไทย / EN",
+            "EN / ไทย",
+            "ล้าง",
+            "เว้นวรรค",
+            "< ลบ",
+            "พิมพ์ไทย/อังกฤษบนเว็บ http://192.168.50.1/ ได้เช่นกัน",
+            "กรุณาพิมพ์คำค้นหาก่อน",
+            "กำลังบัฟเฟอร์...",
+            "จะเข้าสู่เต็มจอใน 5 วิ",
+            "กำลังเล่น (เสียงสด)",
+            "หยุดชั่วคราว",
+            "<< 15 วิ",
+            "เล่นต่อ",
+            "15 วิ >>",
+            "LIVE",
+            "ค้นหา / รายการ",
+            "หยุดเล่น",
+            "หน้าแรก",
+            "แตะตรงไหนก็ได้ระหว่างเล่นเต็มจอเพื่อแสดงปุ่มควบคุม",
+        ];
+        for label in ui_labels
+            .iter()
+            .copied()
+            .chain(YT_CHIPS.iter().flat_map(|(a, b)| [*a, *b]))
+        {
+            for ch in label.chars() {
+                let (_, gid_b, _) = resolve_glyph(fonts_bold, ch);
+                let (_, gid_r, _) = resolve_glyph(fonts_reg, ch);
+                assert_ne!(
+                    gid_b.0, 0,
+                    "missing bold glyph for UI label char {ch:?} in {label:?}"
+                );
+                assert_ne!(
+                    gid_r.0, 0,
+                    "missing regular glyph for UI label char {ch:?} in {label:?}"
+                );
+            }
+        }
+
+        // Render Thai Normal keyboard and verify standalone combining-mark keycap '้' (row 2 col 5) renders inside box
+        let snap = HudSnapshot {
+            aa_session_connected: true,
+            ..HudSnapshot::default()
+        };
+        let ui = HudUiState {
+            page: HudPage::Youtube,
+            youtube_view: YoutubeView::Keyboard,
+            kb_lang: KeyboardLang::Thai,
+            kb_shift: false,
+            aa_session_connected: true,
+            ..HudUiState::default()
+        };
+        let rgb = renderer.render(&snap, &ui, Instant::now());
+        let mai_tho_rect = keyboard_key_rects(KeyboardLang::Thai, false)[2 * 12 + 5].1;
+        let mut mark_lit = 0usize;
+        for py in (mai_tho_rect.y + 4)..(mai_tho_rect.y + mai_tho_rect.h - 4) {
+            for px in (mai_tho_rect.x + 8)..(mai_tho_rect.x + mai_tho_rect.w - 8) {
+                let i = (py as usize * HUD_W + px as usize) * 3;
+                if rgb[i] > 180 {
+                    mark_lit += 1;
+                }
+            }
+        }
+        assert!(
+            mark_lit > 8,
+            "standalone Thai tone mark keycap '้' must render visibly centered inside key rect, found {mark_lit}"
+        );
+
+        // Verify Canvas::draw_text stacks upper tone mark '้' above 'ี' in "กี้" and above NIKHAHIT in "น้ำ"
+        let fonts_bold = renderer.fonts.bold();
+        let mut buf_plain = vec![0u8; 160 * 80 * 3];
+        let mut buf_stacked = vec![0u8; 160 * 80 * 3];
+        let mut c1 = Canvas::new(&mut buf_plain, 160, 80, [0, 0, 0]);
+        c1.draw_text(fonts_bold, 22.0, 20, 56, [255, 255, 255], "กี");
+        let mut c2 = Canvas::new(&mut buf_stacked, 160, 80, [0, 0, 0]);
+        c2.draw_text(fonts_bold, 22.0, 20, 56, [255, 255, 255], "กี้");
+
+        let min_lit_y = |buf: &[u8]| -> i32 {
+            for y in 0..80 {
+                for x in 0..160 {
+                    if buf[(y * 160 + x) * 3] > 60 {
+                        return y as i32;
+                    }
+                }
+            }
+            80
+        };
+        assert!(
+            min_lit_y(&buf_stacked) < min_lit_y(&buf_plain),
+            "tone mark in 'กี้' must stack above vowel 'ี' (กี={}, กี้={})",
+            min_lit_y(&buf_plain),
+            min_lit_y(&buf_stacked)
+        );
+
+        let mut buf_nam_plain = vec![0u8; 160 * 80 * 3];
+        let mut c3 = Canvas::new(&mut buf_nam_plain, 160, 80, [0, 0, 0]);
+        c3.draw_text(fonts_bold, 22.0, 20, 56, [255, 255, 255], "นำ");
+
+        let mut buf_am_logical = vec![0u8; 160 * 80 * 3];
+        let mut c4 = Canvas::new(&mut buf_am_logical, 160, 80, [0, 0, 0]);
+        c4.draw_text(fonts_bold, 22.0, 20, 56, [255, 255, 255], "น้ำ");
+        assert!(
+            min_lit_y(&buf_am_logical) < min_lit_y(&buf_nam_plain),
+            "logical-order 'น้ำ' must stack tone mark above 'ำ' circle (นำ={}, น้ำ={})",
+            min_lit_y(&buf_nam_plain),
+            min_lit_y(&buf_am_logical)
+        );
+
+        let mut buf_am_visual = vec![0u8; 160 * 80 * 3];
+        let mut c5 = Canvas::new(&mut buf_am_visual, 160, 80, [0, 0, 0]);
+        c5.draw_text(
+            fonts_bold,
+            22.0,
+            20,
+            56,
+            [255, 255, 255],
+            "\u{0E19}\u{0E33}\u{0E49}",
+        );
+        assert!(
+            min_lit_y(&buf_am_visual) < min_lit_y(&buf_nam_plain),
+            "visual-order 'นำ้' must stack tone mark above 'ำ' circle"
         );
     }
 
