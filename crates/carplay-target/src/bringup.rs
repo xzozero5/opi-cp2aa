@@ -421,7 +421,7 @@ impl BringUp {
     }
 
     /// If a prior CarPlay session died or restarted while USB0 was still in Host mode (or left
-    /// `0424:4501` / `b_peripheral` dangling), detach `ehci0`, briefly bind so `SUNXI_MUSB_FL_ENABLED`
+    /// `0424:4501` dangling on `ehci0`), detach `ehci0`, briefly bind so `SUNXI_MUSB_FL_ENABLED`
     /// allows `phy_set_mode(Peripheral)`, then unbind/remove (`SOFTCONN=0` Hi-Z) for 1500 ms so
     /// `0424:4501` `HOST_DET` reverts FlexConnect to `AS22` before re-advertising `05ac:12a8`.
     fn recover_lingering_host(
@@ -434,7 +434,7 @@ impl BringUp {
         if !role::host_recovery_needed(knob.as_ref()) {
             return Ok(());
         }
-        carplog("recovering USB0 from lingering Host/b_peripheral state before peripheral bind");
+        carplog("recovering USB0 from lingering Host state before peripheral bind");
         tracing::warn!(
             "USB0 recovery: detaching ehci0 downstream + 1500 ms Hi-Z FlexConnect dwell"
         );

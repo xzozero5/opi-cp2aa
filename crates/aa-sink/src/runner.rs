@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_WIRELESS_AA_PORT: u16 = 5288;
@@ -40,6 +40,7 @@ pub struct AaStatus {
     pub native_paused: bool,
     pub bt_pan_connected: bool,
     pub bt_pan_iface: Option<String>,
+    pub bt_pan_last_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +68,32 @@ pub enum AaInputCmd {
     ConnectTcp(SocketAddr),
 }
 
+#[derive(Clone, Default)]
+struct AaCoordinatorWake {
+    inner: Arc<(Mutex<u64>, Condvar)>,
+}
+
+impl AaCoordinatorWake {
+    fn notify(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut seq = lock.lock().unwrap();
+        *seq = seq.wrapping_add(1);
+        cv.notify_all();
+    }
+
+    fn snapshot(&self) -> u64 {
+        *self.inner.0.lock().unwrap()
+    }
+
+    fn wait_from(&self, seen_seq: u64, timeout: Duration) {
+        let (lock, cv) = &*self.inner;
+        let guard = lock.lock().unwrap();
+        if *guard == seen_seq {
+            let _ = cv.wait_timeout(guard, timeout);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AaBridgeHandle {
     status: Arc<Mutex<AaStatus>>,
@@ -76,6 +103,10 @@ pub struct AaBridgeHandle {
     youtube_audio_active: Arc<AtomicBool>,
     active_tx: Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>>,
     dial_tx: mpsc::Sender<SocketAddr>,
+    dial_wake: AaCoordinatorWake,
+    pan_retry_requested: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
+    bt_notify: Arc<tokio::sync::Notify>,
     cert_dir: PathBuf,
 }
 
@@ -122,6 +153,13 @@ impl AaBridgeHandle {
         &self.cert_dir
     }
 
+    /// Wake the Bluetooth PAN NAP worker immediately and clear its failure backoff.
+    pub fn trigger_bt_pan_connect(&self) {
+        self.pan_retry_requested.store(true, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        self.bt_notify.notify_one();
+    }
+
     pub fn send_input(&self, cmd: AaInputCmd) {
         if let AaInputCmd::SetYoutubeAudioActive(active) = cmd {
             self.youtube_audio_active.store(active, Ordering::Relaxed);
@@ -129,6 +167,7 @@ impl AaBridgeHandle {
         }
         if let AaInputCmd::ConnectTcp(addr) = cmd {
             let _ = self.dial_tx.send(addr);
+            self.dial_wake.notify();
             return;
         }
         if let Some(tx) = self.active_tx.lock().unwrap().as_ref() {
@@ -179,11 +218,18 @@ pub fn spawn_aa_bridge(
     let active_tx: Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>> = Arc::new(Mutex::new(None));
     let (dial_tx, dial_rx) = mpsc::channel::<SocketAddr>();
     let (tcp_conn_tx, tcp_conn_rx) = mpsc::sync_channel::<(TcpStream, String)>(2);
+    let coord_wake = AaCoordinatorWake::default();
+    let pan_retry_requested = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "linux")]
+    let bt_notify = Arc::new(tokio::sync::Notify::new());
 
     spawn_bt_wireless(
         status.clone(),
         streaming.clone(),
         session_connected.clone(),
+        pan_retry_requested.clone(),
+        #[cfg(target_os = "linux")]
+        bt_notify.clone(),
         stop.clone(),
     );
 
@@ -191,6 +237,7 @@ pub fn spawn_aa_bridge(
     {
         let stop_tcp = stop.clone();
         let tx = tcp_conn_tx.clone();
+        let tcp_wake = coord_wake.clone();
         let _ = std::thread::Builder::new()
             .name("cp2aa-aa-tcp".into())
             .spawn(move || {
@@ -206,10 +253,12 @@ pub fn spawn_aa_bridge(
                         Ok((stream, peer)) => {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_nodelay(true);
+                            tune_wireless_aa_tcp_socket(&stream);
                             let _ = tx.try_send((stream, format!("tcp:{peer}")));
+                            tcp_wake.notify();
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(250));
+                            wait_accept_poll(&listener, 50);
                         }
                         Err(_) => std::thread::sleep(Duration::from_millis(500)),
                     }
@@ -226,6 +275,9 @@ pub fn spawn_aa_bridge(
         let youtube_audio_active = youtube_audio_active.clone();
         let active_tx = active_tx.clone();
         let cert_dir = cert_dir.clone();
+        let loop_wake = coord_wake.clone();
+        #[cfg(target_os = "linux")]
+        let loop_bt_notify = bt_notify.clone();
         let _ = std::thread::Builder::new()
             .name("cp2aa-aa".into())
             .spawn(move || {
@@ -271,12 +323,15 @@ pub fn spawn_aa_bridge(
                         }
                     };
 
+                    let wake_seq = loop_wake.snapshot();
+
                     // 1. Outbound TCP dial request (e.g. phone Head Unit Server :5277)
                     if let Ok(addr) = dial_rx.try_recv() {
                         tracing::info!("aa: dialing phone head-unit server at {addr}");
                         match TcpStream::connect_timeout(&addr, Duration::from_secs(4)) {
                             Ok(stream) => {
                                 let _ = stream.set_nodelay(true);
+                                tune_wireless_aa_tcp_socket(&stream);
                                 let cur_cfg = cfg.lock().unwrap().clone();
                                 run_tcp_session(
                                     stream,
@@ -291,6 +346,8 @@ pub fn spawn_aa_bridge(
                                     &exited_to_native,
                                     &youtube_audio_active,
                                     &active_tx,
+                                    #[cfg(target_os = "linux")]
+                                    Some(&loop_bt_notify),
                                     &stop,
                                 );
                                 continue;
@@ -318,6 +375,8 @@ pub fn spawn_aa_bridge(
                             &exited_to_native,
                             &youtube_audio_active,
                             &active_tx,
+                            #[cfg(target_os = "linux")]
+                            Some(&loop_bt_notify),
                             &stop,
                         );
                         continue;
@@ -344,15 +403,15 @@ pub fn spawn_aa_bridge(
                         }
                         Ok(ProbeOutcome::SwitchingToAccessory) => {
                             status.lock().unwrap().state = "switching_aoa".into();
-                            std::thread::sleep(Duration::from_millis(1200));
+                            loop_wake.wait_from(wake_seq, Duration::from_millis(1200));
                         }
                         Ok(ProbeOutcome::NoPhone) => {
                             status.lock().unwrap().state = "waiting_for_phone".into();
-                            std::thread::sleep(Duration::from_millis(800));
+                            loop_wake.wait_from(wake_seq, Duration::from_millis(800));
                         }
                         Err(e) => {
                             tracing::debug!("aa: usb poll transient: {e}");
-                            std::thread::sleep(Duration::from_secs(1));
+                            loop_wake.wait_from(wake_seq, Duration::from_secs(1));
                         }
                     }
                 }
@@ -367,6 +426,10 @@ pub fn spawn_aa_bridge(
         youtube_audio_active,
         active_tx,
         dial_tx,
+        dial_wake: coord_wake,
+        pan_retry_requested,
+        #[cfg(target_os = "linux")]
+        bt_notify,
         cert_dir,
     }
 }
@@ -425,6 +488,8 @@ fn run_usb_session(
         exited_to_native,
         youtube_audio_active,
         active_tx,
+        #[cfg(target_os = "linux")]
+        None,
         stop,
         tx,
         rx,
@@ -447,6 +512,7 @@ fn run_tcp_session(
     exited_to_native: &Arc<AtomicBool>,
     youtube_audio_active: &Arc<AtomicBool>,
     active_tx: &Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>>,
+    #[cfg(target_os = "linux")] bt_notify: Option<&Arc<tokio::sync::Notify>>,
     stop: &Arc<AtomicBool>,
 ) {
     tracing::info!("aa: starting TCP Android Auto session on {label}");
@@ -493,6 +559,8 @@ fn run_tcp_session(
         exited_to_native,
         youtube_audio_active,
         active_tx,
+        #[cfg(target_os = "linux")]
+        bt_notify,
         stop,
         tx,
         rx,
@@ -515,6 +583,7 @@ fn drive_session(
     exited_to_native: &Arc<AtomicBool>,
     youtube_audio_active: &Arc<AtomicBool>,
     active_tx: &Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>>,
+    #[cfg(target_os = "linux")] bt_notify: Option<&Arc<tokio::sync::Notify>>,
     stop: &Arc<AtomicBool>,
     tx: mpsc::SyncSender<ConnMsg>,
     rx: mpsc::Receiver<ConnMsg>,
@@ -584,9 +653,17 @@ fn drive_session(
                     exited_to_native.store(false, Ordering::Relaxed);
                     ring.set_active_source(VideoSource::AndroidAuto);
                     streaming.store(true, Ordering::Relaxed);
-                    let mut st = status.lock().unwrap();
-                    st.native_paused = false;
-                    st.state = "streaming".into();
+                    {
+                        let mut st = status.lock().unwrap();
+                        st.native_paused = false;
+                        st.state = "streaming".into();
+                    }
+                    if transport_label.starts_with("tcp:") {
+                        #[cfg(target_os = "linux")]
+                        if let Some(notify) = bt_notify {
+                            notify.notify_one();
+                        }
+                    }
                     tracing::info!("aa: live H.264 projection started on {transport_label}");
                 }
                 AaEvent::VideoStopped => {
@@ -831,6 +908,77 @@ fn forward_audio_event(
     true
 }
 
+fn wait_accept_poll(listener: &TcpListener, timeout_ms: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut pfd = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms as libc::c_int) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = listener;
+        std::thread::sleep(Duration::from_millis(timeout_ms));
+    }
+}
+
+fn tune_wireless_aa_tcp_socket(stream: &TcpStream) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let rcvbuf: libc::c_int = 262_144;
+        let keepalive: libc::c_int = 1;
+        let keepidle: libc::c_int = 5;
+        let keepintvl: libc::c_int = 2;
+        let keepcnt: libc::c_int = 3;
+        unsafe {
+            let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&rcvbuf as *const libc::c_int).cast::<libc::c_void>(),
+                len,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                (&keepalive as *const libc::c_int).cast::<libc::c_void>(),
+                len,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE,
+                (&keepidle as *const libc::c_int).cast::<libc::c_void>(),
+                len,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                (&keepintvl as *const libc::c_int).cast::<libc::c_void>(),
+                len,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                (&keepcnt as *const libc::c_int).cast::<libc::c_void>(),
+                len,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = stream;
+}
+
 fn now_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -866,6 +1014,7 @@ mod tests {
         assert!(!st.native_paused);
         assert!(!st.bt_pan_connected);
         assert!(st.bt_pan_iface.is_none());
+        assert!(st.bt_pan_last_error.is_none());
     }
 
     #[test]
@@ -940,6 +1089,7 @@ mod tests {
     #[test]
     fn handle_flags_and_youtube_audio_toggle_update_without_active_session() {
         let (dial_tx, _dial_rx) = mpsc::channel();
+        let pan_retry_requested = Arc::new(AtomicBool::new(false));
         let h = AaBridgeHandle {
             status: Arc::new(Mutex::new(AaStatus::default())),
             streaming: Arc::new(AtomicBool::new(false)),
@@ -948,6 +1098,10 @@ mod tests {
             youtube_audio_active: Arc::new(AtomicBool::new(false)),
             active_tx: Arc::new(Mutex::new(None)),
             dial_tx,
+            dial_wake: AaCoordinatorWake::default(),
+            pan_retry_requested: pan_retry_requested.clone(),
+            #[cfg(target_os = "linux")]
+            bt_notify: Arc::new(tokio::sync::Notify::new()),
             cert_dir: PathBuf::from("/nonexistent"),
         };
         assert!(h.is_session_connected());
@@ -958,5 +1112,63 @@ mod tests {
         assert!(h.youtube_audio_active.load(Ordering::Relaxed));
         h.send_input(AaInputCmd::SetYoutubeAudioActive(false));
         assert!(!h.youtube_audio_active.load(Ordering::Relaxed));
+
+        assert!(!pan_retry_requested.load(Ordering::Relaxed));
+        h.trigger_bt_pan_connect();
+        assert!(pan_retry_requested.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn condvar_coordinator_wake_unblocks_immediately_and_handles_early_signal() {
+        let wake = AaCoordinatorWake::default();
+        let early_seq = wake.snapshot();
+        wake.notify();
+        let t0 = Instant::now();
+        wake.wait_from(early_seq, Duration::from_millis(800));
+        assert!(t0.elapsed() < Duration::from_millis(100));
+
+        let wake_bg = wake.clone();
+        let wait_seq = wake.snapshot();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            wake_bg.notify();
+        });
+        let t1 = Instant::now();
+        wake.wait_from(wait_seq, Duration::from_millis(800));
+        assert!(t1.elapsed() < Duration::from_millis(250));
+        handle.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tune_wireless_aa_tcp_socket_sets_keepalive_and_rcvbuf() {
+        use std::os::fd::AsRawFd;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(addr).unwrap();
+        let _accepted = listener.accept().unwrap();
+        tune_wireless_aa_tcp_socket(&stream);
+
+        let fd = stream.as_raw_fd();
+        let get_opt = |level: libc::c_int, optname: libc::c_int| -> libc::c_int {
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    level,
+                    optname,
+                    (&mut val as *mut libc::c_int).cast::<libc::c_void>(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            val
+        };
+        assert_eq!(get_opt(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 1);
+        assert_eq!(get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE), 5);
+        assert_eq!(get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL), 2);
+        assert_eq!(get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPCNT), 3);
+        assert!(get_opt(libc::SOL_SOCKET, libc::SO_RCVBUF) > 0);
     }
 }

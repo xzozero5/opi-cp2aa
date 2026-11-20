@@ -114,16 +114,14 @@ pub fn port_disable_path(usb1_dev_dir: &Path) -> PathBuf {
     preferred
 }
 
-/// True when USB0 shows an active or wedged Host session (`USB-HOST=1`, lingering `1-1` hub on
-/// `ehci0`, or MUSB in a Host mode such as `a_host`/`host` rather than `b_peripheral`/`b_idle`).
+/// True when USB0 shows an active or lingering Host session (lingering `1-1` hub on `ehci0`, or
+/// MUSB in a Host mode such as `a_host`/`host`). Ignores `extcon` `USB-HOST=1` when `1-1` is
+/// absent because `ehci_platform_probe` sets PHY0 to host mode on cold boot before CarPlay bind.
 pub fn needs_host_recovery(
-    extcon_state_path: Option<&Path>,
+    _extcon_state_path: Option<&Path>,
     usb1_child_path: &Path,
     mode_path: Option<&Path>,
 ) -> bool {
-    if read_extcon_usb_host(extcon_state_path) == Some(true) {
-        return true;
-    }
     if usb1_child_path.exists() {
         return true;
     }
@@ -402,21 +400,20 @@ mod tests {
         let mode = dir.join("musb-mode");
         let child = dir.join("1-1");
 
-        // Clean cold boot (`USB-HOST=0`, no `1-1`, `b_idle`/`b_peripheral`/`(null)`) must never
-        // incur dwell (sun50i-h616-opi-zero2-carplay-otg.dts sets role-switch-default-mode="peripheral").
-        std::fs::write(&extcon, "USB=1\nUSB-HOST=0\n").unwrap();
-        for idle_mode in ["b_idle\n", "(null)\n", "b_peripheral\n", "B_PERIPHERAL\n"] {
-            std::fs::write(&mode, idle_mode).unwrap();
-            assert!(
-                !needs_host_recovery(Some(&extcon), &child, Some(&mode)),
-                "unexpected recovery for {idle_mode:?}"
-            );
+        // Clean cold boot (`USB-HOST=0` or `USB-HOST=1` from `ehci_platform_probe` PHY reroute)
+        // with no `1-1` child and non-Host MUSB state must never incur the 1500 ms recovery dwell.
+        for cold_extcon in ["USB=1\nUSB-HOST=0\n", "USB=1\nUSB-HOST=1\n"] {
+            std::fs::write(&extcon, cold_extcon).unwrap();
+            for idle_mode in ["b_idle\n", "(null)\n", "b_peripheral\n", "B_PERIPHERAL\n"] {
+                std::fs::write(&mode, idle_mode).unwrap();
+                assert!(
+                    !needs_host_recovery(Some(&extcon), &child, Some(&mode)),
+                    "unexpected recovery for {cold_extcon:?} / {idle_mode:?}"
+                );
+            }
         }
 
-        // Any lingering Host signal triggers recovery.
-        std::fs::write(&extcon, "USB=1\nUSB-HOST=1\n").unwrap();
-        assert!(needs_host_recovery(Some(&extcon), &child, Some(&mode)));
-
+        // Only a real lingering downstream device (`1-1`) or MUSB Host mode triggers recovery.
         std::fs::write(&extcon, "USB=1\nUSB-HOST=0\n").unwrap();
         std::fs::create_dir(&child).unwrap();
         assert!(needs_host_recovery(Some(&extcon), &child, Some(&mode)));

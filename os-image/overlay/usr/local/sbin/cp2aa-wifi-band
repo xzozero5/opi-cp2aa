@@ -25,11 +25,11 @@ json_escape() {
 }
 
 print_status() {
-    hw_mode=$(get_val hw_mode g)
-    channel=$(get_val channel 6)
+    hw_mode=$(get_val hw_mode a)
+    channel=$(get_val channel 149)
     ssid=$(get_val ssid OPi-CP2AA)
     case "$channel" in
-        ''|*[!0-9]*) channel=6 ;;
+        ''|*[!0-9]*) channel=149 ;;
     esac
     if [ "$hw_mode" = "a" ] || [ "$channel" -ge 36 ]; then
         band="5g"
@@ -103,8 +103,11 @@ case "$cmd" in
             printf 'ieee80211n=1\n'
             printf 'wmm_enabled=1\n'
             if [ "$target_mode" = "a" ]; then
+                printf 'ht_capab=[SHORT-GI-20]\n'
                 printf 'ieee80211ac=1\n'
                 printf 'vht_oper_chwidth=0\n'
+            else
+                printf 'ht_capab=[HT20][SHORT-GI-20]\n'
             fi
         } >> "$tmp"
         mv "$tmp" "$WIFI_CONF"

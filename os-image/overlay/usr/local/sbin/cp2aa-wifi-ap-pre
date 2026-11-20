@@ -26,4 +26,8 @@ if [ -f "$WIFI_CONF" ]; then
 fi
 if grep -qx 'hw_mode=g' "$OUT_CONF"; then
     sed -i '/^ieee80211ac=/d; /^vht_/d' "$OUT_CONF"
+elif grep -qx 'hw_mode=a' "$OUT_CONF"; then
+    grep -q '^ieee80211ac=' "$OUT_CONF" || printf 'ieee80211ac=1\n' >> "$OUT_CONF"
+    grep -q '^vht_oper_chwidth=' "$OUT_CONF" || printf 'vht_oper_chwidth=0\n' >> "$OUT_CONF"
+    sed -i '/^ht_capab=/s/\[HT20\]//g; /^ht_capab=$/d' "$OUT_CONF"
 fi

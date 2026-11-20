@@ -1,10 +1,10 @@
-# OPi-CP2AA — Debugging Guide (`v0.8.1`)
+# OPi-CP2AA — Debugging Guide (`v0.8.2`)
 
 Two ways in without Ethernet or UART:
 
 | Where | Cable | Board address | Internet via |
 |---|---|---|---|
-| In the car (`AP` mode) | none (`OPi-CP2AA` Wi-Fi + BT) | `192.168.50.1` / `opi-cp2aa.local` | Phone **Bluetooth Tethering (`bnep0`)** (`RouteMetric=200`) |
+| In the car (`AP` mode, `5 GHz ch 149` default) | none (`OPi-CP2AA` Wi-Fi + BT) | `192.168.50.1` / `opi-cp2aa.local` | Phone **Bluetooth Tethering (`bnep0`)** (`RouteMetric=200`) |
 | In the car (`Hotspot` mode) | external Wi-Fi router/hotspot | DHCP IP on hotspot (`mdns`) | Hotspot Wi-Fi (`wlan0` `RouteMetric=100`) |
 | At the desk | USB-C cable (`dev` mode) | `192.168.66.1` | Laptop Wi-Fi as usual |
 
@@ -14,26 +14,28 @@ Default credentials: SSH `root` / `cp2aa`, Wi-Fi **`OPi-CP2AA`** / **`88888888`*
 
 ## 1. Zero-App Wireless Android Auto + Bluetooth Tethering (`bnep0`)
 
-1. Enable **Bluetooth Tethering** (*Hotspot & Tethering -> Bluetooth tethering*) once in Android Settings.
-2. Pair your Android phone with Bluetooth **`OPi-CP2AA`** (`Classic BR/EDR`, `Class = 0x240420` **Car Audio**, `JustWorks` auto-pairing, `PairableTimeout=0`).
-   - *Upgrading from `v0.8.0`?* **Forget / Unpair `OPi-CP2AA` once** on your phone before pairing `v0.8.1` so Android drops any cached `0x240408` Headphones icon / `0x111F` SDP record and binds cleanly as a Car with `HFP_HF` (`0x111E`).
-3. Every boot, `cp2aa-bt-init.service` (`After=bluetooth.service aw859a-bluetooth.service` + `/etc/modules-load.d/cp2aa-bt.conf`) loads `rfcomm` + `bnep`, enforces `bredr`/`0x240420` after `hci0` attaches, and `aa-sink::bt_wireless`:
-   - exposes **`HFP_HF` (`0x111E`)** (with Car AT SLC `AT+BRSF`/`CIND`/`CMER`) + Wireless AA SPP (`4de17a00-52cb-11e6-bdf4-0800200c9a66`, `PublicBrowseRoot` `0x1002`), auto-trusts paired phones, and hands off cleanly to TCP `:5288`, AND
-   - gates `Network1.Connect("nap")` strictly on **`Connected=true` NAP-capable devices** (`12 s` timeout, `15s -> 30s -> 60s` backoff) bringing up **`bnep0`** via `systemd-networkd` (`25-bnep.network`, `RouteMetric=200`) + `systemd-resolved` (`/etc/nsswitch.conf` `hosts: files dns`), sharing mobile data directly to the board while `wlan0` AP (`192.168.50.1`) runs simultaneously (`ConnectProfile(HFP_HF_UUID)` handles passive phone auto-reconnect without offline `NAP` paging collisions).
-4. **Switching `2.4 GHz` <-> `5 GHz` (AP Mode):**
-   - **Standby HUD Diagnostics** -> **Wi-Fi Band (2.4G / 5G)**, Web Remote **`http://192.168.50.1/`**, or SSH (`cp2aa-wifi-band set 5g 149` / `36` / `2.4g`; avoid DFS channels `52–144` on `UWE5622`).
+1. **Enable BOTH Android BT Tethering Controls (OPPO / ColorOS tip):**
+   - Enable **Bluetooth Tethering** (*Hotspot & Tethering -> Bluetooth tethering*).
+   - Under *Bluetooth -> `OPi-CP2AA`*, ensure **"Allow internet access"** (`Internet access`) is enabled alongside *Call audio*.
+2. Pair your Android phone with Bluetooth **`OPi-CP2AA`** (`Classic BR/EDR`, `Class = 0x260420` **Car Audio + Networking**, `JustWorks` auto-pairing, `PairableTimeout=0`).
+   - *Upgrading from `v0.8.0`/`v0.8.1`?* **Forget / Unpair `OPi-CP2AA` once** on your phone before pairing `v0.8.2` so Android refreshes **`Class = 0x260420`** and **`HFP_HF` (`0x111E`)**.
+3. Every boot, `cp2aa-bt-init.service` (`After=bluetooth.service aw859a-bluetooth.service` + `/etc/modules-load.d/cp2aa-bt.conf`) loads `rfcomm` + `bnep`, enforces `bredr`/`0x260420` without `power off` bouncing `hci0`, and `aa-sink::bt_wireless`:
+   - exposes **`HFP_HF` (`0x111E`)** (with Car AT SLC `AT+BRSF`/`CIND`/`CMER`) + Wireless AA SPP (`4de17a00-52cb-11e6-bdf4-0800200c9a66`, `PublicBrowseRoot` `0x1002`), auto-trusts paired phones, and hands off cleanly to fast-wake TCP `:5288` (`Condvar` + `50 ms` poll + `SO_KEEPALIVE`), AND
+   - gates `Network1.Connect("nap")` on **`Connected=true && !aa_active`** (`5s -> 10s -> 15s` backoff, `bt_notify` wakeup on AA `VideoStarted` + **`Retry BT Net`** / `POST /api/bt/pan-retry`, exact `bt_pan_last_error` surfaced in Web UI & logs) bringing up **`bnep0`** (`MTUBytes=1440`, `RouteMetric=200`) + `systemd-resolved` (`FallbackDNS=1.1.1.1 8.8.8.8`, `/etc/nsswitch.conf` `hosts: files dns`).
+4. **Default `5 GHz` AP & Switching `5 GHz` <-> `2.4 GHz` (AP Mode):**
+   - Defaults to non-DFS **`5 GHz` channel `149`** (`hw_mode=a`, `ieee80211ac=1`, `[SHORT-GI-20]`) so Wireless AA avoids single-antenna `UWE5622` Bluetooth (`2.4 GHz`) RF contention.
+   - Switch anytime via **Standby HUD Diagnostics** -> **Wi-Fi Band**, Web Remote **`http://192.168.50.1/`**, or SSH (`cp2aa-wifi-band set 2.4g` fallback if your phone lacks 5 GHz hotspot compatibility, or `set 5g 149` / `36`; avoid DFS channels `52–144`).
 
 ---
 
 ## 2. Built-in YouTube Engine, Thai HUD & Optional Wi-Fi Hotspot Mode
 
 1. **YouTube Playback (`cp2aa-daemon::youtube`, zero phone app):**
-   - Open the **YouTube** tile on the CarPlay `800×480` HUD (or use any browser on **`http://192.168.50.1/`** -> YouTube Web Remote).
-   - Quality defaults to `Auto` (`format_id == "18"` `360p` zero-copy over `bnep0` for low cellular/CPU load) and allows switching between `Auto`, `Smooth360p`, and `Sharp480p` in the `5 s` overlay.
+   - Open the **YouTube** tile on the OPi Main Home `800×480` HUD (or use any browser on **`http://192.168.50.1/`** -> YouTube Web Remote). Offline requests auto-trigger `Retry BT Net` (waiting up to `3.5 s` for `bnep0`), search renders text immediately while fetching thumbnails asynchronously (`curl -4` / `yt-dlp --force-ipv4`), and Quality defaults to `Auto` (`format_id == "18"` `360p` zero-copy; `Sharp480p` caps `bnep*` `libx264` at `520k`).
    - Update `yt-dlp` anytime online via **Diagnostics -> `[ Update YouTube ]`** (or `POST /api/youtube/control` `{"cmd":"UpdateEngine"}` -> atomically updates `/data/bin/yt-dlp` without touching RO `/`).
-2. **AA <-> YouTube Switching:**
-   - Inside Android Auto, tap **AA's native Car / Exit icon** (`VIDEO_FOCUS_NATIVE`) to pause AA cleanly (keeping TLS alive) and open the YouTube HUD.
-   - Tap the floating translucent **`[ ◀ Android Auto ]`** pill on the HUD/overlay to stop YouTube and jump straight back into AA (`VIDEO_FOCUS_PROJECTED`).
+2. **AA <-> OPi Home Switching:**
+   - Inside Android Auto, tap **AA's native MG / Car / Exit icon** (`VIDEO_FOCUS_NATIVE`) to pause AA cleanly (keeping TLS alive) and open **OPi's Main Home screen** (`HudPage::Main`, with `[ YouTube ]`, `System Health`, QR, and auto BT PAN retry).
+   - Tap the floating translucent **`[ ◀ Android Auto ]`** pill on Home/YouTube/overlay to stop YouTube and jump straight back into AA (`VIDEO_FOCUS_PROJECTED`).
 3. **Optional Wi-Fi Hotspot Client Mode (`cp2aa-wifi-mode`):**
    - Switch between AP (`hostapd`) and Wi-Fi Client (`wpa_supplicant`) from Web Remote (`POST /api/wifi/mode`) or SSH:
      ```bash
@@ -59,7 +61,7 @@ Default credentials: SSH `root` / `cp2aa`, Wi-Fi **`OPi-CP2AA`** / **`88888888`*
 make lint
 make test
 make build-daemon
-make build-image                    # Builds dist/OPi-CP2AA-v0.8.1-orangepizero2.img.xz (3072 MiB)
+make build-image                    # Builds dist/OPi-CP2AA-v0.8.2-orangepizero2.img.xz (3072 MiB)
 make deploy-ota                     # Cross-compiles daemon (glibc 2.36) & uploads via SSH to 192.168.50.1
 make deploy-ota BOARD_IP=192.168.66.1
 ```
@@ -87,4 +89,4 @@ Rollback anytime: `ssh root@192.168.50.1 cp2aa-ctl ota-rollback`.
 
 * **One-click bundle:** `http://192.168.50.1/` -> **`Download .log bundle`**, or `ssh root@192.168.50.1 journalctl -fu cp2aa-daemon`.
 * **Offline Windows SD safety:** Never run `chkdsk /f` or write to `/boot` (`E:`); `/boot` stays mounted `ro` during normal operation.
-* **Fallback recovery:** `eth0` static `192.168.77.1/24`, UART0 `ttyS0` `115200 8N1`, or `/boot/cp2aa-mode.txt = dev`.
+* **Fallback recovery:** `end0` / `eth0` static `192.168.77.1/24` (`20-eth0.network`), UART0 `ttyS0` `115200 8N1`, or `/boot/cp2aa-mode.txt = dev`.

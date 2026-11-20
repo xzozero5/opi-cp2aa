@@ -65,6 +65,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/aa/status", get(aa_status))
         .route("/api/aa/cert", post(aa_cert_upload))
         .route("/api/aa/connect", post(aa_connect))
+        .route("/api/bt/pan-retry", post(bt_pan_retry))
         .route("/api/wifi/band", get(get_wifi_band).post(post_wifi_band))
         .route("/api/wifi/mode", get(get_wifi_mode).post(post_wifi_mode))
         .route("/api/youtube/status", get(youtube_status))
@@ -666,6 +667,18 @@ async fn youtube_control(State(s): State<AppState>, Json(cmd): Json<YoutubeCmd>)
     }
 }
 
+async fn bt_pan_retry(State(s): State<AppState>) -> Response {
+    let Some(ref aa) = s.aa else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "android auto bridge unavailable",
+        )
+            .into_response();
+    };
+    aa.trigger_bt_pan_connect();
+    (StatusCode::OK, "Requested Bluetooth PAN Tethering connect").into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,12 +710,13 @@ mod tests {
 
     #[test]
     fn index_html_is_embedded() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.1");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.2");
         assert!(INDEX_HTML.contains("OPi-CP2AA"));
-        assert!(INDEX_HTML.contains("v0.8.1"));
+        assert!(INDEX_HTML.contains("v0.8.2"));
         assert!(INDEX_HTML.contains("Auto-Step 4 Profiles"));
         assert!(INDEX_HTML.contains("/api/logs/ws"));
         assert!(INDEX_HTML.contains("/api/aa/cert"));
+        assert!(INDEX_HTML.contains("/api/bt/pan-retry"));
         assert!(INDEX_HTML.contains("/api/carplay/config"));
         assert!(INDEX_HTML.contains("/api/carplay/autostep"));
         assert!(INDEX_HTML.contains("/api/ota"));
@@ -752,7 +766,7 @@ mod tests {
         AutoStepState::mark_locked(&auto_path, AUTO_PROFILE_COUNT.saturating_sub(1));
 
         let Json(snap) = get_carplay_autostep(State(state.clone())).await;
-        assert_eq!(snap.version, "0.8.1");
+        assert_eq!(snap.version, "0.8.2");
         assert_eq!(snap.schema, AUTO_STEP_SCHEMA);
         assert_eq!(snap.profile_count, AUTO_PROFILE_COUNT);
         assert_eq!(snap.profiles.len(), usize::from(AUTO_PROFILE_COUNT));
@@ -941,6 +955,37 @@ mod tests {
             let text = std::str::from_utf8(&body).unwrap();
             assert!(text.contains("headunit.crt"));
         }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bt_pan_retry_endpoint_handles_missing_and_live_bridge() {
+        let dir = std::env::temp_dir().join(format!("cp2aa-web-pan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (mut state, _rx) = test_state(&dir, None);
+        let err_resp = bt_pan_retry(State(state.clone())).await;
+        assert_eq!(err_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let ring = VideoRing::new(4);
+        let audio = AudioRing::new();
+        let cfg = Arc::new(std::sync::Mutex::new(AaConfig::default()));
+        let bridge =
+            aa_sink::spawn_aa_bridge(dir.join("missing-aa"), cfg, ring, audio, stop.clone());
+        state.aa = Some(bridge);
+
+        let ok_resp = bt_pan_retry(State(state)).await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(ok_resp.into_body(), 1024)
+            .await
+            .unwrap();
+        assert!(std::str::from_utf8(&body)
+            .unwrap()
+            .contains("Bluetooth PAN"));
 
         stop.store(true, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&dir);

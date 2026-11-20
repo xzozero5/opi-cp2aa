@@ -1,7 +1,7 @@
 [Unit]
 Description=OPi-CP2AA persistent /data partition (create on first boot, mount)
 DefaultDependencies=no
-After=local-fs-pre.target systemd-udev-settle.service
+After=local-fs-pre.target
 Before=local-fs.target cp2aa-bt-init.service bluetooth.service cp2aa-daemon.service cp2aa-wifi-ap.service
 
 [Service]

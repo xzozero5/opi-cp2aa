@@ -46,6 +46,9 @@ const PYTHON3_PATH: &str = "/usr/bin/python3";
 const INNERTUBE_SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
 const SEARCH_LIMIT: usize = 8;
 const ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const OFFLINE_WAIT_BUDGET: Duration = Duration::from_millis(3_500);
+const OFFLINE_WAIT_POLL: Duration = Duration::from_millis(250);
+const YT_DLP_TIMEOUT: Duration = Duration::from_secs(30);
 const OVERLAY_AUTO_HIDE_DELAY: Duration = Duration::from_secs(5);
 const MAX_FLV_TAG_BYTES: usize = 8 * 1024 * 1024;
 const AUDIO_READ_CHUNK_BYTES: usize = 3840; // 20 ms of 48 kHz stereo s16le
@@ -111,6 +114,7 @@ pub struct YoutubeState {
     pub update_status: Option<String>,
     pub query: String,
     pub results: Vec<YoutubeItem>,
+    pub thumb_seq: u64,
     pub frames_forwarded: u64,
     pub audio_chunks_forwarded: u64,
     pub last_error: Option<String>,
@@ -220,6 +224,7 @@ struct EngineCore {
     aa: Option<AaBridgeHandle>,
     stop: Arc<AtomicBool>,
     play_gen: AtomicU64,
+    search_gen: AtomicU64,
     active_child: Mutex<ActiveChild>,
     playback: Mutex<Option<ActivePlayback>>,
     pts_base_90khz: AtomicU64,
@@ -330,6 +335,7 @@ impl EngineCore {
         self.play_gen.fetch_add(1, Ordering::AcqRel);
         self.kill_child_only();
         self.reap_child_and_socket();
+        self.audio_ring.clear();
         {
             let mut sync = self.fullscreen_sync.lock().unwrap();
             sync.awaiting_idr = false;
@@ -403,6 +409,7 @@ impl YoutubeHandle {
             aa,
             stop,
             play_gen: AtomicU64::new(0),
+            search_gen: AtomicU64::new(0),
             active_child: Mutex::new(ActiveChild {
                 owner_gen: 0,
                 child: None,
@@ -506,6 +513,7 @@ pub(crate) struct NetRouteInfo {
     pub online: bool,
     pub net_source: String,
     pub route_dev: Option<String>,
+    pub ipv4_only_bnep: bool,
 }
 
 pub(crate) fn detect_network_route() -> NetRouteInfo {
@@ -516,10 +524,12 @@ pub(crate) fn detect_network_route() -> NetRouteInfo {
         .unwrap_or(false)
         || Path::new("/run/cp2aa/wpa_supplicant-wlan0.pid").exists();
     let (online, source, dev) = classify_net_route_with_v6(&v4, &v6, wifi_mode_hotspot);
+    let ipv4_only_bnep = compute_ipv4_only_bnep(online, dev.as_deref(), &v6);
     NetRouteInfo {
         online,
         net_source: source.to_string(),
         route_dev: dev,
+        ipv4_only_bnep,
     }
 }
 
@@ -529,6 +539,38 @@ fn refresh_net_state(core: &EngineCore) -> NetRouteInfo {
     st.online = net.online;
     st.net_source = net.net_source.clone();
     st.route_dev = net.route_dev.clone();
+    net
+}
+
+/// Wait briefly for BT PAN (`bnep0`) when offline and `AaBridgeHandle` is wired, canceling on stop/supersede.
+fn wait_for_online_route<F>(core: &EngineCore, wait_budget: Duration, cancelled: F) -> NetRouteInfo
+where
+    F: Fn() -> bool,
+{
+    let mut net = refresh_net_state(core);
+    if net.online || wait_budget.is_zero() {
+        return net;
+    }
+    let Some(ref aa) = core.aa else {
+        return net;
+    };
+    tracing::info!("youtube: triggering BT PAN connect and waiting up to 3.5s for online route");
+    aa.trigger_bt_pan_connect();
+    let deadline = Instant::now() + wait_budget;
+    while !core.stop.load(Ordering::Acquire) && !cancelled() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        std::thread::sleep(OFFLINE_WAIT_POLL.min(rem));
+        if core.stop.load(Ordering::Acquire) || cancelled() {
+            break;
+        }
+        net = refresh_net_state(core);
+        if net.online {
+            break;
+        }
+    }
     net
 }
 
@@ -672,6 +714,7 @@ fn run_control_loop(core: Arc<EngineCore>, cmd_rx: mpsc::Receiver<YoutubeCmd>) {
                     );
                     core.enter_overlay(true);
                 } else {
+                    core.audio_ring.clear();
                     core.state.lock().unwrap().position_ms = target_ms;
                 }
             }
@@ -749,6 +792,7 @@ fn pause_playback(core: &Arc<EngineCore>) {
     core.play_gen.fetch_add(1, Ordering::AcqRel);
     core.kill_child_only();
     core.reap_child_and_socket();
+    core.audio_ring.clear();
     core.enter_overlay(false);
     let mut st = core.state.lock().unwrap();
     st.playing = false;
@@ -812,6 +856,7 @@ fn start_or_seek_playback(
     let my_gen = core.play_gen.fetch_add(1, Ordering::AcqRel) + 1;
     core.kill_child_only();
     core.reap_child_and_socket();
+    core.audio_ring.clear();
     core.engage_aa_audio();
 
     {
@@ -873,7 +918,12 @@ fn run_playback_worker(
     start_ms: u64,
     cached_extract: Option<ExtractedMedia>,
 ) {
-    let net = refresh_net_state(&core);
+    let net = wait_for_online_route(&core, OFFLINE_WAIT_BUDGET, || {
+        !is_gen_current(&core, my_gen)
+    });
+    if !is_gen_current(&core, my_gen) {
+        return;
+    }
     run_playback_worker_with_net(core, my_gen, url, start_ms, cached_extract, net);
 }
 
@@ -887,7 +937,11 @@ fn run_playback_worker_with_net(
 ) {
     if let Err(msg) = require_online_route(&net) {
         if is_gen_current(&core, my_gen) {
-            tracing::warn!("youtube playback aborted: offline");
+            tracing::warn!(
+                url = %url,
+                route_dev = ?net.route_dev,
+                "youtube aborted: board offline (no bnep0/wlan0 default route)"
+            );
             core.state.lock().unwrap().last_error = Some(msg.into());
             core.stop_all();
         }
@@ -902,7 +956,7 @@ fn run_playback_worker_with_net(
 
     let extracted = match cached_extract {
         Some(ex) => ex,
-        None => match extract_stream(&core, my_gen, &url, quality, is_bnep) {
+        None => match extract_stream(&core, my_gen, &url, quality, is_bnep, net.ipv4_only_bnep) {
             Ok(ex) => ex,
             Err(e) => {
                 if is_gen_current(&core, my_gen) {
@@ -966,7 +1020,7 @@ fn run_playback_worker_with_net(
         }
     };
 
-    let ffmpeg_args = build_ffmpeg_args(&extracted.stream, &sock_path, start_ms);
+    let ffmpeg_args = build_ffmpeg_args_with_net(&extracted.stream, &sock_path, start_ms, is_bnep);
     let mut cmd = Command::new("ffmpeg");
     cmd.args(&ffmpeg_args)
         .stdin(Stdio::null())
@@ -1162,9 +1216,103 @@ fn prepare_audio_socket_path() -> PathBuf {
 
 static SOCKET_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn abort_search_offline(
+    core: &EngineCore,
+    my_search_gen: u64,
+    q: String,
+    net: &NetRouteInfo,
+    msg: &str,
+) {
+    tracing::warn!(
+        query = %q,
+        route_dev = ?net.route_dev,
+        "youtube aborted: board offline (no bnep0/wlan0 default route)"
+    );
+    let mut st = core.state.lock().unwrap();
+    if core.search_gen.load(Ordering::Acquire) == my_search_gen {
+        st.query = q;
+        st.searching = false;
+        st.last_error = Some(msg.into());
+    }
+}
+
+fn execute_search_and_thumbs(core: &EngineCore, my_search_gen: u64, q: &str, net: &NetRouteInfo) {
+    let res = perform_youtube_search_with_cancel(q, SEARCH_LIMIT, net.ipv4_only_bnep, || {
+        core.stop.load(Ordering::Acquire)
+            || core.search_gen.load(Ordering::Acquire) != my_search_gen
+    });
+    let targets: Vec<(usize, String)> = {
+        let mut st = core.state.lock().unwrap();
+        if core.search_gen.load(Ordering::Acquire) != my_search_gen {
+            return;
+        }
+        st.searching = false;
+        match res {
+            Ok(items) => {
+                let list: Vec<(usize, String)> = items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| is_valid_video_id(&item.video_id))
+                    .map(|(idx, item)| (idx, item.video_id.clone()))
+                    .collect();
+                st.results = items;
+                st.thumb_seq = st.thumb_seq.saturating_add(1);
+                st.last_error = None;
+                list
+            }
+            Err(e) => {
+                tracing::warn!("youtube search failed: {e:#}");
+                st.last_error = Some(format!("search failed: {e:#}"));
+                return;
+            }
+        }
+    };
+    let is_bnep = net
+        .route_dev
+        .as_deref()
+        .is_some_and(|d| d.starts_with("bnep"));
+    let batch_size = if is_bnep { 2 } else { 4 };
+    let ipv4_only = net.ipv4_only_bnep;
+    run_thumbnail_batches(core, my_search_gen, batch_size, &targets, |vid| {
+        fetch_and_decode_thumb(vid, ipv4_only).ok()
+    });
+}
+
 fn spawn_search_worker(core: Arc<EngineCore>, query: String) {
+    let q = query.trim().to_string();
+    if q.is_empty() {
+        return;
+    }
     let net = refresh_net_state(&core);
-    spawn_search_worker_with_net(core, query, net);
+    if !net.online && core.aa.is_some() {
+        let my_search_gen = core.search_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut st = core.state.lock().unwrap();
+            st.query = q.clone();
+            st.searching = true;
+            st.last_error = None;
+        }
+        std::thread::Builder::new()
+            .name("cp2aa-yt-search".into())
+            .spawn(move || {
+                let waited = wait_for_online_route(&core, OFFLINE_WAIT_BUDGET, || {
+                    core.search_gen.load(Ordering::Acquire) != my_search_gen
+                });
+                if core.stop.load(Ordering::Acquire)
+                    || core.search_gen.load(Ordering::Acquire) != my_search_gen
+                {
+                    return;
+                }
+                if let Err(msg) = require_online_route(&waited) {
+                    abort_search_offline(&core, my_search_gen, q, &waited, msg);
+                    return;
+                }
+                execute_search_and_thumbs(&core, my_search_gen, &q, &waited);
+            })
+            .ok();
+        return;
+    }
+    spawn_search_worker_with_net(core, q, net);
 }
 
 fn spawn_search_worker_with_net(core: Arc<EngineCore>, query: String, net: NetRouteInfo) {
@@ -1172,11 +1320,9 @@ fn spawn_search_worker_with_net(core: Arc<EngineCore>, query: String, net: NetRo
     if q.is_empty() {
         return;
     }
+    let my_search_gen = core.search_gen.fetch_add(1, Ordering::AcqRel) + 1;
     if let Err(msg) = require_online_route(&net) {
-        let mut st = core.state.lock().unwrap();
-        st.query = q;
-        st.searching = false;
-        st.last_error = Some(msg.into());
+        abort_search_offline(&core, my_search_gen, q, &net, msg);
         return;
     }
     {
@@ -1188,24 +1334,13 @@ fn spawn_search_worker_with_net(core: Arc<EngineCore>, query: String, net: NetRo
     std::thread::Builder::new()
         .name("cp2aa-yt-search".into())
         .spawn(move || {
-            let res = perform_youtube_search(&q, SEARCH_LIMIT);
-            let mut st = core.state.lock().unwrap();
-            st.searching = false;
-            match res {
-                Ok(items) => {
-                    st.results = items;
-                    st.last_error = None;
-                }
-                Err(e) => {
-                    tracing::warn!("youtube search failed: {e:#}");
-                    st.last_error = Some(format!("search failed: {e:#}"));
-                }
-            }
+            execute_search_and_thumbs(&core, my_search_gen, &q, &net);
         })
         .ok();
 }
 
 fn spawn_update_worker(core: Arc<EngineCore>) {
+    let ipv4_only = refresh_net_state(&core).ipv4_only_bnep;
     {
         let mut st = core.state.lock().unwrap();
         if st.updating_engine {
@@ -1218,7 +1353,7 @@ fn spawn_update_worker(core: Arc<EngineCore>) {
     std::thread::Builder::new()
         .name("cp2aa-yt-update".into())
         .spawn(move || {
-            let res = update_yt_dlp_binary();
+            let res = update_yt_dlp_binary(ipv4_only);
             let mut st = core.state.lock().unwrap();
             st.updating_engine = false;
             match res {
@@ -1236,7 +1371,7 @@ fn spawn_update_worker(core: Arc<EngineCore>) {
         .ok();
 }
 
-fn update_yt_dlp_binary() -> Result<String> {
+fn update_yt_dlp_binary(ipv4_only: bool) -> Result<String> {
     let tmp = Path::new(DATA_YT_DLP_TMP_PATH);
     let dst = Path::new(DATA_YT_DLP_PATH);
     if let Some(parent) = dst.parent() {
@@ -1244,19 +1379,24 @@ fn update_yt_dlp_binary() -> Result<String> {
     }
     let _ = std::fs::remove_file(tmp);
 
+    let mut curl_args = Vec::new();
+    if ipv4_only {
+        curl_args.push("-4");
+    }
+    curl_args.extend([
+        "-fL",
+        "--retry",
+        "2",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "120",
+        "-o",
+        DATA_YT_DLP_TMP_PATH,
+        YT_DLP_RELEASE_URL,
+    ]);
     let out = Command::new("curl")
-        .args([
-            "-fL",
-            "--retry",
-            "2",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "120",
-            "-o",
-            DATA_YT_DLP_TMP_PATH,
-            YT_DLP_RELEASE_URL,
-        ])
+        .args(&curl_args)
         .output()
         .context("run curl to download yt-dlp")?;
     if !out.status.success() {
@@ -1303,16 +1443,17 @@ fn resolve_yt_dlp_invocation() -> (String, Vec<String>) {
     }
 }
 
-fn run_yt_dlp_json(core: &EngineCore, my_gen: u64, extra_args: &[&str]) -> Result<Value> {
-    let (prog, mut prefix) = resolve_yt_dlp_invocation();
-    let mut args = Vec::with_capacity(prefix.len() + extra_args.len());
-    args.append(&mut prefix);
-    for a in extra_args {
-        args.push((*a).to_string());
-    }
-
-    let mut child = Command::new(&prog)
-        .args(&args)
+fn run_command_bounded<F>(
+    prog: &str,
+    args: &[String],
+    timeout: Duration,
+    cancelled: F,
+) -> Result<Vec<u8>>
+where
+    F: Fn() -> bool,
+{
+    let mut child = Command::new(prog)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1337,21 +1478,21 @@ fn run_yt_dlp_json(core: &EngineCore, my_gen: u64, extra_args: &[&str]) -> Resul
         buf
     });
 
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + timeout;
     let status = loop {
-        if !is_gen_current(core, my_gen) {
+        if cancelled() {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("playback cancelled");
+            bail!("{prog} cancelled");
         }
         match child.try_wait()? {
             Some(st) => break st,
             None if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!("yt-dlp timed out");
+                bail!("{prog} timed out");
             }
-            None => std::thread::sleep(Duration::from_millis(50)),
+            None => std::thread::sleep(Duration::from_millis(25)),
         }
     };
 
@@ -1359,9 +1500,71 @@ fn run_yt_dlp_json(core: &EngineCore, my_gen: u64, extra_args: &[&str]) -> Resul
     let stderr = err_handle.join().unwrap_or_default();
     if !status.success() {
         let msg = String::from_utf8_lossy(&stderr);
-        bail!("yt-dlp exited {}: {}", status, msg.trim());
+        bail!("{prog} exited {}: {}", status, msg.trim());
     }
+    Ok(stdout)
+}
+
+fn run_yt_dlp_json_with_cancel<F>(args: &[String], timeout: Duration, cancelled: F) -> Result<Value>
+where
+    F: Fn() -> bool,
+{
+    let (prog, mut prefix) = resolve_yt_dlp_invocation();
+    let mut full_args = Vec::with_capacity(prefix.len() + args.len());
+    full_args.append(&mut prefix);
+    full_args.extend(args.iter().cloned());
+    let stdout = run_command_bounded(&prog, &full_args, timeout, cancelled)?;
     serde_json::from_slice(&stdout).context("parse yt-dlp JSON output")
+}
+
+pub(crate) fn build_yt_dlp_extract_args(
+    js_runtime: &str,
+    url: &str,
+    ipv4_only: bool,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if ipv4_only {
+        args.push("--force-ipv4".into());
+    }
+    args.extend(
+        [
+            "--js-runtimes",
+            js_runtime,
+            "--no-playlist",
+            "--no-warnings",
+            "-J",
+            "--",
+            url,
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    args
+}
+
+pub(crate) fn build_yt_dlp_search_args(
+    js_runtime: &str,
+    spec: &str,
+    ipv4_only: bool,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if ipv4_only {
+        args.push("--force-ipv4".into());
+    }
+    args.extend(
+        [
+            "--js-runtimes",
+            js_runtime,
+            "--flat-playlist",
+            "--no-warnings",
+            "-J",
+            "--",
+            spec,
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    args
 }
 
 fn extract_stream(
@@ -1370,21 +1573,12 @@ fn extract_stream(
     url: &str,
     quality: YoutubeQuality,
     is_bnep: bool,
+    ipv4_only: bool,
 ) -> Result<ExtractedMedia> {
     let js_runtime = resolve_js_runtime_arg();
-    let info = run_yt_dlp_json(
-        core,
-        my_gen,
-        &[
-            "--js-runtimes",
-            &js_runtime,
-            "--no-playlist",
-            "--no-warnings",
-            "-J",
-            "--",
-            url,
-        ],
-    )?;
+    let args = build_yt_dlp_extract_args(&js_runtime, url, ipv4_only);
+    let info =
+        run_yt_dlp_json_with_cancel(&args, YT_DLP_TIMEOUT, || !is_gen_current(core, my_gen))?;
     let stream = select_stream_format(&info, quality, is_bnep)?;
     let video_id = info
         .get("id")
@@ -1417,23 +1611,77 @@ fn extract_stream(
     })
 }
 
-fn perform_youtube_search(query: &str, limit: usize) -> Result<Vec<YoutubeItem>> {
-    let mut items = match innertube_search_curl(query, limit) {
-        Ok(list) if !list.is_empty() => list,
+pub(crate) fn build_innertube_curl_args(ipv4_only: bool) -> Vec<&'static str> {
+    let mut args = Vec::new();
+    if ipv4_only {
+        args.push("-4");
+    }
+    args.extend([
+        "-fsSL",
+        "--connect-timeout",
+        "8",
+        "--max-time",
+        "12",
+        "-H",
+        "Content-Type: application/json",
+        "-H",
+        "X-YouTube-Client-Name: 1",
+        "-H",
+        "X-YouTube-Client-Version: 2.20241120.00.00",
+        "-A",
+        USER_AGENT_WEB,
+        "-d",
+        "@-",
+        INNERTUBE_SEARCH_URL,
+    ]);
+    args
+}
+
+pub(crate) fn build_thumb_curl_args(url: &str, ipv4_only: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    if ipv4_only {
+        args.push("-4".into());
+    }
+    args.extend(
+        [
+            "-fsSL",
+            "--connect-timeout",
+            "3",
+            "--max-time",
+            "5",
+            "-A",
+            USER_AGENT_WEB,
+            url,
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    args
+}
+
+fn perform_youtube_search_with_cancel<F>(
+    query: &str,
+    limit: usize,
+    ipv4_only: bool,
+    cancelled: F,
+) -> Result<Vec<YoutubeItem>>
+where
+    F: Fn() -> bool,
+{
+    match innertube_search_curl(query, limit, ipv4_only) {
+        Ok(list) if !list.is_empty() => Ok(list),
         Ok(_) => {
             tracing::warn!("youtubei search returned 0 items, trying yt-dlp fallback");
-            ytdlp_search_fallback(query, limit)?
+            ytdlp_search_fallback(query, limit, ipv4_only, cancelled)
         }
         Err(e) => {
             tracing::warn!("youtubei search failed, trying yt-dlp fallback: {e:#}");
-            ytdlp_search_fallback(query, limit)?
+            ytdlp_search_fallback(query, limit, ipv4_only, cancelled)
         }
-    };
-    populate_thumbnails(&mut items);
-    Ok(items)
+    }
 }
 
-fn innertube_search_curl(query: &str, limit: usize) -> Result<Vec<YoutubeItem>> {
+fn innertube_search_curl(query: &str, limit: usize, ipv4_only: bool) -> Result<Vec<YoutubeItem>> {
     let payload = serde_json::json!({
         "context": {
             "client": {
@@ -1446,25 +1694,9 @@ fn innertube_search_curl(query: &str, limit: usize) -> Result<Vec<YoutubeItem>> 
         "query": query
     });
     let body = serde_json::to_vec(&payload)?;
+    let args = build_innertube_curl_args(ipv4_only);
     let mut child = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--connect-timeout",
-            "8",
-            "--max-time",
-            "12",
-            "-H",
-            "Content-Type: application/json",
-            "-H",
-            "X-YouTube-Client-Name: 1",
-            "-H",
-            "X-YouTube-Client-Version: 2.20241120.00.00",
-            "-A",
-            USER_AGENT_WEB,
-            "-d",
-            "@-",
-            INNERTUBE_SEARCH_URL,
-        ])
+        .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1481,74 +1713,100 @@ fn innertube_search_curl(query: &str, limit: usize) -> Result<Vec<YoutubeItem>> 
     parse_innertube_search(&out.stdout, limit)
 }
 
-fn ytdlp_search_fallback(query: &str, limit: usize) -> Result<Vec<YoutubeItem>> {
-    let (prog, mut prefix) = resolve_yt_dlp_invocation();
+fn ytdlp_search_fallback<F>(
+    query: &str,
+    limit: usize,
+    ipv4_only: bool,
+    cancelled: F,
+) -> Result<Vec<YoutubeItem>>
+where
+    F: Fn() -> bool,
+{
     let js_runtime = resolve_js_runtime_arg();
     let spec = format!("ytsearch{limit}:{query}");
-    let mut args = Vec::new();
-    args.append(&mut prefix);
-    args.extend(
-        [
-            "--js-runtimes",
-            &js_runtime,
-            "--flat-playlist",
-            "--no-warnings",
-            "-J",
-            "--",
-            &spec,
-        ]
-        .into_iter()
-        .map(String::from),
-    );
-    let out = Command::new(&prog)
-        .args(&args)
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("spawn {prog} search fallback"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!("yt-dlp search failed: {}", err.trim());
-    }
-    parse_ytdlp_search(&out.stdout, limit)
+    let args = build_yt_dlp_search_args(&js_runtime, &spec, ipv4_only);
+    let (prog, mut prefix) = resolve_yt_dlp_invocation();
+    let mut full_args = Vec::with_capacity(prefix.len() + args.len());
+    full_args.append(&mut prefix);
+    full_args.extend(args);
+    let stdout = run_command_bounded(&prog, &full_args, YT_DLP_TIMEOUT, cancelled)?;
+    parse_ytdlp_search(&stdout, limit)
 }
 
-fn populate_thumbnails(items: &mut [YoutubeItem]) {
-    std::thread::scope(|s| {
-        let handles: Vec<_> = items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| is_valid_video_id(&item.video_id))
-            .map(|(idx, item)| {
-                let vid = item.video_id.clone();
-                s.spawn(move || (idx, fetch_and_decode_thumb(&vid).ok()))
-            })
-            .collect();
-        for h in handles {
-            if let Ok((idx, Some(thumb))) = h.join() {
-                if let Some(item) = items.get_mut(idx) {
-                    item.thumb_rgb = Some(Arc::new(thumb));
+fn run_thumbnail_batches<F>(
+    core: &EngineCore,
+    my_search_gen: u64,
+    batch_size: usize,
+    targets: &[(usize, String)],
+    fetcher: F,
+) where
+    F: Fn(&str) -> Option<(u32, u32, Vec<u8>)> + Sync,
+{
+    if targets.is_empty() {
+        return;
+    }
+    let batch = batch_size.max(1);
+    let fetcher_ref = &fetcher;
+    for chunk in targets.chunks(batch) {
+        if core.stop.load(Ordering::Acquire)
+            || core.search_gen.load(Ordering::Acquire) != my_search_gen
+        {
+            break;
+        }
+        struct DecodedThumb<'a> {
+            idx: usize,
+            vid: &'a str,
+            thumb: Option<(u32, u32, Vec<u8>)>,
+        }
+        let decoded: Vec<DecodedThumb<'_>> = std::thread::scope(|s| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|(idx, vid)| {
+                    let idx = *idx;
+                    let vid_s = vid.as_str();
+                    s.spawn(move || DecodedThumb {
+                        idx,
+                        vid: vid_s,
+                        thumb: fetcher_ref(vid_s),
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        if core.stop.load(Ordering::Acquire)
+            || core.search_gen.load(Ordering::Acquire) != my_search_gen
+        {
+            break;
+        }
+        let mut st = core.state.lock().unwrap();
+        if core.search_gen.load(Ordering::Acquire) != my_search_gen {
+            break;
+        }
+        let mut any_updated = false;
+        for entry in decoded {
+            if let Some(thumb) = entry.thumb {
+                if let Some(item) = st.results.get_mut(entry.idx) {
+                    if item.video_id == entry.vid {
+                        item.thumb_rgb = Some(Arc::new(thumb));
+                        any_updated = true;
+                    }
                 }
             }
         }
-    });
+        if any_updated {
+            st.thumb_seq = st.thumb_seq.saturating_add(1);
+        }
+    }
 }
 
-fn fetch_and_decode_thumb(video_id: &str) -> Result<(u32, u32, Vec<u8>)> {
+fn fetch_and_decode_thumb(video_id: &str, ipv4_only: bool) -> Result<(u32, u32, Vec<u8>)> {
     if !is_valid_video_id(video_id) {
         bail!("invalid video_id for thumbnail");
     }
     let url = format!("https://i.ytimg.com/vi/{video_id}/mqdefault.jpg");
+    let args = build_thumb_curl_args(&url, ipv4_only);
     let out = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--connect-timeout",
-            "5",
-            "--max-time",
-            "8",
-            "-A",
-            USER_AGENT_WEB,
-            &url,
-        ])
+        .args(&args)
         .stdin(Stdio::null())
         .output()
         .context("curl thumbnail")?;
@@ -1694,26 +1952,46 @@ pub fn classify_net_route_with_v6(
         }
     }
 
-    for line in proc_net_ipv6_route.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 10 {
-            continue;
+    for iface in iter_default_v6_ifaces(proc_net_ipv6_route) {
+        if iface.starts_with("bnep") {
+            return (true, "BT Tethering", Some(iface.to_string()));
         }
-        let dest = cols[0];
-        let plen = cols[1];
-        let flags = u32::from_str_radix(cols[8], 16).unwrap_or(0);
-        let iface = cols[9];
-        if dest == "00000000000000000000000000000000" && plen == "00" && (flags & 1) != 0 {
-            if iface.starts_with("bnep") {
-                return (true, "BT Tethering", Some(iface.to_string()));
-            }
-            if iface == "wlan0" && wifi_mode_hotspot {
-                return (true, "Wi-Fi Hotspot", Some(iface.to_string()));
-            }
+        if iface == "wlan0" && wifi_mode_hotspot {
+            return (true, "Wi-Fi Hotspot", Some(iface.to_string()));
         }
     }
 
     (false, "Offline", None)
+}
+
+fn iter_default_v6_ifaces(proc_net_ipv6_route: &str) -> impl Iterator<Item = &str> {
+    proc_net_ipv6_route.lines().filter_map(|line| {
+        let mut cols = line.split_whitespace();
+        let dest = cols.next()?;
+        let plen = cols.next()?;
+        let flags_col = cols.nth(6)?;
+        let iface = cols.next()?;
+        let flags = u32::from_str_radix(flags_col, 16).unwrap_or(0);
+        (dest == "00000000000000000000000000000000"
+            && plen == "00"
+            && (flags & 1) != 0
+            && (flags & 0x200) == 0)
+            .then_some(iface)
+    })
+}
+
+pub fn has_bnep_v6_default_route(proc_net_ipv6_route: &str) -> bool {
+    iter_default_v6_ifaces(proc_net_ipv6_route).any(|iface| iface.starts_with("bnep"))
+}
+
+pub(crate) fn compute_ipv4_only_bnep(
+    online: bool,
+    route_dev: Option<&str>,
+    proc_net_ipv6_route: &str,
+) -> bool {
+    online
+        && route_dev.is_some_and(|d| d.starts_with("bnep"))
+        && !has_bnep_v6_default_route(proc_net_ipv6_route)
 }
 
 pub fn is_valid_video_id(id: &str) -> bool {
@@ -2256,6 +2534,15 @@ fn push_input_args(args: &mut Vec<String>, url: &str, headers: &[(String, String
 }
 
 pub fn build_ffmpeg_args(stream: &SelectedStream, sock_path: &Path, seek_ms: u64) -> Vec<String> {
+    build_ffmpeg_args_with_net(stream, sock_path, seek_ms, false)
+}
+
+pub fn build_ffmpeg_args_with_net(
+    stream: &SelectedStream,
+    sock_path: &Path,
+    seek_ms: u64,
+    is_bnep: bool,
+) -> Vec<String> {
     let mut args = vec![
         "-nostdin".into(),
         "-hide_banner".into(),
@@ -2285,6 +2572,11 @@ pub fn build_ffmpeg_args(stream: &SelectedStream, sock_path: &Path, seek_ms: u64
                 .map(String::from),
         );
     } else {
+        let (bv, maxrate, bufsize) = if is_bnep {
+            ("520k", "650k", "1000k")
+        } else {
+            ("1400k", "1600k", "3200k")
+        };
         args.extend(
             [
                 "-vf",
@@ -2306,19 +2598,20 @@ pub fn build_ffmpeg_args(stream: &SelectedStream, sock_path: &Path, seek_ms: u64
                 "-pix_fmt",
                 "yuv420p",
                 "-b:v",
-                "1400k",
+                bv,
                 "-maxrate",
-                "1600k",
+                maxrate,
                 "-bufsize",
-                "3200k",
-                "-an",
-                "-f",
-                "flv",
-                "pipe:1",
+                bufsize,
             ]
             .into_iter()
             .map(String::from),
         );
+        if is_bnep {
+            args.push("-threads".into());
+            args.push("2".into());
+        }
+        args.extend(["-an", "-f", "flv", "pipe:1"].into_iter().map(String::from));
     }
 
     args.extend(
@@ -3054,12 +3347,35 @@ bnep0\t00000000\t012BA8C0\t0003\t0\t0\t200\t00000000\t0\t0\t0
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    struct SharedLogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogBuf {
+        type Writer = SharedLogWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            SharedLogWriter(self.0.clone())
+        }
+    }
+
+    struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for SharedLogWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
-    fn offline_fast_fail_guard_sets_tethering_hint_without_spawning() {
+    fn offline_fast_fail_guard_sets_tethering_hint_and_logs_warn_without_spawning() {
         let offline = NetRouteInfo {
             online: false,
             net_source: "Offline".into(),
             route_dev: None,
+            ipv4_only_bnep: false,
         };
         assert_eq!(
             require_online_route(&offline),
@@ -3070,57 +3386,290 @@ bnep0\t00000000\t012BA8C0\t0003\t0\t0\t200\t00000000\t0\t0\t0
             online: true,
             net_source: "BT Tethering".into(),
             route_dev: Some("bnep0".into()),
+            ipv4_only_bnep: true,
         };
         assert_eq!(require_online_route(&online), Ok(()));
+
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(SharedLogBuf(logs.clone()))
+            .finish();
 
         let ring = VideoRing::new(8);
         let audio = AudioRing::new();
         let stop = Arc::new(AtomicBool::new(false));
         let handle = YoutubeHandle::spawn_youtube_engine(ring, audio, None, stop.clone());
 
-        // Search offline must fail fast cleanly without spawning curl/yt-dlp.
-        let t0 = Instant::now();
-        spawn_search_worker_with_net(
-            handle.core.clone(),
-            "  Lo-fi Thai  ".into(),
-            offline.clone(),
-        );
-        assert!(t0.elapsed() < Duration::from_millis(200));
-        let st = handle.status();
-        assert!(!st.searching);
-        assert_eq!(st.query, "Lo-fi Thai");
+        tracing::subscriber::with_default(sub, || {
+            // Search offline must fail fast cleanly without spawning curl/yt-dlp, logging warn!.
+            let t0 = Instant::now();
+            spawn_search_worker_with_net(
+                handle.core.clone(),
+                "  Lo-fi Thai  ".into(),
+                offline.clone(),
+            );
+            assert!(t0.elapsed() < Duration::from_millis(200));
+            let st = handle.status();
+            assert!(!st.searching);
+            assert_eq!(st.query, "Lo-fi Thai");
+            assert_eq!(
+                st.last_error.as_deref(),
+                Some("No internet — turn on Bluetooth Tethering on phone")
+            );
+
+            // Playback worker offline must fail fast, clean up state, and log warn!.
+            {
+                let mut st = handle.core.state.lock().unwrap();
+                st.active = true;
+                st.playing = true;
+                st.loading = true;
+                st.last_error = None;
+            }
+            let my_gen = handle.core.play_gen.load(Ordering::Acquire);
+            let t1 = Instant::now();
+            run_playback_worker_with_net(
+                handle.core.clone(),
+                my_gen,
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                0,
+                None,
+                offline,
+            );
+            assert!(t1.elapsed() < Duration::from_millis(200));
+            let st2 = handle.status();
+            assert!(!st2.active);
+            assert!(!st2.playing);
+            assert!(!st2.loading);
+            assert_eq!(
+                st2.last_error.as_deref(),
+                Some("No internet — turn on Bluetooth Tethering on phone")
+            );
+        });
+
+        let logged = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+        let warn_hits = logged
+            .matches("youtube aborted: board offline (no bnep0/wlan0 default route)")
+            .count();
         assert_eq!(
-            st.last_error.as_deref(),
-            Some("No internet — turn on Bluetooth Tethering on phone")
+            warn_hits, 2,
+            "expected warn! on search and playback: {logged}"
         );
 
-        // Playback worker offline must fail fast and clean up active/loading state.
+        stop.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn ipv4_only_bnep_route_detection_and_flag_selection() {
+        let link_local_only_v6 = "\
+fe800000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000000 00000000 00000001 bnep0\n";
+        assert!(compute_ipv4_only_bnep(
+            true,
+            Some("bnep0"),
+            link_local_only_v6
+        ));
+
+        let global_v6_bnep = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 000000c8 00000001 00000000 00030003 bnep0\n";
+        assert!(!compute_ipv4_only_bnep(true, Some("bnep0"), global_v6_bnep));
+        assert!(!compute_ipv4_only_bnep(
+            true,
+            Some("wlan0"),
+            link_local_only_v6
+        ));
+        assert!(!compute_ipv4_only_bnep(false, None, ""));
+
+        assert!(build_innertube_curl_args(true).contains(&"-4"));
+        assert!(!build_innertube_curl_args(false).contains(&"-4"));
+
+        let t_args_v4 = build_thumb_curl_args("https://i.ytimg.com/vi/abc/mqdefault.jpg", true);
+        assert!(t_args_v4.contains(&"-4".to_string()));
+        assert!(t_args_v4
+            .windows(2)
+            .any(|w| w == ["--connect-timeout", "3"]));
+        assert!(t_args_v4.windows(2).any(|w| w == ["--max-time", "5"]));
+        assert!(
+            !build_thumb_curl_args("https://i.ytimg.com/vi/abc/mqdefault.jpg", false)
+                .contains(&"-4".to_string())
+        );
+
+        assert!(
+            build_yt_dlp_extract_args("deno", "https://youtu.be/abc", true)
+                .contains(&"--force-ipv4".to_string())
+        );
+        assert!(
+            !build_yt_dlp_extract_args("deno", "https://youtu.be/abc", false)
+                .contains(&"--force-ipv4".to_string())
+        );
+        assert!(build_yt_dlp_search_args("deno", "ytsearch8:test", true)
+            .contains(&"--force-ipv4".to_string()));
+        assert!(!build_yt_dlp_search_args("deno", "ytsearch8:test", false)
+            .contains(&"--force-ipv4".to_string()));
+    }
+
+    #[test]
+    fn bnep_transcode_args_cap_bitrate_and_threads() {
+        let stream = SelectedStream {
+            video_url: "https://cdn.example/v.mp4".into(),
+            audio_url: Some("https://cdn.example/a.m4a".into()),
+            zero_copy: false,
+            width: 854,
+            height: 480,
+            codec_label: "480p x264".into(),
+            video_headers: Vec::new(),
+            audio_headers: Vec::new(),
+        };
+        let bnep_args =
+            build_ffmpeg_args_with_net(&stream, Path::new("/tmp/yt_bnep.sock"), 0, true);
+        assert!(bnep_args.windows(2).any(|w| w == ["-b:v", "520k"]));
+        assert!(bnep_args.windows(2).any(|w| w == ["-maxrate", "650k"]));
+        assert!(bnep_args.windows(2).any(|w| w == ["-bufsize", "1000k"]));
+        assert!(bnep_args.windows(2).any(|w| w == ["-threads", "2"]));
+
+        let wifi_args =
+            build_ffmpeg_args_with_net(&stream, Path::new("/tmp/yt_wifi.sock"), 0, false);
+        assert!(wifi_args.windows(2).any(|w| w == ["-b:v", "1400k"]));
+        assert!(wifi_args.windows(2).any(|w| w == ["-maxrate", "1600k"]));
+        assert!(wifi_args.windows(2).any(|w| w == ["-bufsize", "3200k"]));
+        assert!(!wifi_args.contains(&"-threads".to_string()));
+    }
+
+    #[test]
+    fn incremental_thumbnail_batches_bump_thumb_seq_and_cancel_on_new_search() {
+        let ring = VideoRing::new(8);
+        let audio = AudioRing::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = YoutubeHandle::spawn_youtube_engine(ring, audio, None, stop.clone());
+
+        let items: Vec<YoutubeItem> = (0..5)
+            .map(|i| YoutubeItem {
+                video_id: format!("vid_{i}"),
+                title: format!("Title {i}"),
+                channel: "Chan".into(),
+                duration_text: "1:00".into(),
+                thumb_rgb: None,
+            })
+            .collect();
+        let targets: Vec<(usize, String)> = items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| (i, it.video_id.clone()))
+            .collect();
+
+        handle.core.search_gen.store(1, Ordering::Release);
         {
             let mut st = handle.core.state.lock().unwrap();
-            st.active = true;
-            st.playing = true;
-            st.loading = true;
-            st.last_error = None;
+            st.results = items.clone();
+            st.thumb_seq = 1;
         }
-        let my_gen = handle.core.play_gen.load(Ordering::Acquire);
-        let t1 = Instant::now();
-        run_playback_worker_with_net(
-            handle.core.clone(),
-            my_gen,
-            "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
-            0,
-            None,
-            offline,
+
+        let seq_after_batches = Arc::new(Mutex::new(Vec::new()));
+        let core_ref = &handle.core;
+        let seen = &seq_after_batches;
+        run_thumbnail_batches(core_ref, 1, 2, &targets, |vid| {
+            // Capture thumb_seq visible before later batches mutate it.
+            let cur_seq = core_ref.state.lock().unwrap().thumb_seq;
+            seen.lock().unwrap().push((vid.to_string(), cur_seq));
+            Some((1, 1, vec![10, 20, 30]))
+        });
+
+        let st = handle.status();
+        // 5 targets in batches of 2 => 3 batches => thumb_seq bumped 1 -> 2 -> 3 -> 4
+        assert_eq!(st.thumb_seq, 4);
+        assert!(st.results.iter().all(|it| it.thumb_rgb.is_some()));
+        let seqs: Vec<u64> = seq_after_batches
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, s)| *s)
+            .collect();
+        assert!(seqs.contains(&1) && seqs.contains(&2) && seqs.contains(&3));
+
+        // Verify superseding search_gen stops remaining batches cleanly without bumping thumb_seq.
+        handle.core.search_gen.store(2, Ordering::Release);
+        {
+            let mut st = handle.core.state.lock().unwrap();
+            st.results = items;
+            st.thumb_seq = 10;
+        }
+        run_thumbnail_batches(&handle.core, 2, 2, &targets, |vid| {
+            if vid == "vid_0" {
+                handle.core.search_gen.store(3, Ordering::Release);
+            }
+            Some((1, 1, vec![99, 99, 99]))
+        });
+        let st_cancelled = handle.status();
+        assert_eq!(st_cancelled.thumb_seq, 10);
+        assert!(st_cancelled.results.iter().all(|it| it.thumb_rgb.is_none()));
+
+        stop.store(true, Ordering::Release);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_runner_kills_stalled_fallback_child() {
+        let t0 = Instant::now();
+        let err = run_command_bounded(
+            "sh",
+            &["-c".into(), "sleep 5".into()],
+            Duration::from_millis(80),
+            || false,
+        )
+        .unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(
+            format!("{err:#}").contains("timed out"),
+            "unexpected err: {err:#}"
         );
-        assert!(t1.elapsed() < Duration::from_millis(200));
-        let st2 = handle.status();
-        assert!(!st2.active);
-        assert!(!st2.playing);
-        assert!(!st2.loading);
-        assert_eq!(
-            st2.last_error.as_deref(),
-            Some("No internet — turn on Bluetooth Tethering on phone")
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "bounded fallback should abort promptly, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn pause_stop_and_seek_rel_clear_audio_ring() {
+        let ring = VideoRing::new(8);
+        let audio = AudioRing::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = YoutubeHandle::spawn_youtube_engine(ring, audio.clone(), None, stop.clone());
+
+        let sample_pcm = vec![0x12u8; 3840];
+        audio.push_media_48k_stereo_s16le(&sample_pcm);
+        assert!(audio.stats().media_frames_buffered > 0);
+        pause_playback(&handle.core);
+        assert_eq!(audio.stats().media_frames_buffered, 0);
+
+        audio.push_media_48k_stereo_s16le(&sample_pcm);
+        assert!(audio.stats().media_frames_buffered > 0);
+        handle.core.stop_all();
+        assert_eq!(audio.stats().media_frames_buffered, 0);
+
+        {
+            let mut pb = handle.core.playback.lock().unwrap();
+            *pb = Some(ActivePlayback {
+                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                extracted: None,
+                extracted_at: None,
+            });
+            let mut st = handle.core.state.lock().unwrap();
+            st.active = true;
+            st.playing = false;
+            st.duration_ms = 120_000;
+            st.position_ms = 10_000;
+        }
+        audio.push_media_48k_stereo_s16le(&sample_pcm);
+        assert!(audio.stats().media_frames_buffered > 0);
+        handle
+            .send_cmd(YoutubeCmd::SeekRel { delta_ms: 15_000 })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline && handle.status().position_ms != 25_000 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(handle.status().position_ms, 25_000);
+        assert_eq!(audio.stats().media_frames_buffered, 0);
 
         stop.store(true, Ordering::Release);
     }

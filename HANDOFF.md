@@ -7,7 +7,33 @@
 > - [`handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md`](./handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md) — Complete 53-boot matrix (`v0.3.2`–`v0.5.2`) & 8 hypotheses definitively refuted by hardware logs
 > - [`handoff/03-NEXT-ROOT-CAUSE-LEADS.md`](./handoff/03-NEXT-ROOT-CAUSE-LEADS.md) — Ranked next leads (ungated iAP2 `0x4E0E` `usbTransportIdentifier` matching `05ac:12a8` USB serial; isolated 5V power + `usbmon` on `bus 1`)
 
-## Active continuation: OPi-CP2AA v0.8.1 — Classic Car BT (`0x240420` / `HFP_HF` `0x111E` / `bredr`), Clean PAN Paging, `Deno` YouTube & Cold-Boot USB0 Speed Fix (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-20)
+## Active continuation: OPi-CP2AA v0.8.2 — `5 GHz ch 149` Default AA, MG->Main Home, Reliable `0x260420` BT PAN (`Retry BT Net`), `-1.8 s` Cold Boot & `-0.9 s` Wireless AA (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-20)
+
+- **Branches:** `main` (`v0.8.2`, pending final commit; prior `v0.8.1` `446937f`), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).
+- **Rust Docker Gate (`opi-cp2aa-cross:latest`):**
+  - `cargo fmt --all -- --check`: passed (`0` diffs); `cargo clippy --workspace --all-targets -- -D warnings`: passed (`0` warnings).
+  - **`cargo test --workspace`: `209 passed; 0 failed`** (`aa_sink` `30`, `bridge_core` `11`, `carplay_target` `119`, `cp2aa_daemon` lib `47` + bin `2`).
+  - `cargo test -p cp2aa-daemon hud::tests -- --nocapture`: **`9 passed; 0 failed`**, `0` OpenH264 warnings.
+  - `cargo metadata --locked`: `251` pkgs, `0` GPL/AGPL crates.
+- **ARM64 Release ELFs (`aarch64-unknown-linux-gnu.2.36`):**
+  - `dist/cp2aa-daemon` & `dist/cp2aa-daemon-v0.8.2` (`7,365,976` B): SHA-256 `67a342548911885e5b59a8248277ee77b423567c25d466b050c4873d362a72b1`
+  - `dist/cp2aa-ctl` & `dist/cp2aa-ctl-v0.8.2` (`707,768` B): SHA-256 `0ca85e728be1c752f1bb5876c5b0f7d00c0bc8210a5bfcce896b1dc9f0177a33`
+- **Armbian `v0.8.2` ROM (`opi-cp2aa-armbian:build-v0.3.0`, Armbian `6.12.58-current-sunxi64`, `3072 MiB`):**
+  - `dist/OPi-CP2AA-v0.8.2-orangepizero2.img.xz` (`595,046,556` B): SHA-256 `0f1a23ea35c5962b04b4fbc88b88cd16804bed3c48037a8278d00ba37f0ffe1f` (`sha256sum -c`: `OK`)
+  - **`/work/scripts/verify-rom.sh /tmp/verify082.img /work 0.8.2`: `PASS: image partitions, binaries, test profile, persistent-log startup, Wi-Fi/UAC1 modules and boot files`**
+    - Details: `fsck.fat`: `182 files, 33986/65398 clusters`; `e2fsck`: `35017/188416 files, 472126/752640 blocks`; rootfs `2.8G`, `1.7G` used `63%`, `1,070,555,136` B / `1021M` avail; `/boot` `128M` `defaults,ro`, `62M` avail, `uInitrd` `13,768,569` B, `cp2aa-mode.txt`=`carplay` `282` B.
+    - Image/QEMU checks: `cp2aa-daemon 0.8.2`, `deno 2.9.8`, `yt-dlp 2026.10.26`, `ffmpeg 5.1.9-0+deb12u1`, `Class = 0x260420` (`ControllerMode = bredr`, `cp2aa-bt-init` `class 4 32` + `hciconfig hci0 class 0x260420 piscan`, no `power off`), `cp2aa-wifi-band status` `{"band":"5g","channel":149,"ssid":"OPi-CP2AA"}`, `cp2aa-wifi-mode status` `{"mode":"ap","ssid":"OPi-CP2AA","ip":"","bnep_up":false,"bnep_ip":"","online":false,"route_dev":""}`, `20-eth0.network` `Name=end0 eth0`, `25-bnep.network` `MTUBytes=1440`, `10-cp2aa.conf` `FallbackDNS=1.1.1.1 8.8.8.8`, `hosts: files dns`, `NODE_ABSENT_OK`, AA certs `headunit.crt` (`1,159` B, `85b5043a09b1ba9464f745e6917bdbaa2bc582fe48cb727a7787c1a832a773e4`) & `headunit.key` (`1,675` B, `9e837a172a1eef5b05cda9df9d086753639648a17f76c2c939bcbd094aa972f2`).
+- **`v0.8.1` Live MG3 SD Forensics & Fixes (`dist/MG3-logs/20261120-sd-v081/` — [`FORENSIC_FACTS.md`](./dist/MG3-logs/20261120-sd-v081/FORENSIC_FACTS.md), [`ANALYSIS.md`](./dist/MG3-logs/20261120-sd-v081/ANALYSIS.md)):**
+  - Verified `v0.8.1` (`Boot 6f929cc1...`, `403.158 s`) achieved end-to-end Wireless AA `:5288` (`ControllerMode = bredr`, `Trusted=true`, `HFP_HF` `496 ms` SLC, `6.522 s` -> `live H.264`, `0` `Connection timed out (110)` errors, `24->16 kHz` Car Mic, `4×` Car-icon Exits <-> `4×` `[ ◀ Android Auto ]` returns, `4,200+` frames peak `26.24 fps` on `2.4G` ch `6`, `42,000+` audio RTP pkts, `0 ERROR`s, `0` USBMON faults), and implemented all `v0.8.2` root-cause & `P0–P3` fixes:
+    1. **MG Logo -> OPi Main Home & HUD Fixes (`carplay.rs`, `hud.rs`, `web.rs`, `index.html`):** Switched `take_exited_to_native()` to `open_home()` (`HudPage::Main`), gated `YoutubeView::Overlay` (`Now Playing`) cleanly on `yt_active || yt_loading` even with `yt_error.is_some()`, added `Retry BT Net` (`POST /api/bt/pan-retry`), cached `QrCode` rendering, gated idle standby H.264 re-encodes, expanded chip hitboxes, and preserved `yt_query` on online transition.
+    2. **`5 GHz (ch 149)` Default AP, Reliable `NAP` PAN & `-0.9 s` `:5288` Wakeup (`wlan0.conf`, `cp2aa-wifi-band`, `main.conf`, `cp2aa-bt-init`, `bt_wireless.rs`, `runner.rs`):** Moved default AP from `2.4 GHz` to `5 GHz ch 149` (isolating AA from single-antenna `UWE5622` `2.4 GHz` BT); updated `Class = 0x260420` without `power off` bounce; gated `NAP` on `!aa_handover_active` (`5s -> 10s -> 15s`, `bt_pan_last_error`, `bt_notify` `tokio::select!`, `25-bnep.network` `MTUBytes=1440`); replaced `800 ms` `NoPhone` sleep / `250 ms` TCP accept poll with `Condvar` + `50 ms` poll + `SO_RCVBUF`/`SO_KEEPALIVE`. *(Phone BT tip: enable both Bluetooth Tethering & "Allow internet access", and Forget + re-pair `OPi-CP2AA` if upgrading from `0x240420`.)*
+    3. **YouTube Auto-PAN, Non-Blocking Thumbnails & IPv4 `-4` (`youtube.rs`):** Auto-triggers BT PAN + `3.5 s` online wait (`warn!` on offline abort), returns text search before asynchronous `thumb_seq` thumbnail decoding, uses `-4` / `--force-ipv4` on IPv4-only `bnep*`, caps fallback `yt-dlp` at `30 s` and `bnep*` transcode at `520k`/`650k`, and clears `audio_ring` on pause/stop/seek.
+    4. **`-1.8 s` Cold-Boot USB0 Fix & OS/Net Hygiene (`role.rs`, `bringup.rs`, `cp2aa-data.service`, `20-eth0.network`, `10-cp2aa.conf`, `cp2aa-wifi-mode`, `cp2aa-selftest`):** `needs_host_recovery` triggers only on `1-1` or `a_*`/`host` mode (ignoring cold-boot `USB-HOST=1`); dropped `systemd-udev-settle` from `cp2aa-data.service`; matched `Name=end0 eth0`; set IPv4 `FallbackDNS=1.1.1.1 8.8.8.8`.
+- **Superseded Cleanup & Preserved Assets:** Cleaned superseded `dist/OPi-CP2AA-v0.8.1-orangepizero2.img.xz*`, `dist/cp2aa-daemon-v0.8.1`, `dist/cp2aa-ctl-v0.8.1`; preserved `v0.6.1`, `v0.7.0`, `v0.5.7`, `cp2aa-companion-v0.7.0.apk`, `dist/aa-cert/*`, `dist/MG3-logs/**`, and `E:`/`Harddisk1`.
+
+---
+
+## Previous continuation: OPi-CP2AA v0.8.1 — Classic Car BT (`0x240420` / `HFP_HF` `0x111E` / `bredr`), Clean PAN Paging, `Deno` YouTube & Cold-Boot USB0 Speed Fix (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-20)
 
 - **Branches:** `main` (`v0.8.1`, pending final commit), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).
 - **Rust Docker Gate (`opi-cp2aa-cross:latest`):**

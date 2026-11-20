@@ -12,7 +12,7 @@ if [ -z "$dev" ]; then
     echo "cp2aa-data-init: creating $LABEL on $disk"
     echo ',256M,L' | sfdisk --append --no-reread "$disk"
     partprobe "$disk" 2>/dev/null || partx -u "$disk" || true
-    udevadm settle
+    udevadm settle --timeout=3
     part=$(lsblk -lnpo NAME "$disk" | tail -n1)
     mkfs.ext4 -q -F -L "$LABEL" -O ^has_journal,^metadata_csum "$part" 2>/dev/null \
         || mkfs.ext4 -q -F -L "$LABEL" "$part"

@@ -1,6 +1,6 @@
 # Passive emergency fallback (developer laptop has no RJ45; kept for completeness)
 [Match]
-Name=eth0
+Name=end0 eth0
 
 [Network]
 Address=192.168.77.1/24

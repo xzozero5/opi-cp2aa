@@ -227,8 +227,13 @@ fn run(
         if aa.is_some_and(AaBridgeHandle::take_exited_to_native) {
             touch.clear_if_down();
             yt_wake_suppress_up = false;
+            if let Some(bridge) = aa {
+                if !bridge.status().bt_pan_connected {
+                    bridge.trigger_bt_pan_connect();
+                }
+            }
             if let Some((hud_h, _)) = hud {
-                hud_h.open_youtube();
+                hud_h.open_home();
                 hud_h.request_idr();
             }
         }

@@ -111,14 +111,14 @@ find_bnep_iface() {
 detect_route_dev() {
     rdev=""
     if [ -r "$PROC_ROUTE" ]; then
-        rdev=$(awk 'NR > 1 && $2 == "00000000" && $8 == "00000000" {
+        rdev=$(awk 'NR > 1 && $2 == "00000000" && $8 == "00000000" && $1 != "lo" && $1 != "usb0" && $1 != "br-dev" && $1 !~ /^enx/ && $1 !~ /^cpncm/ {
             m = $7 + 0
             if (!found || m < best_m) { best_m = m; best_dev = $1; found = 1 }
         } END { if (found) print best_dev }' "$PROC_ROUTE" 2>/dev/null || true)
     fi
     if [ -z "$rdev" ] && [ "${CP2AA_MOCK:-0}" != "1" ]; then
         rdev=$(ip -6 route show default 2>/dev/null \
-            | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1 || true)
+            | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { d = $(i + 1); if (d != "lo" && d != "usb0" && d != "br-dev" && d !~ /^enx/ && d !~ /^cpncm/) { print d; exit } } }' || true)
     fi
     printf '%s' "$rdev"
 }

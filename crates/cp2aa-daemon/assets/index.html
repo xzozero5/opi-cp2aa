@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>OPi-CP2AA v0.8.1</title>
+<title>OPi-CP2AA v0.8.2</title>
 <style>
   :root {
     color-scheme: dark;
@@ -60,7 +60,7 @@
 <body>
 <header>
   <h1>OPi-CP2AA</h1>
-  <span class="pill" id="ver">v0.8.1</span>
+  <span class="pill" id="ver">v0.8.2</span>
   <span class="pill" id="conn">connecting…</span>
   <span class="pill" id="phase">—</span>
   <span class="pill" id="aapill">aa: —</span>
@@ -94,10 +94,14 @@
       <button class="acc" onclick="dialAa()">Wi-Fi Dial AA</button>
     </div>
     <div class="row" style="margin-top:10px">
-      <span class="t" id="band_lbl">Wi-Fi Band: —</span>
-      <button id="btn_24g" onclick="setWifiBand('2.4g', 6)">2.4 GHz (ch 6)</button>
-      <button id="btn_5g_149" onclick="setWifiBand('5g', 149)">5 GHz (ch 149)</button>
+      <span class="t" id="band_lbl">Wi-Fi Band (Default 5 GHz ch 149): —</span>
+      <button id="btn_5g_149" onclick="setWifiBand('5g', 149)">5 GHz (ch 149 · Default)</button>
       <button id="btn_5g_36" onclick="setWifiBand('5g', 36)">5 GHz (ch 36)</button>
+      <button id="btn_24g" onclick="setWifiBand('2.4g', 6)">2.4 GHz (ch 6)</button>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <button class="acc" onclick="retryBtPan()">Retry Bluetooth Tethering</button>
+      <span class="t" id="bt_pan_hint">OPPO / ColorOS: enable both <b>Bluetooth Tethering</b> and <b>Allow internet access</b> on OPi-CP2AA</span>
     </div>
     <details style="margin-top:10px">
       <summary class="t" style="cursor:pointer">Internet Mode: BT PAN Tethering / Phone Hotspot Client</summary>
@@ -198,7 +202,7 @@
             <label><input id="cp_mic" type="checkbox"> Car Mic</label>
             <label><input id="cp_direct" type="checkbox"> Direct Dial</label>
           </div>
-          <div id="cp_profile_note" class="t mono" style="margin-top:10px;font-size:12px">v0.8.1 Auto-Step (schema 56, 4 profiles): P0 carlinkitFull (single-reset + NTB 12288/15224 + defer NCM post-auth + minimal quirks) · P1 singleReset+fastNcm · P2 stdReset+ncmDefer · P3 ntbIphoneOnly-control</div>
+          <div id="cp_profile_note" class="t mono" style="margin-top:10px;font-size:12px">v0.8.2 Auto-Step (schema 56, 4 profiles): P0 carlinkitFull (single-reset + NTB 12288/15224 + defer NCM post-auth + minimal quirks) · P1 singleReset+fastNcm · P2 stdReset+ncmDefer · P3 ntbIphoneOnly-control</div>
           <div class="row" style="margin-top:10px">
             <label>Invite wait ms <input id="cp_wait" type="number" style="width:72px"></label>
             <label>Power mA <input id="cp_pwr" type="number" style="width:72px"></label>
@@ -226,7 +230,7 @@ const fmtKeys = ["version","usb_mode","usb_role","phase","carplay_stage","carpla
 function fmtUp(s){ s = Math.max(0, Math.floor(s||0)); const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), sec=s%60; return (h?h+'h ':'')+m+'m '+sec+'s'; }
 function fmtMs(ms){ const s=Math.max(0,Math.floor((ms||0)/1000)), h=Math.floor(s/3600), m=Math.floor((s%3600)/60), sec=String(s%60).padStart(2,'0'); return h?`${h}:${String(m).padStart(2,'0')}:${sec}`:`${m}:${sec}`; }
 function renderWifiBand(wb){
-  const b = (wb && wb.band) ? String(wb.band) : '2.4g';
+  const b = (wb && wb.band) ? String(wb.band) : '5g';
   const ch = (wb && wb.channel) ? wb.channel : (b==='5g'?149:6);
   $('#bandpill').textContent = `wifi: ${b.toUpperCase()} ch ${ch}`;
   $('#band_lbl').textContent = `Wi-Fi Band: ${b.toUpperCase()} (ch ${ch})`;
@@ -292,7 +296,7 @@ function renderYoutube(y){
 async function refresh(){
   try{
     const t = await (await fetch('/api/status')).json();
-    $('#ver').textContent = 'v' + (t.version || '0.8.1');
+    $('#ver').textContent = 'v' + (t.version || '0.8.2');
     $('#phase').textContent = t.phase;
     $('#mode').textContent = t.usb_mode;
     const aa = t.aa || {};
@@ -305,7 +309,7 @@ async function refresh(){
     $('#k_aa').textContent = aa.phone_name ? `${aa.phone_name} (${aa.state})` : (aa.state || 'waiting');
     $('#k_temp').textContent = t.cpu_temp_c != null ? `${t.cpu_temp_c.toFixed(1)} °C` : 'n/a';
     const wb = t.wifi_band || {};
-    $('#k_wifi').textContent = `${(wb.band||'2.4g').toUpperCase()} ch${wb.channel||6} · ${t.wifi_clients ?? 0} cli · ${fmtUp(t.uptime_s)}`;
+    $('#k_wifi').textContent = `${(wb.band||'5g').toUpperCase()} ch${wb.channel||149} · ${t.wifi_clients ?? 0} cli · ${fmtUp(t.uptime_s)}`;
     const errBox = $('#cp_err_box');
     if (t.carplay_error) { errBox.style.display = 'block'; errBox.textContent = 'CarPlay notice: ' + t.carplay_error; }
     else { errBox.style.display = 'none'; }
@@ -316,6 +320,7 @@ async function refresh(){
       ['TLS Cert', aa.cert_installed ? 'installed ✓' : 'missing (!)' ],
       ['Transport', aa.transport || 'USB-A / Wireless :5288'],
       ['Bluetooth / PAN', `${aa.bt_connected_device || (aa.bt_ready ? 'ready' : 'off')} · ${aa.bt_pan_connected ? ('PAN ' + (aa.bt_pan_iface || 'bnep0')) : 'PAN down'}`],
+      ['BT PAN Error', aa.bt_pan_last_error || 'none'],
       ['Video / Audio / Mic', `${aa.frames_forwarded ?? 0} / ${aa.audio_chunks_forwarded ?? 0} / ${aa.mic_chunks_forwarded ?? 0}`],
       ['Last AA Error', aa.last_error || 'none']
     ].map(([k,v])=>`<dt>${k}</dt><dd>${escapeHtml(String(v??'—'))}</dd>`).join('');
@@ -363,7 +368,7 @@ async function loadAutoStep(){
     const a = await (await fetch('/api/carplay/autostep')).json();
     const state = a.locked ? 'LOCKED' : (a.in_flight ? 'in-flight' : 'idle');
     const list = (a.profiles || []).map(p => `P${p.index} ${p.name}`).join(' · ');
-    $('#cp_profile_note').textContent = `v${a.version || '0.8.1'} schema=${a.schema} · active P${a.profile} (${a.profile_name}) [${state}]` + (list ? ` · ${list}` : '');
+    $('#cp_profile_note').textContent = `v${a.version || '0.8.2'} schema=${a.schema} · active P${a.profile} (${a.profile_name}) [${state}]` + (list ? ` · ${list}` : '');
   }catch(e){}
 }
 async function saveCpCfg(restart, resetAuto){
@@ -475,6 +480,14 @@ function ytSearch(){
 function ytQuick(q){
   $('#yt_input').value = q;
   ytCmd({cmd:'search', query:q});
+}
+async function retryBtPan(){
+  msg('Requesting Bluetooth PAN Tethering connect…');
+  try{
+    const r=await fetch('/api/bt/pan-retry',{method:'POST'});
+    msg(await r.text());
+    setTimeout(refresh, 800);
+  }catch(e){ msg('bt pan retry error: '+e); }
 }
 async function usbReset(){ msg(await (await fetch('/api/usb/reset',{method:'POST'})).text()); }
 async function exportSd(){ msg('Exporting logs… Keep power connected.'); msg(await (await fetch('/api/logs/export-sd',{method:'POST'})).text()); }

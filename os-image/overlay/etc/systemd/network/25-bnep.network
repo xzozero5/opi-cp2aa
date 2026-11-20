@@ -15,4 +15,5 @@ UseDNS=yes
 RouteMetric=200
 
 [Link]
+MTUBytes=1440
 RequiredForOnline=no

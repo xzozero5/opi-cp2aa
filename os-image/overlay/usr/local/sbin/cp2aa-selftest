@@ -18,6 +18,16 @@ echo "## mode (runtime / file)"; cat /run/cp2aa/usb-mode 2>/dev/null; sed -e 's/
 
 echo; echo "## net links"; ip -br link 2>/dev/null
 echo;  echo "## net addrs"; ip -br addr 2>/dev/null
+echo;  echo "## ip route"; ip route show 2>/dev/null; ip -6 route show default 2>/dev/null
+echo;  echo "## resolv.conf & resolved"; ls -la /etc/resolv.conf 2>/dev/null; cat /etc/resolv.conf 2>/dev/null; resolvectl status 2>/dev/null
+echo;  echo "## bnep / bluetooth PAN"
+for d in /sys/class/net/bnep*; do
+    [ -e "$d" ] || continue
+    b=$(basename "$d")
+    echo "$b: operstate=$(cat "$d/operstate" 2>/dev/null) carrier=$(cat "$d/carrier" 2>/dev/null) mtu=$(cat "$d/mtu" 2>/dev/null)"
+    ip addr show dev "$b" 2>/dev/null
+done
+btmgmt --index 0 info 2>/dev/null
 echo;  echo "## /sys/class/net"; ls -l /sys/class/net/ 2>/dev/null
 
 echo; echo "## rfkill"; rfkill list 2>/dev/null
@@ -33,7 +43,7 @@ echo; echo "## dmesg: wifi / sdio / firmware / regulatory"
 dmesg 2>/dev/null | grep -iE 'uwe5622|sprd|unisoc|wlan|wcn|cfg80211|regulatory|firmware|sdio|mmc[0-9]|nl80211' | tail -n 150
 
 echo; echo "## systemctl --failed"; systemctl --failed --no-pager 2>/dev/null
-for u in cp2aa-data cp2aa-wifi-ap hostapd@wlan0 dnsmasq-cp2aa@wlan0 cp2aa-usb-mode cp2aa-daemon systemd-networkd; do
+for u in cp2aa-data cp2aa-wifi-ap hostapd@wlan0 dnsmasq-cp2aa@wlan0 cp2aa-usb-mode cp2aa-daemon systemd-networkd systemd-resolved bluetooth cp2aa-bt-init; do
     echo; echo "## status: $u"; systemctl status "$u" --no-pager -l -n 25 2>/dev/null
 done
 

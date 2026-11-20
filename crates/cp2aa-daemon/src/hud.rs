@@ -77,12 +77,14 @@ pub enum HitTarget {
     DiagSaveSnapshot,
     DiagDone,
     DiagToggleWifiBand,
+    DiagRetryBtPan,
     DiagUpdateYoutube,
     AaReturnBubble,
     YtBackHome,
     YtSearchBar,
     YtOpenPlayer,
     YtQuality,
+    YtRetryNet,
     YtChip(u8),
     YtCard(u8),
     YtPrevPage,
@@ -115,6 +117,7 @@ pub enum HudAction {
     RestartBridge,
     ToggleWifiBand,
     UpdateYoutubeEngine,
+    RetryBtPan,
     ReturnToAndroidAuto,
     YoutubeSearch(String),
     YoutubePlayIndex(usize),
@@ -192,13 +195,19 @@ const RECT_DIAG_DONE: Rect = Rect {
 const RECT_DIAG_WIFI_BAND: Rect = Rect {
     x: 284,
     y: 394,
-    w: 286,
+    w: 184,
+    h: 36,
+};
+const RECT_DIAG_RETRY_PAN: Rect = Rect {
+    x: 476,
+    y: 394,
+    w: 148,
     h: 36,
 };
 const RECT_DIAG_UPDATE_YT: Rect = Rect {
-    x: 582,
+    x: 632,
     y: 394,
-    w: 198,
+    w: 148,
     h: 36,
 };
 const RECT_AA_RETURN_BUBBLE: Rect = Rect {
@@ -233,6 +242,12 @@ const RECT_YT_QUALITY: Rect = Rect {
     w: 146,
     h: 38,
 };
+const RECT_YT_RETRY_NET: Rect = Rect {
+    x: 290,
+    y: 314,
+    w: 220,
+    h: 44,
+};
 const YT_CHIPS: [(&str, &str); 4] = [
     ("Trending", "Trending Thailand"),
     ("เพลงไทย", "เพลงไทยฮิต"),
@@ -242,27 +257,27 @@ const YT_CHIPS: [(&str, &str); 4] = [
 const RECT_YT_CHIPS: [Rect; 4] = [
     Rect {
         x: 20,
-        y: 102,
+        y: 98,
         w: 182,
-        h: 32,
+        h: 42,
     },
     Rect {
         x: 212,
-        y: 102,
+        y: 98,
         w: 182,
-        h: 32,
+        h: 42,
     },
     Rect {
         x: 404,
-        y: 102,
+        y: 98,
         w: 182,
-        h: 32,
+        h: 42,
     },
     Rect {
         x: 596,
-        y: 102,
+        y: 98,
         w: 184,
-        h: 32,
+        h: 42,
     },
 ];
 const RECT_YT_CARDS: [Rect; 4] = [
@@ -422,6 +437,7 @@ pub struct HudSnapshot {
     pub bt_connected: bool,
     pub bt_pan_connected: bool,
     pub bt_pan_iface: Option<String>,
+    pub bt_pan_last_error: Option<String>,
     pub dhcp_client_ip: Option<String>,
     pub aa_cert_installed: bool,
     pub aa_state: String,
@@ -430,6 +446,7 @@ pub struct HudSnapshot {
     pub aa_native_paused: bool,
     pub carplay_stage: String,
     pub phase: String,
+    pub raw_phase: crate::state::SessionPhase,
     pub usb_role: String,
     pub usb_mode: String,
     pub cpu_temp_c: Option<f32>,
@@ -459,6 +476,7 @@ pub struct HudSnapshot {
     pub yt_update_status: Option<String>,
     pub yt_query: String,
     pub yt_results: Vec<YoutubeItem>,
+    pub yt_thumb_seq: u64,
     pub yt_error: Option<String>,
 }
 
@@ -475,6 +493,7 @@ impl Default for HudSnapshot {
             bt_connected: false,
             bt_pan_connected: false,
             bt_pan_iface: None,
+            bt_pan_last_error: None,
             dhcp_client_ip: None,
             aa_cert_installed: true,
             aa_state: "waiting_for_phone".into(),
@@ -483,6 +502,7 @@ impl Default for HudSnapshot {
             aa_native_paused: false,
             carplay_stage: "idle".into(),
             phase: "test_pattern".into(),
+            raw_phase: crate::state::SessionPhase::Idle,
             usb_role: "host".into(),
             usb_mode: "carplay".into(),
             cpu_temp_c: None,
@@ -512,6 +532,7 @@ impl Default for HudSnapshot {
             yt_update_status: None,
             yt_query: String::new(),
             yt_results: Vec::new(),
+            yt_thumb_seq: 0,
             yt_error: None,
         }
     }
@@ -530,6 +551,8 @@ pub struct HudUiState {
     pub overlay_until: Option<Instant>,
     pub yt_initial_search_done: bool,
     pub yt_hold_pending: bool,
+    pub yt_active_or_loading: bool,
+    pub show_yt_retry_net: bool,
     pub aa_session_connected: bool,
     pub yt_total_results: usize,
     pub pressed: Option<HitTarget>,
@@ -549,6 +572,8 @@ impl Default for HudUiState {
             overlay_until: None,
             yt_initial_search_done: false,
             yt_hold_pending: false,
+            yt_active_or_loading: false,
+            show_yt_retry_net: false,
             aa_session_connected: false,
             yt_total_results: 0,
             pressed: None,
@@ -636,6 +661,8 @@ impl HudUiState {
                     Some(HitTarget::DiagDone)
                 } else if RECT_DIAG_WIFI_BAND.contains(px, py) {
                     Some(HitTarget::DiagToggleWifiBand)
+                } else if RECT_DIAG_RETRY_PAN.contains(px, py) {
+                    Some(HitTarget::DiagRetryBtPan)
                 } else if RECT_DIAG_UPDATE_YT.contains(px, py) {
                     Some(HitTarget::DiagUpdateYoutube)
                 } else {
@@ -650,7 +677,7 @@ impl HudUiState {
                     if RECT_YT_SEARCH_BAR.contains(px, py) {
                         return Some(HitTarget::YtSearchBar);
                     }
-                    if RECT_YT_OPEN_PLAYER.contains(px, py) {
+                    if self.yt_active_or_loading && RECT_YT_OPEN_PLAYER.contains(px, py) {
                         return Some(HitTarget::YtOpenPlayer);
                     }
                     if RECT_YT_QUALITY.contains(px, py) {
@@ -660,6 +687,9 @@ impl HudUiState {
                         if rect.contains(px, py) {
                             return Some(HitTarget::YtChip(idx as u8));
                         }
+                    }
+                    if self.show_yt_retry_net && RECT_YT_RETRY_NET.contains(px, py) {
+                        return Some(HitTarget::YtRetryNet);
                     }
                     let page_start = self.yt_page.saturating_mul(YT_PAGE_SIZE);
                     for (slot, rect) in RECT_YT_CARDS.iter().enumerate() {
@@ -790,6 +820,9 @@ impl HudUiState {
                 (true, Some(HudAction::CloseDiagnostics))
             }
             HitTarget::DiagToggleWifiBand => (true, Some(HudAction::ToggleWifiBand)),
+            HitTarget::DiagRetryBtPan | HitTarget::YtRetryNet => {
+                (true, Some(HudAction::RetryBtPan))
+            }
             HitTarget::DiagUpdateYoutube => (true, Some(HudAction::UpdateYoutubeEngine)),
             HitTarget::AaReturnBubble => {
                 self.page = HudPage::Main;
@@ -863,11 +896,12 @@ impl HudUiState {
             }
             HitTarget::KbGo => {
                 let q = self.yt_query_input.trim().to_string();
-                self.youtube_view = YoutubeView::Browse;
-                self.yt_page = 0;
                 if q.is_empty() {
+                    self.set_feedback("Enter a search term first", now);
                     (true, None)
                 } else {
+                    self.youtube_view = YoutubeView::Browse;
+                    self.yt_page = 0;
                     (true, Some(HudAction::YoutubeSearch(q)))
                 }
             }
@@ -1074,8 +1108,33 @@ impl HudFonts {
     }
 }
 
+struct QrCache {
+    mode: QrMode,
+    payload: String,
+    modules: usize,
+    dark: Vec<bool>,
+}
+
+fn build_qr_cache(mode: QrMode, payload: &str) -> Option<QrCache> {
+    let code = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M).ok()?;
+    let modules = code.width();
+    let mut dark = Vec::with_capacity(modules * modules);
+    for my in 0..modules {
+        for mx in 0..modules {
+            dark.push(code[(mx, my)] == qrcode::Color::Dark);
+        }
+    }
+    Some(QrCache {
+        mode,
+        payload: payload.to_string(),
+        modules,
+        dark,
+    })
+}
+
 pub struct HudRenderer {
     fonts: HudFonts,
+    cached_qr: Option<QrCache>,
     pub rgb: Vec<u8>,
 }
 
@@ -1096,6 +1155,7 @@ impl HudRenderer {
                 thai_regular,
                 thai_bold,
             },
+            cached_qr: None,
             rgb: vec![0u8; HUD_W * HUD_H * 3],
         })
     }
@@ -1107,9 +1167,28 @@ impl HudRenderer {
             &DAY_PALETTE
         };
 
+        let show_qr = matches!(ui.page, HudPage::Main | HudPage::Diagnostics);
+        if show_qr {
+            let qr_payload = match ui.qr_mode {
+                QrMode::Wifi => format_wifi_qr(&snap.ssid, &snap.password),
+                QrMode::WebUi => snap.webui_url.clone(),
+            };
+            let hit = self
+                .cached_qr
+                .as_ref()
+                .is_some_and(|c| c.mode == ui.qr_mode && c.payload == qr_payload);
+            if !hit {
+                self.cached_qr = build_qr_cache(ui.qr_mode, &qr_payload);
+            }
+        }
+
         let fonts = &self.fonts;
         let regular = fonts.regular();
         let bold = fonts.bold();
+        let qr_slice = self
+            .cached_qr
+            .as_ref()
+            .map(|c| (c.modules, c.dark.as_slice()));
         let mut canvas = Canvas::new(&mut self.rgb, HUD_W, HUD_H, pal.bg);
 
         // 1. Top header bar
@@ -1178,7 +1257,7 @@ impl HudRenderer {
         // 2. Main content page
         match ui.page {
             HudPage::Main | HudPage::Diagnostics => {
-                draw_left_qr_card(fonts, &mut canvas, snap, ui, pal);
+                draw_left_qr_card(fonts, &mut canvas, snap, ui, qr_slice, pal);
                 if ui.page == HudPage::Main {
                     draw_main_cards(fonts, &mut canvas, snap, ui, pal, now);
                 } else {
@@ -1224,6 +1303,7 @@ fn draw_left_qr_card(
     canvas: &mut Canvas<'_>,
     snap: &HudSnapshot,
     ui: &HudUiState,
+    qr_cached: Option<(usize, &[bool])>,
     pal: &Palette,
 ) {
     let regular = fonts.regular();
@@ -1281,11 +1361,15 @@ fn draw_left_qr_card(
         }
     }
 
-    let qr_payload = match ui.qr_mode {
-        QrMode::Wifi => format_wifi_qr(&snap.ssid, &snap.password),
-        QrMode::WebUi => snap.webui_url.clone(),
-    };
-    canvas.draw_qr_box(46, 124, 196, &qr_payload);
+    if let Some((modules, dark)) = qr_cached {
+        canvas.draw_qr_modules(46, 124, 196, modules, dark);
+    } else {
+        let qr_payload = match ui.qr_mode {
+            QrMode::Wifi => format_wifi_qr(&snap.ssid, &snap.password),
+            QrMode::WebUi => snap.webui_url.clone(),
+        };
+        canvas.draw_qr_box(46, 124, 196, &qr_payload);
+    }
 
     match ui.qr_mode {
         QrMode::Wifi => {
@@ -1671,17 +1755,35 @@ fn draw_diagnostics_page(
         band_border,
     );
     let band_label = if snap.wifi_band.eq_ignore_ascii_case("5g") {
-        format!("Wi-Fi: 5G (ch {})  ->  2.4G", snap.wifi_channel)
+        format!("Wi-Fi: 5G ch{} -> 2.4G", snap.wifi_channel)
     } else {
-        format!("Wi-Fi: 2.4G (ch {})  ->  5G", snap.wifi_channel)
+        format!("Wi-Fi: 2.4G ch{} -> 5G", snap.wifi_channel)
     };
     canvas.draw_text_centered(
         bold,
-        13.0,
+        12.5,
         RECT_DIAG_WIFI_BAND.x + RECT_DIAG_WIFI_BAND.w / 2,
         RECT_DIAG_WIFI_BAND.y + 23,
         pal.text_primary,
         &band_label,
+    );
+
+    // Bottom Center: Retry BT Net
+    draw_button_rect(
+        canvas,
+        bold,
+        RECT_DIAG_RETRY_PAN,
+        BtnStyle {
+            pressed: ui.pressed == Some(HitTarget::DiagRetryBtPan),
+            primary: false,
+        },
+        pal,
+        if snap.bt_pan_connected {
+            "BT PAN OK"
+        } else {
+            "Retry BT Net"
+        },
+        12.5,
     );
 
     // Bottom Right: Update YouTube (yt-dlp)
@@ -1712,13 +1814,13 @@ fn draw_diagnostics_page(
         },
     );
     let upd_label = if snap.yt_updating {
-        "Updating yt-dlp..."
+        "Updating..."
     } else {
         "Update YouTube"
     };
     canvas.draw_text_centered(
         bold,
-        13.0,
+        12.5,
         RECT_DIAG_UPDATE_YT.x + RECT_DIAG_UPDATE_YT.w / 2,
         RECT_DIAG_UPDATE_YT.y + 23,
         pal.text_primary,
@@ -1854,22 +1956,20 @@ fn draw_youtube_browse(
         &truncate_chars(&search_txt, 34),
     );
 
-    draw_button_rect(
-        canvas,
-        bold,
-        RECT_YT_OPEN_PLAYER,
-        BtnStyle {
-            pressed: ui.pressed == Some(HitTarget::YtOpenPlayer),
-            primary: snap.yt_active,
-        },
-        pal,
-        if snap.yt_active {
-            "> Now Playing"
-        } else {
-            "> Player"
-        },
-        13.5,
-    );
+    if snap.yt_active || snap.yt_loading {
+        draw_button_rect(
+            canvas,
+            bold,
+            RECT_YT_OPEN_PLAYER,
+            BtnStyle {
+                pressed: ui.pressed == Some(HitTarget::YtOpenPlayer),
+                primary: true,
+            },
+            pal,
+            "> Now Playing",
+            13.5,
+        );
+    }
     draw_button_rect(
         canvas,
         bold,
@@ -1924,23 +2024,51 @@ fn draw_youtube_browse(
         canvas.fill_rounded_rect(20, 144, 760, 278, 14.0, pal.card_bg);
         canvas.stroke_rounded_rect(20, 144, 760, 278, 14.0, 1.2, pal.card_border);
         let headline = if !snap.yt_online {
-            "Offline — Enable BT Tethering on phone or Hotspot in Web UI"
+            "Offline — Turn on Bluetooth Tethering on phone"
         } else {
             "Tap a category chip or Search to load videos"
         };
-        canvas.draw_text_centered(bold, 16.5, 400, 260, pal.text_primary, headline);
-        let sub = snap
-            .yt_error
-            .as_deref()
-            .unwrap_or("Remote control & Thai typing also at http://192.168.50.1/");
+        canvas.draw_text_centered(bold, 16.5, 400, 238, pal.text_primary, headline);
+        let fallback_hint = if !snap.yt_online {
+            "OPPO/ColorOS: enable Bluetooth Tethering + Allow internet access"
+        } else {
+            "Remote control & Thai typing also at http://192.168.50.1/"
+        };
+        let sub_owned: String;
+        let sub = if let Some(ref err) = snap.yt_error {
+            err.as_str()
+        } else if !snap.yt_online {
+            if let Some(ref pan_err) = snap.bt_pan_last_error {
+                sub_owned = format!("BT PAN: {pan_err}");
+                &sub_owned
+            } else {
+                fallback_hint
+            }
+        } else {
+            fallback_hint
+        };
         canvas.draw_text_centered(
             regular,
             13.5,
             400,
-            294,
+            274,
             pal.text_muted,
             &truncate_chars(sub, 68),
         );
+        if !snap.yt_online {
+            draw_button_rect(
+                canvas,
+                bold,
+                RECT_YT_RETRY_NET,
+                BtnStyle {
+                    pressed: ui.pressed == Some(HitTarget::YtRetryNet),
+                    primary: true,
+                },
+                pal,
+                "Retry BT Net",
+                14.5,
+            );
+        }
     } else {
         for (slot, rect) in RECT_YT_CARDS.iter().enumerate() {
             let Some(item) = snap.yt_results.get(page_start + slot) else {
@@ -2909,30 +3037,37 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn draw_qr_box(&mut self, x: i32, y: i32, box_px: i32, payload: &str) {
+    fn draw_qr_modules(&mut self, x: i32, y: i32, box_px: i32, modules: usize, dark: &[bool]) {
         self.fill_rounded_rect(x, y, box_px, box_px, 10.0, [255, 255, 255]);
-        let Ok(code) = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M) else {
+        if modules == 0 || dark.len() < modules * modules {
             return;
-        };
-        let modules = code.width() as i32;
+        }
         let quiet = 3;
-        let total = modules + quiet * 2;
+        let total = modules as i32 + quiet * 2;
         let mod_px = (box_px / total).max(1);
         let used_px = total * mod_px;
         let ox = x + (box_px - used_px) / 2;
         let oy = y + (box_px - used_px) / 2;
         for my in 0..modules {
             for mx in 0..modules {
-                if code[(mx as usize, my as usize)] == qrcode::Color::Dark {
+                if dark[my * modules + mx] {
                     self.fill_rect(
-                        ox + (mx + quiet) * mod_px,
-                        oy + (my + quiet) * mod_px,
+                        ox + (mx as i32 + quiet) * mod_px,
+                        oy + (my as i32 + quiet) * mod_px,
                         mod_px,
                         mod_px,
                         [0, 0, 0],
                     );
                 }
             }
+        }
+    }
+
+    fn draw_qr_box(&mut self, x: i32, y: i32, box_px: i32, payload: &str) {
+        if let Some(cache) = build_qr_cache(QrMode::Wifi, payload) {
+            self.draw_qr_modules(x, y, box_px, cache.modules, &cache.dark);
+        } else {
+            self.fill_rounded_rect(x, y, box_px, box_px, 10.0, [255, 255, 255]);
         }
     }
 
@@ -3162,6 +3297,21 @@ impl HudHandle {
         action
     }
 
+    pub fn open_home(&self) {
+        let (m, cv) = &*self.state;
+        {
+            let mut ui = m.lock().unwrap();
+            ui.page = HudPage::Main;
+            ui.youtube_view = YoutubeView::Browse;
+            ui.overlay_until = None;
+            ui.yt_hold_pending = true;
+            ui.restart_armed_until = None;
+            ui.pressed = None;
+        }
+        self.render_dirty.store(true, Ordering::Relaxed);
+        cv.notify_all();
+    }
+
     pub fn open_youtube(&self) {
         let (m, cv) = &*self.state;
         {
@@ -3212,6 +3362,14 @@ impl HudHandle {
             }
             HudAction::OpenYoutube => {
                 let mut should_search = false;
+                let yt_online = deps.youtube.as_ref().is_some_and(|yt| yt.status().online);
+                if !yt_online {
+                    if let Some(ref bridge) = deps.aa {
+                        if !bridge.status().bt_pan_connected {
+                            bridge.trigger_bt_pan_connect();
+                        }
+                    }
+                }
                 if let Some(ref yt) = deps.youtube {
                     if yt.is_active() {
                         yt.hold_overlay();
@@ -3230,6 +3388,14 @@ impl HudHandle {
                             query: YT_INITIAL_QUERY.to_string(),
                         });
                     }
+                }
+            }
+            HudAction::RetryBtPan => {
+                if let Some(ref bridge) = deps.aa {
+                    bridge.trigger_bt_pan_connect();
+                    self.set_feedback("Connecting Bluetooth Tethering...");
+                } else {
+                    self.set_feedback("Bluetooth bridge unavailable");
                 }
             }
             HudAction::CycleDisplayPreset => {
@@ -3449,6 +3615,7 @@ struct HudRenderSig {
     bt_connected: bool,
     bt_pan_connected: bool,
     bt_pan_iface: Option<String>,
+    bt_pan_last_error: Option<String>,
     dhcp_client_ip: Option<String>,
     aa_cert_installed: bool,
     aa_state: String,
@@ -3484,6 +3651,7 @@ struct HudRenderSig {
     yt_error: Option<String>,
     yt_pos_s: Option<u64>,
     yt_ov_secs: Option<u64>,
+    yt_thumb_seq: u64,
     yt_results_sig: Vec<(String, bool)>,
     pressed: Option<HitTarget>,
     restart_secs: Option<u64>,
@@ -3532,6 +3700,7 @@ impl HudRenderSig {
             bt_connected: snap.bt_connected,
             bt_pan_connected: snap.bt_pan_connected,
             bt_pan_iface: snap.bt_pan_iface.clone(),
+            bt_pan_last_error: snap.bt_pan_last_error.clone(),
             dhcp_client_ip: snap.dhcp_client_ip.clone(),
             aa_cert_installed: snap.aa_cert_installed,
             aa_state: snap.aa_state.clone(),
@@ -3571,6 +3740,7 @@ impl HudRenderSig {
             yt_error: snap.yt_error.clone(),
             yt_pos_s: on_ov.then_some(snap.yt_position_ms / 1000),
             yt_ov_secs: on_ov.then(|| ui.overlay_countdown_secs(now)).flatten(),
+            yt_thumb_seq: if on_yt { snap.yt_thumb_seq } else { 0 },
             yt_results_sig,
             pressed: ui.pressed,
             restart_secs: ui.restart_countdown_secs(now),
@@ -3589,6 +3759,69 @@ pub struct HudActionDeps {
     pub aa_cfg: Arc<StdMutex<AaConfig>>,
     pub youtube: Option<YoutubeHandle>,
     pub control: mpsc::Sender<ControlCmd>,
+}
+
+fn hud_should_encode_frame(
+    phase: crate::state::SessionPhase,
+    initial_idr_pushed: bool,
+    ui_dirty: bool,
+    idr_requested: bool,
+) -> bool {
+    matches!(
+        phase,
+        crate::state::SessionPhase::CarPlayActive | crate::state::SessionPhase::Youtube
+    ) || !initial_idr_pushed
+        || ui_dirty
+        || idr_requested
+}
+
+fn hud_browse_auto_search(
+    ui: &mut HudUiState,
+    snap: &HudSnapshot,
+    prev_yt_online: bool,
+) -> Option<String> {
+    if ui.page != HudPage::Youtube
+        || ui.youtube_view != YoutubeView::Browse
+        || !snap.yt_online
+        || snap.yt_searching
+        || !snap.yt_results.is_empty()
+    {
+        return None;
+    }
+    let just_came_online = !prev_yt_online;
+    if just_came_online && !snap.yt_query.trim().is_empty() {
+        ui.yt_initial_search_done = true;
+        return Some(snap.yt_query.clone());
+    }
+    if !ui.yt_initial_search_done {
+        ui.yt_initial_search_done = true;
+        let q = if snap.yt_query.trim().is_empty() {
+            YT_INITIAL_QUERY.to_string()
+        } else {
+            snap.yt_query.clone()
+        };
+        return Some(q);
+    }
+    None
+}
+
+fn hud_process_overlay_exit(ui: &mut HudUiState, snap: &HudSnapshot, now: Instant) -> bool {
+    if ui.page != HudPage::Youtube || ui.youtube_view != YoutubeView::Overlay {
+        return false;
+    }
+    if !snap.yt_active && !snap.yt_loading {
+        ui.youtube_view = YoutubeView::Browse;
+        ui.overlay_until = None;
+        if let Some(ref err) = snap.yt_error {
+            ui.set_feedback(err.clone(), now);
+        }
+        return false;
+    }
+    if snap.yt_loading && snap.yt_active {
+        ui.overlay_until = Some(now + YT_OVERLAY_DURATION);
+        return false;
+    }
+    snap.yt_active && snap.yt_playing && !snap.yt_loading && ui.take_expired_overlay(now)
 }
 
 pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) -> HudHandle {
@@ -3624,6 +3857,8 @@ pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) ->
             let mut last_sig: Option<HudRenderSig> = None;
             let mut last_pts = 0u64;
             let mut was_paused = false;
+            let mut initial_idr_pushed = false;
+            let mut prev_yt_online = false;
 
             tracing::info!(
                 w = HUD_W,
@@ -3660,8 +3895,8 @@ pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) ->
                 let snap = collect_snapshot(&deps, hostapd_path);
                 let mut ui_interactive = now < active_until;
                 let mut trigger_hold_overlay = false;
-                let mut trigger_initial_search = false;
-                let mut trigger_enter_fullscreen = false;
+                let auto_search_query;
+                let trigger_enter_fullscreen;
                 let ui_copy = {
                     let (m, _) = &*hud_worker.state;
                     let mut ui = m.lock().unwrap();
@@ -3672,34 +3907,14 @@ pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) ->
                     }
                     ui.aa_session_connected = snap.aa_session_connected;
                     ui.yt_total_results = snap.yt_results.len();
+                    ui.yt_active_or_loading = snap.yt_active || snap.yt_loading;
+                    ui.show_yt_retry_net =
+                        snap.yt_results.is_empty() && !snap.yt_searching && !snap.yt_online;
                     let max_page = snap.yt_results.len().saturating_sub(1) / YT_PAGE_SIZE;
                     ui.yt_page = ui.yt_page.min(max_page);
 
-                    if ui.page == HudPage::Youtube
-                        && ui.youtube_view == YoutubeView::Browse
-                        && !ui.yt_initial_search_done
-                        && snap.yt_online
-                        && !snap.yt_searching
-                        && snap.yt_results.is_empty()
-                    {
-                        ui.yt_initial_search_done = true;
-                        trigger_initial_search = true;
-                    }
-
-                    if ui.page == HudPage::Youtube && ui.youtube_view == YoutubeView::Overlay {
-                        if !snap.yt_active && !snap.yt_loading && snap.yt_error.is_none() {
-                            ui.youtube_view = YoutubeView::Browse;
-                            ui.overlay_until = None;
-                        } else if snap.yt_loading && snap.yt_active {
-                            ui.overlay_until = Some(now + YT_OVERLAY_DURATION);
-                        } else if snap.yt_active
-                            && snap.yt_playing
-                            && !snap.yt_loading
-                            && ui.take_expired_overlay(now)
-                        {
-                            trigger_enter_fullscreen = true;
-                        }
-                    }
+                    auto_search_query = hud_browse_auto_search(&mut ui, &snap, prev_yt_online);
+                    trigger_enter_fullscreen = hud_process_overlay_exit(&mut ui, &snap, now);
 
                     ui_interactive |= ui.restart_armed_until.is_some();
                     ui_interactive |= ui.page == HudPage::Youtube
@@ -3709,6 +3924,7 @@ pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) ->
                         && !snap.yt_loading;
                     ui.clone()
                 };
+                prev_yt_online = snap.yt_online;
 
                 if trigger_hold_overlay {
                     if let Some(ref yt) = deps.youtube {
@@ -3717,17 +3933,28 @@ pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) ->
                         }
                     }
                 }
-                if trigger_initial_search {
+                if let Some(query) = auto_search_query {
                     if let Some(ref yt) = deps.youtube {
-                        let _ = yt.send_cmd(YoutubeCmd::Search {
-                            query: YT_INITIAL_QUERY.to_string(),
-                        });
+                        let _ = yt.send_cmd(YoutubeCmd::Search { query });
                     }
                 }
                 if trigger_enter_fullscreen {
                     if let Some(ref yt) = deps.youtube {
                         let _ = yt.send_cmd(YoutubeCmd::EnterFullscreen);
                     }
+                }
+
+                let idr_pending = hud_worker.idr_requested.load(Ordering::Relaxed);
+                if !hud_should_encode_frame(
+                    snap.raw_phase,
+                    initial_idr_pushed,
+                    ui_dirty,
+                    idr_pending,
+                ) {
+                    let (m, cv) = &*hud_worker.state;
+                    let g = m.lock().unwrap();
+                    let _ = cv.wait_timeout(g, IDLE_FRAME_INTERVAL);
+                    continue;
                 }
 
                 let sig = HudRenderSig::from(&snap, &ui_copy, now);
@@ -3743,8 +3970,9 @@ pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) ->
                 }
 
                 let periodic_idr = now.duration_since(last_idr_at) >= PERIODIC_IDR_INTERVAL;
-                let force_idr =
-                    hud_worker.idr_requested.swap(false, Ordering::Relaxed) || periodic_idr;
+                let force_idr = hud_worker.idr_requested.swap(false, Ordering::Relaxed)
+                    || periodic_idr
+                    || !initial_idr_pushed;
                 if force_idr {
                     last_idr_at = now;
                 }
@@ -3754,6 +3982,7 @@ pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) ->
 
                 match encoder.encode_next(force_idr, pts) {
                     Ok(frame) => {
+                        initial_idr_pushed = true;
                         ring.push_from(VideoSource::TestPattern, frame);
                         deps.shared.count_frame();
                     }
@@ -3795,6 +4024,7 @@ fn collect_snapshot(deps: &HudActionDeps, hostapd_path: &Path) -> HudSnapshot {
         aa_native_paused,
         bt_pan_connected,
         bt_pan_iface,
+        bt_pan_last_error,
     ) = match aa_live {
         Some(st) => (
             st.cert_installed,
@@ -3804,6 +4034,7 @@ fn collect_snapshot(deps: &HudActionDeps, hostapd_path: &Path) -> HudSnapshot {
             st.native_paused,
             st.bt_pan_connected,
             st.bt_pan_iface,
+            st.bt_pan_last_error,
         ),
         None => (
             telem.aa.cert_installed,
@@ -3813,6 +4044,7 @@ fn collect_snapshot(deps: &HudActionDeps, hostapd_path: &Path) -> HudSnapshot {
             telem.aa.native_paused,
             telem.aa.bt_pan_connected,
             telem.aa.bt_pan_iface,
+            telem.aa.bt_pan_last_error,
         ),
     };
     let yt: YoutubeState = deps
@@ -3831,6 +4063,7 @@ fn collect_snapshot(deps: &HudActionDeps, hostapd_path: &Path) -> HudSnapshot {
         bt_connected: telem.aa.bt_connected_device.is_some(),
         bt_pan_connected,
         bt_pan_iface,
+        bt_pan_last_error,
         dhcp_client_ip: first_dhcp_client_ip().map(|ip| ip.to_string()),
         aa_cert_installed,
         aa_state,
@@ -3839,6 +4072,7 @@ fn collect_snapshot(deps: &HudActionDeps, hostapd_path: &Path) -> HudSnapshot {
         aa_native_paused,
         carplay_stage: telem.carplay_stage.unwrap_or_else(|| "idle".into()),
         phase: format!("{:?}", telem.phase),
+        raw_phase: telem.phase,
         usb_role: format!("{:?}", telem.usb_role).to_lowercase(),
         usb_mode: telem.usb_mode.to_string(),
         cpu_temp_c: max_temp.or(telem.cpu_temp_c),
@@ -3868,6 +4102,7 @@ fn collect_snapshot(deps: &HudActionDeps, hostapd_path: &Path) -> HudSnapshot {
         yt_update_status: yt.update_status,
         yt_query: yt.query,
         yt_results: yt.results,
+        yt_thumb_seq: yt.thumb_seq,
         yt_error: yt.last_error,
     }
 }
@@ -4043,7 +4278,7 @@ mod tests {
         assert_eq!(act, Some(HudAction::OpenDiagnostics));
         assert_eq!(ui.page, HudPage::Diagnostics);
 
-        // Tap Wi-Fi Band toggle button inside RECT_DIAG_WIFI_BAND (x: 284..570, y: 394..430)
+        // Tap Wi-Fi Band toggle button inside RECT_DIAG_WIFI_BAND (x: 284..468, y: 394..430)
         let _ = ui.on_touch(true, 420, 412, 800, 480, t0 + Duration::from_secs(1));
         let (changed, act) =
             ui.on_touch(false, 420, 412, 800, 480, t0 + Duration::from_millis(1040));
@@ -4051,7 +4286,14 @@ mod tests {
         assert_eq!(act, Some(HudAction::ToggleWifiBand));
         assert_eq!(ui.page, HudPage::Diagnostics);
 
-        // Tap Update YouTube inside RECT_DIAG_UPDATE_YT (x: 582..780, y: 394..430)
+        // Tap Retry BT Net inside RECT_DIAG_RETRY_PAN (x: 476..624, y: 394..430)
+        let _ = ui.on_touch(true, 550, 412, 800, 480, t0 + Duration::from_millis(1100));
+        let (changed, act) =
+            ui.on_touch(false, 550, 412, 800, 480, t0 + Duration::from_millis(1140));
+        assert!(changed);
+        assert_eq!(act, Some(HudAction::RetryBtPan));
+
+        // Tap Update YouTube inside RECT_DIAG_UPDATE_YT (x: 632..780, y: 394..430)
         let _ = ui.on_touch(true, 680, 412, 800, 480, t0 + Duration::from_millis(1200));
         let (changed, act) =
             ui.on_touch(false, 680, 412, 800, 480, t0 + Duration::from_millis(1240));
@@ -4076,6 +4318,10 @@ mod tests {
         let base_rgb = renderer
             .render(&base_snap, &ui, t0 + Duration::from_secs(2))
             .to_vec();
+        assert!(renderer
+            .cached_qr
+            .as_ref()
+            .is_some_and(|c| c.mode == QrMode::Wifi));
         let active_rgb = renderer
             .render(&active_snap, &ui, t0 + Duration::from_secs(2))
             .to_vec();
@@ -4269,7 +4515,12 @@ mod tests {
         assert_eq!(ui.youtube_view, YoutubeView::Browse);
         assert!(ui.overlay_until.is_none());
 
-        // Re-open Player overlay and tap OvHome -> Main + YoutubeHoldOverlay
+        // Tapping YtOpenPlayer does nothing when yt_active_or_loading == false; succeeds when true
+        let _ = ui.on_touch(true, 540, 75, 800, 480, ov_t + Duration::from_secs(5));
+        let (_, act) = ui.on_touch(false, 540, 75, 800, 480, ov_t + Duration::from_secs(5));
+        assert_eq!(act, None);
+
+        ui.yt_active_or_loading = true;
         let _ = ui.on_touch(true, 540, 75, 800, 480, ov_t + Duration::from_secs(5));
         let (_, act) = ui.on_touch(false, 540, 75, 800, 480, ov_t + Duration::from_secs(5));
         assert_eq!(act, Some(HudAction::YoutubeOpenOverlay));
@@ -4282,7 +4533,7 @@ mod tests {
         assert_eq!(ui.page, HudPage::Main);
         assert!(ui.overlay_until.is_none());
 
-        // HudHandle::open_youtube sets hold flag so active YouTube stays paused in Browse
+        // HudHandle::open_home returns to Main & sets hold flag; open_youtube goes to Youtube Browse
         let h = HudHandle::new();
         h.open_youtube();
         {
@@ -4291,6 +4542,35 @@ mod tests {
             assert_eq!(guard.youtube_view, YoutubeView::Browse);
             assert!(guard.yt_hold_pending);
         }
+        h.open_home();
+        {
+            let guard = h.state.0.lock().unwrap();
+            assert_eq!(guard.page, HudPage::Main);
+            assert_eq!(guard.youtube_view, YoutubeView::Browse);
+            assert!(guard.yt_hold_pending);
+            assert!(guard.overlay_until.is_none());
+        }
+
+        // Empty KbGo stays on Keyboard with toast feedback
+        ui.page = HudPage::Youtube;
+        ui.youtube_view = YoutubeView::Keyboard;
+        ui.yt_query_input.clear();
+        let _ = ui.on_touch(true, 720, 75, 800, 480, ov_t + Duration::from_secs(6));
+        let (changed, act) = ui.on_touch(false, 720, 75, 800, 480, ov_t + Duration::from_secs(6));
+        assert!(changed);
+        assert_eq!(act, None);
+        assert_eq!(ui.youtube_view, YoutubeView::Keyboard);
+        assert_eq!(
+            ui.feedback.as_ref().map(|(m, _)| m.as_str()),
+            Some("Enter a search term first")
+        );
+
+        // YtRetryNet hits when offline empty banner is active
+        ui.youtube_view = YoutubeView::Browse;
+        ui.show_yt_retry_net = true;
+        let _ = ui.on_touch(true, 400, 336, 800, 480, ov_t + Duration::from_secs(6));
+        let (_, act) = ui.on_touch(false, 400, 336, 800, 480, ov_t + Duration::from_secs(6));
+        assert_eq!(act, Some(HudAction::RetryBtPan));
 
         // When aa_session_connected == true, tapping AaReturnBubble triggers ReturnToAndroidAuto
         ui.aa_session_connected = true;
@@ -4298,5 +4578,82 @@ mod tests {
         let (_, act) = ui.on_touch(false, 678, 452, 800, 480, ov_t + Duration::from_secs(6));
         assert_eq!(act, Some(HudAction::ReturnToAndroidAuto));
         assert_eq!(ui.page, HudPage::Main);
+    }
+
+    #[test]
+    fn overlay_auto_exits_on_error_retries_query_on_online_and_gates_standby_encode() {
+        let now = Instant::now();
+        let mut ui = HudUiState {
+            page: HudPage::Youtube,
+            youtube_view: YoutubeView::Overlay,
+            overlay_until: Some(now + YT_OVERLAY_DURATION),
+            ..HudUiState::default()
+        };
+        let err_snap = HudSnapshot {
+            yt_active: false,
+            yt_loading: false,
+            yt_error: Some("No internet — turn on Bluetooth Tethering on phone".into()),
+            ..HudSnapshot::default()
+        };
+        assert!(!hud_process_overlay_exit(&mut ui, &err_snap, now));
+        assert_eq!(ui.youtube_view, YoutubeView::Browse);
+        assert!(ui.overlay_until.is_none());
+        assert_eq!(
+            ui.feedback.as_ref().map(|(m, _)| m.as_str()),
+            Some("No internet — turn on Bluetooth Tethering on phone")
+        );
+
+        // When yt_online flips false -> true with existing non-empty query, retry it verbatim
+        ui.yt_initial_search_done = true;
+        let retry_snap = HudSnapshot {
+            yt_online: true,
+            yt_query: "jazz chill".into(),
+            ..HudSnapshot::default()
+        };
+        assert_eq!(
+            hud_browse_auto_search(&mut ui, &retry_snap, false).as_deref(),
+            Some("jazz chill")
+        );
+
+        // Standby encode gating: 1 initial IDR on TestPattern, pause steady-state until CarPlayActive
+        assert!(hud_should_encode_frame(
+            crate::state::SessionPhase::TestPattern,
+            false,
+            false,
+            false
+        ));
+        assert!(!hud_should_encode_frame(
+            crate::state::SessionPhase::TestPattern,
+            true,
+            false,
+            false
+        ));
+        assert!(hud_should_encode_frame(
+            crate::state::SessionPhase::CarPlayActive,
+            true,
+            false,
+            false
+        ));
+        assert!(hud_should_encode_frame(
+            crate::state::SessionPhase::Youtube,
+            true,
+            false,
+            false
+        ));
+
+        // HudRenderSig detects yt_thumb_seq increments on Youtube page cleanly
+        ui.page = HudPage::Youtube;
+        let ts1 = HudSnapshot {
+            yt_thumb_seq: 1,
+            ..HudSnapshot::default()
+        };
+        let ts2 = HudSnapshot {
+            yt_thumb_seq: 2,
+            ..HudSnapshot::default()
+        };
+        assert_ne!(
+            HudRenderSig::from(&ts1, &ui, now),
+            HudRenderSig::from(&ts2, &ui, now)
+        );
     }
 }

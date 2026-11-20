@@ -129,9 +129,6 @@ verify_v07_bt_common() {
     test -L "$root/etc/systemd/system/bluetooth.target.wants/bluetooth.service" \
         || test -L "$root/etc/systemd/system/dbus-org.bluez.service"
     test -n "$(find "$root/lib/modules" -name 'rfcomm.ko*' -print -quit)"
-    CP2AA_WIFI_CONF=/nonexistent CP2AA_HOSTAPD_BASE_CONF="$root/etc/hostapd/wlan0.conf" \
-        "$root/usr/local/sbin/cp2aa-wifi-band" status \
-        | grep -Fx '{"band":"2.4g","channel":6,"ssid":"OPi-CP2AA"}'
 }
 verify_chroot_python() {
     local chroot_root="$1"
@@ -160,6 +157,10 @@ case "$expected_version" in
     0.7.*)
         verify_v06_common
         verify_v07_bt_common
+        grep -qx 'Class = 0x240420' "$root/etc/bluetooth/main.conf"
+        CP2AA_WIFI_CONF=/nonexistent CP2AA_HOSTAPD_BASE_CONF="$root/etc/hostapd/wlan0.conf" \
+            "$root/usr/local/sbin/cp2aa-wifi-band" status \
+            | grep -Fx '{"band":"2.4g","channel":6,"ssid":"OPi-CP2AA"}'
         if [ -f "$workspace/dist/cp2aa-companion.apk" ]; then
             cmp "$workspace/dist/cp2aa-companion.apk" "$root/usr/share/cp2aa/cp2aa-companion.apk"
             test "$(stat -c %a "$root/usr/share/cp2aa/cp2aa-companion.apk")" = 644
@@ -171,13 +172,17 @@ case "$expected_version" in
         test -n "$(find "$root/lib/modules" -name 'bnep.ko*' -print -quit)"
         grep -q 'modprobe bnep' "$root/usr/local/sbin/cp2aa-bt-init"
         grep -q 'btmgmt --index 0 class 4 32' "$root/usr/local/sbin/cp2aa-bt-init"
+        grep -q 'hciconfig hci0 class 0x260420' "$root/usr/local/sbin/cp2aa-bt-init"
+        ! grep -q 'btmgmt --index 0 power off' "$root/usr/local/sbin/cp2aa-bt-init"
         grep -q ',256M,L' "$root/usr/local/sbin/cp2aa-data-init"
+        grep -q 'udevadm settle --timeout=3' "$root/usr/local/sbin/cp2aa-data-init"
         grep -q '/data/bin/yt-dlp' "$root/usr/local/sbin/cp2aa-data-init"
+        ! grep -q 'systemd-udev-settle.service' "$root/etc/systemd/system/cp2aa-data.service"
         test -x "$root/usr/bin/ffmpeg"
         test -x "$root/usr/bin/python3"
         test -x "$root/usr/local/bin/deno"
         file "$root/usr/local/bin/deno" | grep -qi 'aarch64\|arm aarch64'
-        grep -qx 'Class = 0x240420' "$root/etc/bluetooth/main.conf"
+        grep -qx 'Class = 0x260420' "$root/etc/bluetooth/main.conf"
         grep -qx 'ControllerMode = bredr' "$root/etc/bluetooth/main.conf"
         grep -q 'aw859a-bluetooth.service' "$root/etc/systemd/system/cp2aa-bt-init.service"
         test -f "$root/etc/modules-load.d/cp2aa-bt.conf"
@@ -188,12 +193,18 @@ case "$expected_version" in
         test -x "$root/usr/sbin/wpa_supplicant" || test -x "$root/sbin/wpa_supplicant"
         test -x "$root/usr/share/cp2aa/yt-dlp"
         test -x "$root/usr/local/sbin/cp2aa-wifi-mode"
+        CP2AA_WIFI_CONF=/nonexistent CP2AA_HOSTAPD_BASE_CONF="$root/etc/hostapd/wlan0.conf" \
+            "$root/usr/local/sbin/cp2aa-wifi-band" status \
+            | grep -Fx '{"band":"5g","channel":149,"ssid":"OPi-CP2AA"}'
+        grep -qx 'Name=end0 eth0' "$root/etc/systemd/network/20-eth0.network"
         test -f "$root/etc/systemd/network/25-bnep.network"
         test "$(stat -c %a "$root/etc/systemd/network/25-bnep.network")" = 644
         grep -Fxq 'Name=bnep*' "$root/etc/systemd/network/25-bnep.network"
+        grep -qx 'MTUBytes=1440' "$root/etc/systemd/network/25-bnep.network"
         test -f "$root/etc/systemd/resolved.conf.d/10-cp2aa.conf"
         test "$(stat -c %a "$root/etc/systemd/resolved.conf.d/10-cp2aa.conf")" = 644
         grep -qx 'DNSStubListener=no' "$root/etc/systemd/resolved.conf.d/10-cp2aa.conf"
+        grep -qx 'FallbackDNS=1.1.1.1 8.8.8.8' "$root/etc/systemd/resolved.conf.d/10-cp2aa.conf"
         test "$(readlink "$root/etc/resolv.conf")" = /run/systemd/resolve/resolv.conf
         ! test -L "$root/etc/systemd/system/multi-user.target.wants/wpa_supplicant.service"
         test "$(readlink "$root/etc/systemd/system/wpa_supplicant.service" 2>/dev/null || true)" != /dev/null
