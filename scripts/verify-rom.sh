@@ -133,6 +133,24 @@ verify_v07_bt_common() {
         "$root/usr/local/sbin/cp2aa-wifi-band" status \
         | grep -Fx '{"band":"2.4g","channel":6,"ssid":"OPi-CP2AA"}'
 }
+verify_chroot_python() {
+    local chroot_root="$1"
+    chroot "$chroot_root" /usr/bin/qemu-aarch64-static /usr/local/bin/deno --version
+    chroot "$chroot_root" /usr/bin/qemu-aarch64-static /usr/bin/python3 /usr/share/cp2aa/yt-dlp --version
+    chroot "$chroot_root" /usr/bin/qemu-aarch64-static /usr/bin/python3 -c 'import urllib3, certifi, websockets, brotli'
+    chroot "$chroot_root" /usr/bin/qemu-aarch64-static /usr/bin/python3 -c '
+import errno, socket, sys
+try:
+    socket.getaddrinfo("offline.cp2aa.invalid", 443)
+except socket.gaierror as exc:
+    assert exc.errno != errno.EBUSY, f"unexpected EBUSY gaierror: {exc!r}"
+    assert exc.errno in (-2, -3), f"unexpected gaierror errno: {exc!r}"
+    sys.exit(0)
+except OSError as exc:
+    sys.exit(f"unexpected OSError on offline getaddrinfo (check /etc/nsswitch.conf): {exc!r}")
+sys.exit("expected gaierror for offline invalid host")
+'
+}
 case "$expected_version" in
     0.3.0|0.3.1)
         grep -q '^ExecStartPre=-/bin/mount -o remount,rw /boot' "$root/etc/systemd/system/cp2aa-daemon.service" ;;
@@ -152,11 +170,21 @@ case "$expected_version" in
         verify_v07_bt_common
         test -n "$(find "$root/lib/modules" -name 'bnep.ko*' -print -quit)"
         grep -q 'modprobe bnep' "$root/usr/local/sbin/cp2aa-bt-init"
+        grep -q 'btmgmt --index 0 class 4 32' "$root/usr/local/sbin/cp2aa-bt-init"
         grep -q ',256M,L' "$root/usr/local/sbin/cp2aa-data-init"
         grep -q '/data/bin/yt-dlp' "$root/usr/local/sbin/cp2aa-data-init"
         test -x "$root/usr/bin/ffmpeg"
         test -x "$root/usr/bin/python3"
-        test -x "$root/usr/bin/node"
+        test -x "$root/usr/local/bin/deno"
+        file "$root/usr/local/bin/deno" | grep -qi 'aarch64\|arm aarch64'
+        grep -qx 'Class = 0x240420' "$root/etc/bluetooth/main.conf"
+        grep -qx 'ControllerMode = bredr' "$root/etc/bluetooth/main.conf"
+        grep -q 'aw859a-bluetooth.service' "$root/etc/systemd/system/cp2aa-bt-init.service"
+        test -f "$root/etc/modules-load.d/cp2aa-bt.conf"
+        test "$(stat -c %a "$root/etc/modules-load.d/cp2aa-bt.conf")" = 644
+        grep -qx 'rfcomm' "$root/etc/modules-load.d/cp2aa-bt.conf"
+        grep -qx 'bnep' "$root/etc/modules-load.d/cp2aa-bt.conf"
+        awk '$1 == "hosts:" { ok = ($2 == "files" && $3 == "dns" && NF == 3) } END { exit(ok ? 0 : 1) }' "$root/etc/nsswitch.conf"
         test -x "$root/usr/sbin/wpa_supplicant" || test -x "$root/sbin/wpa_supplicant"
         test -x "$root/usr/share/cp2aa/yt-dlp"
         test -x "$root/usr/local/sbin/cp2aa-wifi-mode"
@@ -182,8 +210,7 @@ case "$expected_version" in
         qemu_bin=$(command -v qemu-aarch64-static || echo /usr/bin/qemu-aarch64-static)
         test -x "$qemu_bin"
         if [ -x "$root/usr/bin/qemu-aarch64-static" ]; then
-            chroot "$root" /usr/bin/qemu-aarch64-static /usr/bin/python3 /usr/share/cp2aa/yt-dlp --version
-            chroot "$root" /usr/bin/qemu-aarch64-static /usr/bin/python3 -c 'import urllib3, certifi, websockets, brotli'
+            verify_chroot_python "$root"
         else
             mkdir -p "$verify_dir/yt_tmp" "$verify_dir/yt_merged"
             mount -t tmpfs tmpfs "$verify_dir/yt_tmp"
@@ -191,8 +218,7 @@ case "$expected_version" in
             mount -t overlay overlay -o "lowerdir=$root,upperdir=$verify_dir/yt_tmp/upper,workdir=$verify_dir/yt_tmp/work" "$verify_dir/yt_merged"
             mkdir -p "$verify_dir/yt_merged/usr/bin"
             cp "$qemu_bin" "$verify_dir/yt_merged/usr/bin/qemu-aarch64-static"
-            chroot "$verify_dir/yt_merged" /usr/bin/qemu-aarch64-static /usr/bin/python3 /usr/share/cp2aa/yt-dlp --version
-            chroot "$verify_dir/yt_merged" /usr/bin/qemu-aarch64-static /usr/bin/python3 -c 'import urllib3, certifi, websockets, brotli'
+            verify_chroot_python "$verify_dir/yt_merged"
             umount "$verify_dir/yt_merged"
             umount "$verify_dir/yt_tmp"
         fi

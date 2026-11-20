@@ -50,6 +50,8 @@ const OVERLAY_AUTO_HIDE_DELAY: Duration = Duration::from_secs(5);
 const MAX_FLV_TAG_BYTES: usize = 8 * 1024 * 1024;
 const AUDIO_READ_CHUNK_BYTES: usize = 3840; // 20 ms of 48 kHz stereo s16le
 const USER_AGENT_WEB: &str = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const DENO_BIN_PATH: &str = "/usr/local/bin/deno";
+pub(crate) const OFFLINE_INTERNET_MSG: &str = "No internet — turn on Bluetooth Tethering on phone";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -499,7 +501,14 @@ fn run_net_monitor(core: Arc<EngineCore>) {
     }
 }
 
-fn refresh_net_state(core: &EngineCore) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NetRouteInfo {
+    pub online: bool,
+    pub net_source: String,
+    pub route_dev: Option<String>,
+}
+
+pub(crate) fn detect_network_route() -> NetRouteInfo {
     let v4 = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
     let v6 = std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
     let wifi_mode_hotspot = std::fs::read_to_string("/data/wifi_mode")
@@ -507,10 +516,40 @@ fn refresh_net_state(core: &EngineCore) {
         .unwrap_or(false)
         || Path::new("/run/cp2aa/wpa_supplicant-wlan0.pid").exists();
     let (online, source, dev) = classify_net_route_with_v6(&v4, &v6, wifi_mode_hotspot);
+    NetRouteInfo {
+        online,
+        net_source: source.to_string(),
+        route_dev: dev,
+    }
+}
+
+fn refresh_net_state(core: &EngineCore) -> NetRouteInfo {
+    let net = detect_network_route();
     let mut st = core.state.lock().unwrap();
-    st.online = online;
-    st.net_source = source.to_string();
-    st.route_dev = dev;
+    st.online = net.online;
+    st.net_source = net.net_source.clone();
+    st.route_dev = net.route_dev.clone();
+    net
+}
+
+pub(crate) fn require_online_route(net: &NetRouteInfo) -> std::result::Result<(), &'static str> {
+    if net.online {
+        Ok(())
+    } else {
+        Err(OFFLINE_INTERNET_MSG)
+    }
+}
+
+pub(crate) fn resolve_js_runtime_arg_at(deno_bin: &Path) -> String {
+    if deno_bin.exists() {
+        format!("deno:{}", deno_bin.display())
+    } else {
+        "deno".to_string()
+    }
+}
+
+pub(crate) fn resolve_js_runtime_arg() -> String {
+    resolve_js_runtime_arg_at(Path::new(DENO_BIN_PATH))
 }
 
 fn run_control_loop(core: Arc<EngineCore>, cmd_rx: mpsc::Receiver<YoutubeCmd>) {
@@ -834,15 +873,32 @@ fn run_playback_worker(
     start_ms: u64,
     cached_extract: Option<ExtractedMedia>,
 ) {
-    let (quality, is_bnep) = {
-        let st = core.state.lock().unwrap();
-        (
-            st.quality,
-            st.route_dev
-                .as_deref()
-                .is_some_and(|d| d.starts_with("bnep")),
-        )
-    };
+    let net = refresh_net_state(&core);
+    run_playback_worker_with_net(core, my_gen, url, start_ms, cached_extract, net);
+}
+
+fn run_playback_worker_with_net(
+    core: Arc<EngineCore>,
+    my_gen: u64,
+    url: String,
+    start_ms: u64,
+    cached_extract: Option<ExtractedMedia>,
+    net: NetRouteInfo,
+) {
+    if let Err(msg) = require_online_route(&net) {
+        if is_gen_current(&core, my_gen) {
+            tracing::warn!("youtube playback aborted: offline");
+            core.state.lock().unwrap().last_error = Some(msg.into());
+            core.stop_all();
+        }
+        return;
+    }
+
+    let quality = core.state.lock().unwrap().quality;
+    let is_bnep = net
+        .route_dev
+        .as_deref()
+        .is_some_and(|d| d.starts_with("bnep"));
 
     let extracted = match cached_extract {
         Some(ex) => ex,
@@ -1107,8 +1163,20 @@ fn prepare_audio_socket_path() -> PathBuf {
 static SOCKET_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn spawn_search_worker(core: Arc<EngineCore>, query: String) {
+    let net = refresh_net_state(&core);
+    spawn_search_worker_with_net(core, query, net);
+}
+
+fn spawn_search_worker_with_net(core: Arc<EngineCore>, query: String, net: NetRouteInfo) {
     let q = query.trim().to_string();
     if q.is_empty() {
+        return;
+    }
+    if let Err(msg) = require_online_route(&net) {
+        let mut st = core.state.lock().unwrap();
+        st.query = q;
+        st.searching = false;
+        st.last_error = Some(msg.into());
         return;
     }
     {
@@ -1303,12 +1371,13 @@ fn extract_stream(
     quality: YoutubeQuality,
     is_bnep: bool,
 ) -> Result<ExtractedMedia> {
+    let js_runtime = resolve_js_runtime_arg();
     let info = run_yt_dlp_json(
         core,
         my_gen,
         &[
             "--js-runtimes",
-            "node",
+            &js_runtime,
             "--no-playlist",
             "--no-warnings",
             "-J",
@@ -1351,7 +1420,14 @@ fn extract_stream(
 fn perform_youtube_search(query: &str, limit: usize) -> Result<Vec<YoutubeItem>> {
     let mut items = match innertube_search_curl(query, limit) {
         Ok(list) if !list.is_empty() => list,
-        Ok(_) | Err(_) => ytdlp_search_fallback(query, limit)?,
+        Ok(_) => {
+            tracing::warn!("youtubei search returned 0 items, trying yt-dlp fallback");
+            ytdlp_search_fallback(query, limit)?
+        }
+        Err(e) => {
+            tracing::warn!("youtubei search failed, trying yt-dlp fallback: {e:#}");
+            ytdlp_search_fallback(query, limit)?
+        }
     };
     populate_thumbnails(&mut items);
     Ok(items)
@@ -1407,13 +1483,14 @@ fn innertube_search_curl(query: &str, limit: usize) -> Result<Vec<YoutubeItem>> 
 
 fn ytdlp_search_fallback(query: &str, limit: usize) -> Result<Vec<YoutubeItem>> {
     let (prog, mut prefix) = resolve_yt_dlp_invocation();
+    let js_runtime = resolve_js_runtime_arg();
     let spec = format!("ytsearch{limit}:{query}");
     let mut args = Vec::new();
     args.append(&mut prefix);
     args.extend(
         [
             "--js-runtimes",
-            "node",
+            &js_runtime,
             "--flat-playlist",
             "--no-warnings",
             "-J",
@@ -2952,6 +3029,98 @@ bnep0\t00000000\t012BA8C0\t0003\t0\t0\t200\t00000000\t0\t0\t0
         handle.send_cmd(YoutubeCmd::Stop).unwrap();
         assert!(!handle.is_fullscreen_video());
         assert_eq!(ring.active_source(), VideoSource::TestPattern);
+
+        stop.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn resolve_js_runtime_prefers_deno_path_when_present() {
+        let dir = std::env::temp_dir().join(format!("cp2aa-deno-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("deno");
+
+        assert_eq!(resolve_js_runtime_arg_at(&bin), "deno");
+
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve_js_runtime_arg_at(&bin),
+            format!("deno:{}", bin.display())
+        );
+
+        let runtime = resolve_js_runtime_arg();
+        assert!(runtime == "deno" || runtime == "deno:/usr/local/bin/deno");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_fast_fail_guard_sets_tethering_hint_without_spawning() {
+        let offline = NetRouteInfo {
+            online: false,
+            net_source: "Offline".into(),
+            route_dev: None,
+        };
+        assert_eq!(
+            require_online_route(&offline),
+            Err("No internet — turn on Bluetooth Tethering on phone")
+        );
+
+        let online = NetRouteInfo {
+            online: true,
+            net_source: "BT Tethering".into(),
+            route_dev: Some("bnep0".into()),
+        };
+        assert_eq!(require_online_route(&online), Ok(()));
+
+        let ring = VideoRing::new(8);
+        let audio = AudioRing::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = YoutubeHandle::spawn_youtube_engine(ring, audio, None, stop.clone());
+
+        // Search offline must fail fast cleanly without spawning curl/yt-dlp.
+        let t0 = Instant::now();
+        spawn_search_worker_with_net(
+            handle.core.clone(),
+            "  Lo-fi Thai  ".into(),
+            offline.clone(),
+        );
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        let st = handle.status();
+        assert!(!st.searching);
+        assert_eq!(st.query, "Lo-fi Thai");
+        assert_eq!(
+            st.last_error.as_deref(),
+            Some("No internet — turn on Bluetooth Tethering on phone")
+        );
+
+        // Playback worker offline must fail fast and clean up active/loading state.
+        {
+            let mut st = handle.core.state.lock().unwrap();
+            st.active = true;
+            st.playing = true;
+            st.loading = true;
+            st.last_error = None;
+        }
+        let my_gen = handle.core.play_gen.load(Ordering::Acquire);
+        let t1 = Instant::now();
+        run_playback_worker_with_net(
+            handle.core.clone(),
+            my_gen,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+            0,
+            None,
+            offline,
+        );
+        assert!(t1.elapsed() < Duration::from_millis(200));
+        let st2 = handle.status();
+        assert!(!st2.active);
+        assert!(!st2.playing);
+        assert!(!st2.loading);
+        assert_eq!(
+            st2.last_error.as_deref(),
+            Some("No internet — turn on Bluetooth Tethering on phone")
+        );
 
         stop.store(true, Ordering::Release);
     }

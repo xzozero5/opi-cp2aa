@@ -1,12 +1,25 @@
 #!/bin/sh
-# Ensure Bluetooth RFCOMM, BNEP (PAN tethering) and HCI state are ready before bluetoothd starts.
+# Ensure Bluetooth modules are loaded and configure hci0 for Car Audio BR/EDR once attached.
 set -eu
 rfkill unblock bluetooth 2>/dev/null || true
 modprobe rfcomm 2>/dev/null || true
 modprobe bnep 2>/dev/null || true
+
+i=0
+while [ ! -d /sys/class/bluetooth/hci0 ] && [ "$i" -lt 150 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+
 if [ -d /sys/class/bluetooth/hci0 ]; then
-    hciconfig hci0 up piscan 2>/dev/null || true
+    btmgmt --index 0 power off 2>/dev/null || true
+    btmgmt --index 0 bredr on 2>/dev/null || true
+    btmgmt --index 0 le off 2>/dev/null || true
+    btmgmt --index 0 ssp on 2>/dev/null || true
+    btmgmt --index 0 bondable on 2>/dev/null || true
+    btmgmt --index 0 class 4 32 2>/dev/null || true
     btmgmt --index 0 power on 2>/dev/null || true
     btmgmt --index 0 pairable on 2>/dev/null || true
     btmgmt --index 0 discov on 2>/dev/null || true
+    hciconfig hci0 class 0x240420 piscan 2>/dev/null || true
 fi

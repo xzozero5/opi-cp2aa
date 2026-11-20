@@ -697,9 +697,9 @@ mod tests {
 
     #[test]
     fn index_html_is_embedded() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.1");
         assert!(INDEX_HTML.contains("OPi-CP2AA"));
-        assert!(INDEX_HTML.contains("v0.8.0"));
+        assert!(INDEX_HTML.contains("v0.8.1"));
         assert!(INDEX_HTML.contains("Auto-Step 4 Profiles"));
         assert!(INDEX_HTML.contains("/api/logs/ws"));
         assert!(INDEX_HTML.contains("/api/aa/cert"));
@@ -752,7 +752,7 @@ mod tests {
         AutoStepState::mark_locked(&auto_path, AUTO_PROFILE_COUNT.saturating_sub(1));
 
         let Json(snap) = get_carplay_autostep(State(state.clone())).await;
-        assert_eq!(snap.version, "0.8.0");
+        assert_eq!(snap.version, "0.8.1");
         assert_eq!(snap.schema, AUTO_STEP_SCHEMA);
         assert_eq!(snap.profile_count, AUTO_PROFILE_COUNT);
         assert_eq!(snap.profiles.len(), usize::from(AUTO_PROFILE_COUNT));

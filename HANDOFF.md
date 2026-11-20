@@ -7,7 +7,31 @@
 > - [`handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md`](./handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md) — Complete 53-boot matrix (`v0.3.2`–`v0.5.2`) & 8 hypotheses definitively refuted by hardware logs
 > - [`handoff/03-NEXT-ROOT-CAUSE-LEADS.md`](./handoff/03-NEXT-ROOT-CAUSE-LEADS.md) — Ranked next leads (ungated iAP2 `0x4E0E` `usbTransportIdentifier` matching `05ac:12a8` USB serial; isolated 5V power + `usbmon` on `bus 1`)
 
-## Active continuation: OPi-CP2AA v0.8.0 — Zero-App Wireless AA, BT PAN Tethering (`bnep0`), Built-in YouTube Engine, Thai/EN HUD & Web Remote (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-20)
+## Active continuation: OPi-CP2AA v0.8.1 — Classic Car BT (`0x240420` / `HFP_HF` `0x111E` / `bredr`), Clean PAN Paging, `Deno` YouTube & Cold-Boot USB0 Speed Fix (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-20)
+
+- **Branches:** `main` (`v0.8.1`, pending final commit), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).
+- **Rust Docker Gate (`opi-cp2aa-cross:latest`):**
+  - `cargo fmt --all -- --check`: passed (`0` diffs); `cargo clippy --workspace --all-targets -- -D warnings`: passed (`0` warnings).
+  - **`cargo test --workspace`: `200 passed; 0 failed; 0 ignored`** (`aa-sink` `28`, `bridge-core` `11`, `carplay-target` `119`, `cp2aa-daemon` lib `40` + bin `2`, `cp2aa-ctl` `0`, doc-tests `0`).
+  - `cargo test -p cp2aa-daemon hud::tests -- --nocapture`: **`8 passed; 0 failed`**, `0` OpenH264 `ParamValidation` warnings.
+  - `cargo metadata --locked --format-version=1`: `251` packages, `BAD_GPL: []` (`0` GPL/AGPL crates); CRLF scan: `0` hits; restricted-term scan: `0` hits.
+- **ARM64 Release ELFs (`cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.36 -p cp2aa-daemon`):**
+  - `dist/cp2aa-daemon` == `dist/cp2aa-daemon-v0.8.1` (`7,329,888 B`, `cp2aa-daemon 0.8.1`): SHA-256 `b4485e9bde2508cfddcab8de9cc75b85ae9babc7f1e30f4de1a7d2080b4f65a9`
+  - `dist/cp2aa-ctl` == `dist/cp2aa-ctl-v0.8.1` (`707,768 B`): SHA-256 `d55626fd83898c74140b62330b3a0783f9c35088c2baf2faf35035532ff1ee2f`
+- **Armbian `v0.8.1` ROM (`opi-cp2aa-armbian:build-v0.3.0`):**
+  - `dist/OPi-CP2AA-v0.8.1-orangepizero2.img.xz` (`596,462,648 B`, `.sha256` `104 B`): SHA-256 `1e768b47ab03eb89272267de22e88b85f8965e1f04c3e6202cb1d16a0ffcbf52` (`sha256sum -c`: `OK`)
+  - **`scripts/verify-rom.sh 0.8.1`: `PASS: image partitions, binaries, test profile, persistent-log startup, Wi-Fi/UAC1 modules and boot files`**
+    - Details: `fsck.fat 4.2` (`182` files `33986/65398` clusters), `e2fsck 1.47.0` (`35017/188416` files `472115/752640` blocks), rootfs `2.8G` / `1.7G` used / `1022M` avail (`63%`), `uInitrd` `85693` blocks (`busybox` + `grep` + `overlay.ko`), `rootdev=UUID=d3b8572f-12f7-4c1a-b8fa-6e4fb1d851ed`, `/boot` `vfat defaults,ro 0 0`, `/etc/nsswitch.conf` `hosts:          files dns` + offline QEMU `getaddrinfo` passes cleanly (`gaierror -2/-3`, `0` `EBUSY`), `/etc/bluetooth/main.conf` (`Class = 0x240420`, `ControllerMode = bredr`), `cp2aa-bt-init.service` (`After=bluetooth.service aw859a-bluetooth.service`), `cp2aa-bt-init` (`btmgmt --index 0 class 4 32`), `cp2aa-bt.conf` (`rfcomm`/`bnep`), `NODE_ABSENT_OK`; QEMU chroot verified `cp2aa-daemon 0.8.1`, `deno 2.9.8` (`v8 15.0.245.2-rusty`, `typescript 6.0.3`), `yt-dlp 2026.10.26`, `ffmpeg version 5.1.9-0+deb12u1`.
+- **`v0.8.0` Live SD Forensics & Root-Cause Fixes (`dist/MG3-logs/20261120-sd-v080/` — [`FORENSIC_FACTS.md`](./dist/MG3-logs/20261120-sd-v080/FORENSIC_FACTS.md), [`ANALYSIS.md`](./dist/MG3-logs/20261120-sd-v080/ANALYSIS.md)):**
+  - Verified `v0.8.0` CarPlay (`1024x600` in `+1.925 s`, `0` USBMON errors), `/boot ro` (`0` `FSCK*.REC`), `overlayroot=tmpfs`, `/data`, wired AA (`OPPO CPH2765`), and Car-icon/`[ ◀ Android Auto ]` switching all succeeded, and fixed all remaining `v0.8.0` field defects:
+    1. **Classic Car BT (`0x240420`), `HFP_HF` (`0x111E`) & Service Ordering:** `main.conf` switched `0x240408` -> `0x240420` (`AUDIO_VIDEO_CAR_AUDIO`) + `ControllerMode = bredr`; `cp2aa-bt-init.service` ordered `After=bluetooth.service aw859a-bluetooth.service` + `cp2aa-bt.conf` (`rfcomm`/`bnep`) + `cp2aa-bt-init` enforcing `btmgmt --index 0 class 4 32` once `hci0` attaches; `bt_wireless.rs` replaced `HFP_AG_UUID` (`0x111F`) with `HFP_HF_UUID` (`0x111E`, `HfpHfClient` AT SLC), added `PublicBrowseRoot` (`0x1002`) + RFCOMM descriptor (`0x0009`) to `AA_SDP_RECORD`, auto-trusted `paired && !trusted`, removed `ConnectProfile(AA_WIRELESS_UUID)`, gated `Network1.Connect("nap")` strictly on `Connected=true && has_nap` (`12 s` timeout), and kept offline `HFP_HF` pocket reconnect (`!any_connected && !hfp_active`) without paging offline `NAP`. *(**1-Time Phone Upgrade Step:** previously paired Android phones must **Forget / Unpair `OPi-CP2AA`** once so Android clears cached `0x240408` Headphones / `0x111F` SDP state before re-pairing as a Car.)*
+    2. **YouTube Offline DNS (`[Errno 16]`), Fast-Fail & `Deno` JS Runtime:** Trimmed missing `mymachines`/`myhostname` from `/etc/nsswitch.conf` (`hosts:          files dns`), replaced unsupported Bookworm `node 18.20.4` (`< 22.0.0`) with static ARM64 **Deno `2.9.8`** (`/usr/local/bin/deno`, `youtube.rs` `--js-runtimes deno:/usr/local/bin/deno`), added offline route fast-fail (`"No internet — turn on Bluetooth Tethering on phone"`), and logged InnerTube `curl` errors at `tracing::warn!`.
+    3. **Zero Cold-Boot USB0 Recovery Overhead (`role.rs`):** `role::needs_host_recovery` skips idle `b_peripheral`/`b_idle` (triggering only on `USB-HOST=1`, `/sys/bus/usb/devices/1-1`, or `a_*`/`host` mode), removing the `~1.8 s` `recover_lingering_host()` delay on clean cold boots.
+- **Superseded Cleanup & Preserved Assets:** Removed `dist/OPi-CP2AA-v0.8.0-orangepizero2.img.xz*`, `dist/cp2aa-daemon-v0.8.0`, `dist/cp2aa-ctl-v0.8.0`, and `dist/cp2aa-daemon-v0.6.0`; preserved `release/v0.6` (`OPi-CP2AA-v0.6.1`, `431,131,816 B`), `release/v0.7` (`OPi-CP2AA-v0.7.0`, `434,389,916 B`), `dist/cp2aa-companion-v0.7.0.apk` (`16,808,434 B`), `dist/cp2aa-daemon-v0.{5.7,6.1,7.0}`, `dist/cp2aa-ctl-v0.{6.1,7.0}`, `dist/aa-cert/headunit.{crt,key}`, `dist/MG3-logs/**`, and SD card `E:` / `Harddisk1` untouched.
+
+---
+
+## Previous continuation: OPi-CP2AA v0.8.0 — Zero-App Wireless AA, BT PAN Tethering (`bnep0`), Built-in YouTube Engine, Thai/EN HUD & Web Remote (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-20)
 
 - **Branches:** `main` (`v0.8.0`, pending final commit), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).
 - **Rust Docker Gate (`opi-cp2aa-cross:latest`):**

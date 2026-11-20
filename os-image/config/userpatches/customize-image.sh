@@ -38,7 +38,7 @@ chmod 0644 /etc/systemd/system/hostapd@wlan0.service.d/10-cp2aa.conf \
     /etc/systemd/network/25-bnep.network \
     /etc/udev/rules.d/*.rules /etc/sysctl.d/90-cp2aa.conf \
     /etc/initramfs-tools/conf.d/* /etc/initramfs-tools/modules \
-    /etc/hostapd/wlan0.conf /etc/bluetooth/main.conf /etc/cp2aa/*.conf \
+    /etc/hostapd/wlan0.conf /etc/bluetooth/main.conf /etc/modules-load.d/cp2aa-bt.conf /etc/cp2aa/*.conf \
     /etc/avahi/services/cp2aa.service \
     /etc/ssh/sshd_config.d/10-cp2aa.conf /etc/ssh/ssh_config.d/10-cp2aa.conf \
     /etc/default/cpufrequtils /usr/share/cp2aa/*
@@ -96,11 +96,40 @@ if [ -f /etc/fstab ]; then
     chmod 0644 /etc/fstab
 fi
 
-# 3e. Built-in YouTube engine (official standalone yt-dlp zipapp; runs on Python 3 + Node.js)
+# 3e. Built-in YouTube engine (official standalone yt-dlp zipapp; runs on Python 3 + Deno)
 curl -fL --retry 3 -o /usr/share/cp2aa/yt-dlp \
     https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp
 chmod 0755 /usr/share/cp2aa/yt-dlp
 /usr/bin/python3 /usr/share/cp2aa/yt-dlp --version
+
+curl -fL --retry 3 -o /tmp/deno.zip \
+    https://github.com/denoland/deno/releases/latest/download/deno-aarch64-unknown-linux-gnu.zip
+/usr/bin/python3 -m zipfile -e /tmp/deno.zip /usr/local/bin
+chmod 0755 /usr/local/bin/deno
+rm -f /tmp/deno.zip
+test -s /usr/local/bin/deno
+
+# 3f. Clean hosts NSS resolution (omit uninstalled mymachines/myhostname modules that cause EBUSY)
+if [ -f /etc/nsswitch.conf ]; then
+    awk '
+        BEGIN { replaced = 0 }
+        /^[[:space:]]*hosts:/ {
+            if (!replaced) {
+                print "hosts:          files dns"
+                replaced = 1
+            }
+            next
+        }
+        { print }
+        END {
+            if (!replaced) {
+                print "hosts:          files dns"
+            }
+        }
+    ' /etc/nsswitch.conf > /etc/nsswitch.conf.tmp
+    mv /etc/nsswitch.conf.tmp /etc/nsswitch.conf
+    chmod 0644 /etc/nsswitch.conf
+fi
 
 # 4. Default root password & ensure non-empty SSH host keys without runtime armbian-firstrun
 echo 'root:cp2aa' | chpasswd

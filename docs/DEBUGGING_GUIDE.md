@@ -1,4 +1,4 @@
-# OPi-CP2AA — Debugging Guide (`v0.8.0`)
+# OPi-CP2AA — Debugging Guide (`v0.8.1`)
 
 Two ways in without Ethernet or UART:
 
@@ -15,10 +15,11 @@ Default credentials: SSH `root` / `cp2aa`, Wi-Fi **`OPi-CP2AA`** / **`88888888`*
 ## 1. Zero-App Wireless Android Auto + Bluetooth Tethering (`bnep0`)
 
 1. Enable **Bluetooth Tethering** (*Hotspot & Tethering -> Bluetooth tethering*) once in Android Settings.
-2. Pair your Android phone with Bluetooth **`OPi-CP2AA`** (`JustWorks` auto-pairing, `PairableTimeout=0`).
-3. Every boot, `cp2aa-bt-init` loads `rfcomm` + `bnep` and `aa-sink::bt_wireless`:
-   - exposes Wireless AA SPP (`4de17a00-52cb-11e6-bdf4-0800200c9a66`) -> hands off cleanly to TCP `:5288`, AND
-   - runs a `5 s` BlueZ `Network1.Connect("nap")` loop bringing up **`bnep0`** via `systemd-networkd` (`25-bnep.network`, `RouteMetric=200`) + `systemd-resolved` (`10-cp2aa.conf`), sharing mobile data directly to the board while `wlan0` AP (`192.168.50.1`) runs simultaneously.
+2. Pair your Android phone with Bluetooth **`OPi-CP2AA`** (`Classic BR/EDR`, `Class = 0x240420` **Car Audio**, `JustWorks` auto-pairing, `PairableTimeout=0`).
+   - *Upgrading from `v0.8.0`?* **Forget / Unpair `OPi-CP2AA` once** on your phone before pairing `v0.8.1` so Android drops any cached `0x240408` Headphones icon / `0x111F` SDP record and binds cleanly as a Car with `HFP_HF` (`0x111E`).
+3. Every boot, `cp2aa-bt-init.service` (`After=bluetooth.service aw859a-bluetooth.service` + `/etc/modules-load.d/cp2aa-bt.conf`) loads `rfcomm` + `bnep`, enforces `bredr`/`0x240420` after `hci0` attaches, and `aa-sink::bt_wireless`:
+   - exposes **`HFP_HF` (`0x111E`)** (with Car AT SLC `AT+BRSF`/`CIND`/`CMER`) + Wireless AA SPP (`4de17a00-52cb-11e6-bdf4-0800200c9a66`, `PublicBrowseRoot` `0x1002`), auto-trusts paired phones, and hands off cleanly to TCP `:5288`, AND
+   - gates `Network1.Connect("nap")` strictly on **`Connected=true` NAP-capable devices** (`12 s` timeout, `15s -> 30s -> 60s` backoff) bringing up **`bnep0`** via `systemd-networkd` (`25-bnep.network`, `RouteMetric=200`) + `systemd-resolved` (`/etc/nsswitch.conf` `hosts: files dns`), sharing mobile data directly to the board while `wlan0` AP (`192.168.50.1`) runs simultaneously (`ConnectProfile(HFP_HF_UUID)` handles passive phone auto-reconnect without offline `NAP` paging collisions).
 4. **Switching `2.4 GHz` <-> `5 GHz` (AP Mode):**
    - **Standby HUD Diagnostics** -> **Wi-Fi Band (2.4G / 5G)**, Web Remote **`http://192.168.50.1/`**, or SSH (`cp2aa-wifi-band set 5g 149` / `36` / `2.4g`; avoid DFS channels `52–144` on `UWE5622`).
 
@@ -58,7 +59,7 @@ Default credentials: SSH `root` / `cp2aa`, Wi-Fi **`OPi-CP2AA`** / **`88888888`*
 make lint
 make test
 make build-daemon
-make build-image                    # Builds dist/OPi-CP2AA-v0.8.0-orangepizero2.img.xz (3072 MiB)
+make build-image                    # Builds dist/OPi-CP2AA-v0.8.1-orangepizero2.img.xz (3072 MiB)
 make deploy-ota                     # Cross-compiles daemon (glibc 2.36) & uploads via SSH to 192.168.50.1
 make deploy-ota BOARD_IP=192.168.66.1
 ```

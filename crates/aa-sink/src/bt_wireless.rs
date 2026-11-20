@@ -1,12 +1,14 @@
 //! Wireless Android Auto Bluetooth RFCOMM & BlueZ coordinator.
 //!
 //! Registers a clean-room `org.bluez.Agent1` (`NoInputNoOutput`) and two `org.bluez.Profile1`
-//! RFCOMM servers on Linux (`bluetoothd`):
+//! profiles on Linux (`bluetoothd`):
 //! - Android Auto Wireless (`4de17a00-52cb-11e6-bdf4-0800200c9a66`, channel 8): exchanges
 //!   `WifiStartRequest` (1) -> `WifiStartResponse` (7) / `WifiInfoRequest` (2) ->
 //!   `WifiInfoResponse` (3) -> `WifiConnectStatus` (6) with live `wlan0` hostapd credentials.
-//! - Hands-Free Profile AG (`0000111f-0000-1000-8000-00805f9b34fb`, channel 13): satisfies
-//!   Android's HFP SLC prerequisite before AA launches wireless Wi-Fi projection onto TCP `:5288`.
+//! - Hands-Free Profile HF (`0000111e-0000-1000-8000-00805f9b34fb`): registers the Car Hands-Free
+//!   Unit profile so Android sees a car kit, connects HFP, and completes the Service Level
+//!   Connection (`AT+BRSF=32` -> `AT+CIND=?` -> `AT+CIND?` -> `AT+CMER=3,0,0,1` [-> `AT+CHLD=?`])
+//!   required before AA launches wireless Wi-Fi projection onto TCP `:5288`.
 
 use crate::runner::{AaStatus, DEFAULT_WIRELESS_AA_PORT};
 use anyhow::{anyhow, Result};
@@ -14,22 +16,51 @@ use prost::Message as _;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const AA_WIRELESS_UUID: &str = "4de17a00-52cb-11e6-bdf4-0800200c9a66";
+pub const HFP_HF_UUID: &str = "0000111e-0000-1000-8000-00805f9b34fb";
 pub const HFP_AG_UUID: &str = "0000111f-0000-1000-8000-00805f9b34fb";
 pub const BT_NAP_UUID: &str = "00001116-0000-1000-8000-00805f9b34fb";
 pub const DEFAULT_HOSTAPD_CONF: &str = "/run/cp2aa/hostapd-wlan0.conf";
 pub const DEFAULT_WLAN_MAC_PATH: &str = "/sys/class/net/wlan0/address";
 pub const DEFAULT_BOARD_IP: &str = "192.168.50.1";
 pub const AA_RFCOMM_CHANNEL: u16 = 8;
-pub const HFP_RFCOMM_CHANNEL: u16 = 13;
 pub const BT_CONNECT_BASE_INTERVAL: Duration = Duration::from_secs(30);
 pub const BT_CONNECT_MAX_BACKOFF: Duration = Duration::from_secs(300);
 pub const BT_NAP_BASE_INTERVAL: Duration = Duration::from_secs(15);
 pub const BT_NAP_MAX_BACKOFF: Duration = Duration::from_secs(60);
+pub const BT_HFP_CONNECTED_BASE_INTERVAL: Duration = Duration::from_secs(15);
+pub const BT_HFP_CONNECTED_MAX_BACKOFF: Duration = Duration::from_secs(60);
+pub const BT_HFP_OFFLINE_BASE_INTERVAL: Duration = Duration::from_secs(20);
+pub const BT_HFP_OFFLINE_MAX_BACKOFF: Duration = Duration::from_secs(80);
+pub const BT_HFP_CONNECTED_SETTLE: Duration = Duration::from_secs(2);
+pub const BT_NAP_CONNECTED_SETTLE: Duration = Duration::from_secs(3);
+pub const BT_DBUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+
+pub const AA_SDP_RECORD: &str = concat!(
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+    "<record>\n",
+    "  <attribute id=\"0x0001\"><sequence>\n",
+    "    <uuid value=\"4de17a00-52cb-11e6-bdf4-0800200c9a66\"/>\n",
+    "    <uuid value=\"0x1101\"/>\n",
+    "  </sequence></attribute>\n",
+    "  <attribute id=\"0x0004\"><sequence>\n",
+    "    <sequence><uuid value=\"0x0100\"/></sequence>\n",
+    "    <sequence><uuid value=\"0x0003\"/><uint8 value=\"0x08\"/></sequence>\n",
+    "  </sequence></attribute>\n",
+    "  <attribute id=\"0x0005\"><sequence>\n",
+    "    <uuid value=\"0x1002\"/>\n",
+    "  </sequence></attribute>\n",
+    "  <attribute id=\"0x0009\"><sequence><sequence>\n",
+    "    <uuid value=\"0x1101\"/>\n",
+    "    <uint16 value=\"0x0102\"/>\n",
+    "  </sequence></sequence></attribute>\n",
+    "  <attribute id=\"0x0100\"><text value=\"Android Auto\"/></attribute>\n",
+    "</record>"
+);
 
 pub const BT_MSG_WIFI_START_REQUEST: u16 = 1;
 pub const BT_MSG_WIFI_INFO_REQUEST: u16 = 2;
@@ -312,6 +343,11 @@ pub fn run_aa_rfcomm_loop<S: Read + Write>(
     let init = session.initial_packet();
     stream.write_all(&init)?;
     stream.flush()?;
+    tracing::info!(
+        ip = %session.board_ip,
+        port = session.aa_port,
+        "bt: AA RFCOMM WifiStartRequest sent"
+    );
     on_stage("wifi_start_sent");
 
     let mut deframer = RfcommDeframer::default();
@@ -345,40 +381,119 @@ pub fn run_aa_rfcomm_loop<S: Read + Write>(
     Ok(())
 }
 
-#[derive(Default)]
-pub struct HfpAtResponder {
-    buf: Vec<u8>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HfpSlcStage {
+    WaitBrsfOk,
+    WaitCindSpecOk,
+    WaitCindReadOk,
+    WaitCmerOk,
+    WaitChldOk,
+    Ready,
 }
 
-impl HfpAtResponder {
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+/// Sans-IO Bluetooth HFP Hands-Free (Car Unit, `0x111E`) Service Level Connection client.
+pub struct HfpHfClient {
+    buf: Vec<u8>,
+    stage: HfpSlcStage,
+    ag_features: u32,
+    three_way: bool,
+}
+
+impl Default for HfpHfClient {
+    fn default() -> Self {
+        Self {
+            buf: Vec::new(),
+            stage: HfpSlcStage::WaitBrsfOk,
+            ag_features: 0,
+            three_way: false,
+        }
+    }
+}
+
+impl HfpHfClient {
+    pub fn initial_command(&self) -> &'static [u8] {
+        b"AT+BRSF=32\r"
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.stage == HfpSlcStage::Ready
+    }
+
+    pub fn three_way(&self) -> bool {
+        self.three_way
+    }
+
+    pub fn ag_features(&self) -> u32 {
+        self.ag_features
+    }
+
+    /// Feed incoming AT result/unsolicited bytes from the Phone Audio Gateway.
+    /// Returns `(bytes_to_write, just_established_slc)`.
+    pub fn feed(&mut self, bytes: &[u8]) -> (Vec<u8>, bool) {
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
+        let mut established = false;
+
         while let Some(pos) = self.buf.iter().position(|&b| b == b'\r' || b == b'\n') {
             let raw = self.buf.drain(..=pos).collect::<Vec<u8>>();
             let line = String::from_utf8_lossy(&raw).trim().to_string();
             if line.is_empty() {
                 continue;
             }
-            out.extend_from_slice(&respond_hfp_at_command(&line));
+            let upper = line.to_ascii_uppercase();
+            if let Some(rest) = upper.strip_prefix("+BRSF:") {
+                if let Ok(mask) = rest.trim().parse::<u32>() {
+                    self.ag_features = mask;
+                    self.three_way = (mask & 1) != 0;
+                }
+            } else if let Some(rest) = line
+                .strip_prefix("+BCS:")
+                .or_else(|| line.strip_prefix("+bcs:"))
+            {
+                let id = rest.trim();
+                if !id.is_empty() {
+                    out.extend_from_slice(format!("AT+BCS={id}\r").as_bytes());
+                }
+            } else if upper.starts_with("AT+") {
+                out.extend_from_slice(b"\r\nOK\r\n");
+            } else if upper == "OK" {
+                match self.stage {
+                    HfpSlcStage::WaitBrsfOk => {
+                        self.stage = HfpSlcStage::WaitCindSpecOk;
+                        out.extend_from_slice(b"AT+CIND=?\r");
+                    }
+                    HfpSlcStage::WaitCindSpecOk => {
+                        self.stage = HfpSlcStage::WaitCindReadOk;
+                        out.extend_from_slice(b"AT+CIND?\r");
+                    }
+                    HfpSlcStage::WaitCindReadOk => {
+                        self.stage = HfpSlcStage::WaitCmerOk;
+                        out.extend_from_slice(b"AT+CMER=3,0,0,1\r");
+                    }
+                    HfpSlcStage::WaitCmerOk => {
+                        if self.three_way {
+                            self.stage = HfpSlcStage::WaitChldOk;
+                            out.extend_from_slice(b"AT+CHLD=?\r");
+                        } else {
+                            self.stage = HfpSlcStage::Ready;
+                            established = true;
+                        }
+                    }
+                    HfpSlcStage::WaitChldOk => {
+                        self.stage = HfpSlcStage::Ready;
+                        established = true;
+                    }
+                    HfpSlcStage::Ready => {}
+                }
+            } else if self.stage == HfpSlcStage::WaitChldOk
+                && (upper == "ERROR" || upper.starts_with("+CME ERROR"))
+            {
+                self.stage = HfpSlcStage::Ready;
+                established = true;
+            }
         }
-        out
-    }
-}
 
-pub fn respond_hfp_at_command(cmd: &str) -> Vec<u8> {
-    let upper = cmd.trim().to_ascii_uppercase();
-    if upper.starts_with("AT+BRSF") {
-        b"\r\n+BRSF: 0\r\n\r\nOK\r\n".to_vec()
-    } else if upper.starts_with("AT+CIND=?") {
-        b"\r\n+CIND: (\"service\",(0,1)),(\"call\",(0,1)),(\"callsetup\",(0-3)),(\"callheld\",(0-2)),(\"signal\",(0-5)),(\"roam\",(0,1)),(\"battchg\",(0-5))\r\n\r\nOK\r\n".to_vec()
-    } else if upper.starts_with("AT+CIND?") {
-        b"\r\n+CIND: 1,0,0,0,5,0,5\r\n\r\nOK\r\n".to_vec()
-    } else if upper.starts_with("AT+CHLD=?") {
-        b"\r\n+CHLD: (0,1,2)\r\n\r\nOK\r\n".to_vec()
-    } else {
-        // Covers AT+CMER, AT+VGS, AT+BIA, AT+CLIP, AT+NREC, etc.
-        b"\r\nOK\r\n".to_vec()
+        (out, established)
     }
 }
 
@@ -424,6 +539,10 @@ impl ConnectBackoffTracker {
             .is_none_or(|e| now >= e.next_try_at)
     }
 
+    pub fn failure_count(&self, device_path: &str) -> u32 {
+        self.per_device.get(device_path).map_or(0, |e| e.failures)
+    }
+
     pub fn reset_device(&mut self, device_path: &str) {
         self.per_device.remove(device_path);
     }
@@ -458,6 +577,41 @@ impl ConnectBackoffTracker {
     pub fn clear(&mut self) {
         self.per_device.clear();
     }
+}
+
+pub fn should_try_connected_hfp(
+    hfp_active: bool,
+    dev_connected: bool,
+    has_hfp_ag: bool,
+    connected_for: Option<Duration>,
+) -> bool {
+    !hfp_active
+        && dev_connected
+        && has_hfp_ag
+        && connected_for.is_some_and(|d| d >= BT_HFP_CONNECTED_SETTLE)
+}
+
+pub fn should_try_connected_nap(
+    pan_iface_present: bool,
+    dev_connected: bool,
+    has_nap: bool,
+    connected_for: Option<Duration>,
+) -> bool {
+    !pan_iface_present
+        && dev_connected
+        && has_nap
+        && connected_for.is_some_and(|d| d >= BT_NAP_CONNECTED_SETTLE)
+}
+
+pub fn should_try_offline_hfp(
+    certs_ready: bool,
+    aa_busy: bool,
+    hfp_active: bool,
+    any_connected: bool,
+    dev_connected: bool,
+    has_hfp_ag: bool,
+) -> bool {
+    certs_ready && !aa_busy && !hfp_active && !any_connected && !dev_connected && has_hfp_ag
 }
 
 /// Detect whether any BlueZ PAN `bnep*` interface exists and has link/up state in `sys_class_net`.
@@ -519,27 +673,14 @@ mod linux {
     const AA_PROFILE_PATH: &str = "/org/cp2aa/profile/aa";
     const HFP_PROFILE_PATH: &str = "/org/cp2aa/profile/hfp";
 
-    const AA_SDP_RECORD: &str = concat!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
-        "<record>\n",
-        "  <attribute id=\"0x0001\"><sequence>\n",
-        "    <uuid value=\"4de17a00-52cb-11e6-bdf4-0800200c9a66\"/>\n",
-        "    <uuid value=\"0x1101\"/>\n",
-        "  </sequence></attribute>\n",
-        "  <attribute id=\"0x0004\"><sequence>\n",
-        "    <sequence><uuid value=\"0x0100\"/></sequence>\n",
-        "    <sequence><uuid value=\"0x0003\"/><uint8 value=\"0x08\"/></sequence>\n",
-        "  </sequence></attribute>\n",
-        "  <attribute id=\"0x0100\"><text value=\"Android Auto\"/></attribute>\n",
-        "</record>"
-    );
-
     #[derive(Clone)]
     struct BluezShared {
         conn: zbus::Connection,
         status: Arc<Mutex<AaStatus>>,
         stop: Arc<AtomicBool>,
         aa_active: Arc<AtomicBool>,
+        hfp_active: Arc<AtomicBool>,
+        hfp_gen: Arc<AtomicU64>,
         disconnects: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     }
 
@@ -638,7 +779,7 @@ mod linux {
     #[derive(Clone, Copy)]
     enum ProfileKind {
         AndroidAuto,
-        HfpAg,
+        HfpHf,
     }
 
     struct Profile1 {
@@ -712,10 +853,12 @@ mod linux {
                             shared.clear_disconnect(&key);
                         });
                 }
-                ProfileKind::HfpAg => {
+                ProfileKind::HfpHf => {
                     let key = format!("hfp:{dev_path}");
                     let disconn = shared.disconnect_flag(&key);
-                    tracing::info!(device = %dev_label, "bt: HFP AG RFCOMM connected");
+                    let gen = shared.hfp_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    shared.hfp_active.store(true, Ordering::Relaxed);
+                    tracing::info!(device = %dev_label, "bt: HFP Hands-Free RFCOMM connected");
                     {
                         let mut st = shared.status.lock().unwrap();
                         if st.bt_connected_device.is_none() {
@@ -726,7 +869,21 @@ mod linux {
                         .name("cp2aa-bt-hfp".into())
                         .spawn(move || {
                             let mut stream = PollFdStream { file };
-                            let mut at = HfpAtResponder::default();
+                            let mut hfp = HfpHfClient::default();
+                            if let Err(e) = stream
+                                .write_all(hfp.initial_command())
+                                .and_then(|()| stream.flush())
+                            {
+                                tracing::info!(
+                                    device = %dev_label,
+                                    "bt: HFP Hands-Free write AT+BRSF failed: {e}"
+                                );
+                                if shared.hfp_gen.load(Ordering::Relaxed) == gen {
+                                    shared.hfp_active.store(false, Ordering::Relaxed);
+                                }
+                                shared.clear_disconnect(&key);
+                                return;
+                            }
                             let mut buf = [0u8; 512];
                             while !shared.stop.load(Ordering::Relaxed)
                                 && !disconn.load(Ordering::Relaxed)
@@ -734,8 +891,17 @@ mod linux {
                                 match stream.read(&mut buf) {
                                     Ok(0) => break,
                                     Ok(n) => {
-                                        let reply = at.feed(&buf[..n]);
-                                        if !reply.is_empty() && stream.write_all(&reply).is_err() {
+                                        let (reply, slc_done) = hfp.feed(&buf[..n]);
+                                        if slc_done {
+                                            tracing::info!(
+                                                device = %dev_label,
+                                                "bt: HFP Hands-Free SLC established"
+                                            );
+                                        }
+                                        if !reply.is_empty()
+                                            && (stream.write_all(&reply).is_err()
+                                                || stream.flush().is_err())
+                                        {
                                             break;
                                         }
                                     }
@@ -751,6 +917,9 @@ mod linux {
                                     Err(_) => break,
                                 }
                             }
+                            if shared.hfp_gen.load(Ordering::Relaxed) == gen {
+                                shared.hfp_active.store(false, Ordering::Relaxed);
+                            }
                             shared.clear_disconnect(&key);
                         });
                 }
@@ -762,7 +931,7 @@ mod linux {
         async fn request_disconnection(&self, device: ObjectPath<'_>) -> zbus::fdo::Result<()> {
             let prefix = match self.kind {
                 ProfileKind::AndroidAuto => "aa:",
-                ProfileKind::HfpAg => "hfp:",
+                ProfileKind::HfpHf => "hfp:",
             };
             let key = format!("{prefix}{device}");
             if let Some(flag) = self.shared.disconnects.lock().unwrap().get(&key) {
@@ -861,6 +1030,35 @@ mod linux {
             });
     }
 
+    struct BluezPollState {
+        was_connected: HashMap<String, bool>,
+        connected_since: HashMap<String, Instant>,
+        hfp_conn_backoff: ConnectBackoffTracker,
+        hfp_offline_backoff: ConnectBackoffTracker,
+        nap_backoff: ConnectBackoffTracker,
+    }
+
+    impl Default for BluezPollState {
+        fn default() -> Self {
+            Self {
+                was_connected: HashMap::new(),
+                connected_since: HashMap::new(),
+                hfp_conn_backoff: ConnectBackoffTracker::with_limits(
+                    BT_HFP_CONNECTED_BASE_INTERVAL,
+                    BT_HFP_CONNECTED_MAX_BACKOFF,
+                ),
+                hfp_offline_backoff: ConnectBackoffTracker::with_limits(
+                    BT_HFP_OFFLINE_BASE_INTERVAL,
+                    BT_HFP_OFFLINE_MAX_BACKOFF,
+                ),
+                nap_backoff: ConnectBackoffTracker::with_limits(
+                    BT_NAP_BASE_INTERVAL,
+                    BT_NAP_MAX_BACKOFF,
+                ),
+            }
+        }
+    }
+
     async fn run_bluez_session(
         status: Arc<Mutex<AaStatus>>,
         streaming: Arc<AtomicBool>,
@@ -873,6 +1071,8 @@ mod linux {
             status: status.clone(),
             stop: stop.clone(),
             aa_active: Arc::new(AtomicBool::new(false)),
+            hfp_active: Arc::new(AtomicBool::new(false)),
+            hfp_gen: Arc::new(AtomicU64::new(0)),
             disconnects: Arc::new(Mutex::new(HashMap::new())),
         };
 
@@ -897,7 +1097,7 @@ mod linux {
             .at(
                 HFP_PROFILE_PATH,
                 Profile1 {
-                    kind: ProfileKind::HfpAg,
+                    kind: ProfileKind::HfpHf,
                     shared: shared.clone(),
                 },
             )
@@ -906,12 +1106,9 @@ mod linux {
         register_agent_and_profiles(&conn).await?;
         configure_adapters(&conn).await?;
         status.lock().unwrap().bt_ready = true;
-        tracing::info!("bt: BlueZ Agent1 + AA Wireless, HFP AG & BT PAN NAP maintainer ready");
+        tracing::info!("bt: BlueZ Agent1 + AA Wireless, HFP HF & BT PAN NAP maintainer ready");
 
-        let mut aa_backoff = ConnectBackoffTracker::default();
-        let mut nap_backoff =
-            ConnectBackoffTracker::with_limits(BT_NAP_BASE_INTERVAL, BT_NAP_MAX_BACKOFF);
-        let mut was_connected: HashMap<String, bool> = HashMap::new();
+        let mut poll_state = BluezPollState::default();
         let mut last_poll = Instant::now() - Duration::from_secs(10);
         let mut was_paused_no_cert = false;
         while !stop.load(Ordering::Relaxed) {
@@ -929,18 +1126,10 @@ mod linux {
                 was_paused_no_cert = true;
             } else if was_paused_no_cert {
                 was_paused_no_cert = false;
-                aa_backoff.clear();
+                poll_state.hfp_offline_backoff.clear();
             }
-            let _ = poll_devices_and_connect(
-                &conn,
-                &status,
-                certs_ready,
-                aa_busy,
-                &mut aa_backoff,
-                &mut nap_backoff,
-                &mut was_connected,
-            )
-            .await;
+            let _ = poll_devices_and_connect(&conn, &shared, certs_ready, aa_busy, &mut poll_state)
+                .await;
         }
         Ok(())
     }
@@ -1013,9 +1202,10 @@ mod linux {
 
         let hfp_path = ObjectPath::try_from(HFP_PROFILE_PATH)?;
         let mut hfp_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        hfp_opts.insert("Name", Value::from("Handsfree Gateway"));
-        hfp_opts.insert("Role", Value::from("server"));
-        hfp_opts.insert("Channel", Value::from(HFP_RFCOMM_CHANNEL));
+        hfp_opts.insert("Name", Value::from("Hands-Free unit"));
+        hfp_opts.insert("AutoConnect", Value::from(true));
+        hfp_opts.insert("Version", Value::from(0x0107u16));
+        hfp_opts.insert("Features", Value::from(0x0020u16));
         hfp_opts.insert("RequireAuthentication", Value::from(false));
         hfp_opts.insert("RequireAuthorization", Value::from(false));
         let _ = conn
@@ -1033,11 +1223,11 @@ mod linux {
                 "/org/bluez",
                 Some("org.bluez.ProfileManager1"),
                 "RegisterProfile",
-                &(&hfp_path, HFP_AG_UUID, hfp_opts),
+                &(&hfp_path, HFP_HF_UUID, hfp_opts),
             )
             .await
         {
-            tracing::warn!("bt: RegisterProfile HFP AG warning (continuing): {e}");
+            tracing::warn!("bt: RegisterProfile HFP HF warning (continuing): {e}");
         }
         Ok(())
     }
@@ -1156,66 +1346,146 @@ mod linux {
         label: Option<String>,
         connected: bool,
         has_nap: bool,
+        has_hfp_ag: bool,
+    }
+
+    async fn call_connect_hfp_hf(conn: &zbus::Connection, dev_path: &str) -> bool {
+        let fut = conn.call_method(
+            Some("org.bluez"),
+            dev_path,
+            Some("org.bluez.Device1"),
+            "ConnectProfile",
+            &(HFP_HF_UUID,),
+        );
+        matches!(
+            tokio::time::timeout(BT_DBUS_CONNECT_TIMEOUT, fut).await,
+            Ok(Ok(_))
+        )
     }
 
     async fn poll_devices_and_connect(
         conn: &zbus::Connection,
-        status: &Arc<Mutex<AaStatus>>,
+        shared: &BluezShared,
         certs_ready: bool,
         aa_busy: bool,
-        aa_backoff: &mut ConnectBackoffTracker,
-        nap_backoff: &mut ConnectBackoffTracker,
-        was_connected: &mut HashMap<String, bool>,
+        state: &mut BluezPollState,
     ) -> Result<()> {
         let pan_iface = detect_bt_pan_iface(Path::new("/sys/class/net"));
         let objs = get_managed_objects(conn).await?;
+        let now = Instant::now();
         let mut connected_name = None;
+        let mut any_connected = false;
         let mut candidates = Vec::new();
+        let mut seen_paths = std::collections::HashSet::new();
+
         for (path, ifaces) in objs {
             let Some(dev) = ifaces.get("org.bluez.Device1") else {
                 continue;
             };
             let paired = prop_bool(dev, "Paired");
+            let trusted = prop_bool(dev, "Trusted");
             let connected = prop_bool(dev, "Connected");
             let label = prop_str(dev, "Alias")
                 .or_else(|| prop_str(dev, "Name"))
                 .or_else(|| prop_str(dev, "Address"));
             let path_str = path.to_string();
-            let prev_connected = was_connected
+            seen_paths.insert(path_str.clone());
+
+            let prev_connected = state
+                .was_connected
                 .insert(path_str.clone(), connected)
                 .unwrap_or(false);
-            if !prev_connected && connected {
-                nap_backoff.reset_device(&path_str);
-            }
             if connected {
+                any_connected = true;
+                state.connected_since.entry(path_str.clone()).or_insert(now);
                 connected_name = label.clone().or(connected_name);
+                if !prev_connected {
+                    state.nap_backoff.reset_device(&path_str);
+                    state.hfp_conn_backoff.reset_device(&path_str);
+                    state.hfp_offline_backoff.reset_device(&path_str);
+                }
+            } else {
+                state.connected_since.remove(&path_str);
             }
+
             if paired {
+                if !trusted
+                    && set_dbus_prop(
+                        conn,
+                        "org.bluez",
+                        &path_str,
+                        "org.bluez.Device1",
+                        "Trusted",
+                        Value::from(true),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    tracing::info!(device = ?label, path = %path_str, "bt: auto-trusted paired device");
+                }
                 let has_nap =
                     ifaces.contains_key("org.bluez.Network1") || prop_has_uuid(dev, BT_NAP_UUID);
+                let has_hfp_ag = prop_has_uuid(dev, HFP_AG_UUID);
                 candidates.push(BtCandidate {
                     path: path_str,
                     label,
                     connected,
                     has_nap,
+                    has_hfp_ag,
                 });
             }
         }
+        state.connected_since.retain(|k, _| seen_paths.contains(k));
         candidates.sort_by_key(|c| !c.connected);
 
         {
-            let mut st = status.lock().unwrap();
+            let mut st = shared.status.lock().unwrap();
             st.bt_connected_device = connected_name;
             st.bt_pan_connected = pan_iface.is_some();
             st.bt_pan_iface = pan_iface.clone();
         }
 
-        let now = Instant::now();
-        if pan_iface.is_none() {
-            for dev in candidates.iter().filter(|c| c.has_nap) {
-                if !nap_backoff.should_try(&dev.path, now) {
-                    continue;
+        let mut hfp_up = shared.hfp_active.load(Ordering::Relaxed);
+        let mut pan_up = pan_iface.is_some();
+
+        for dev in candidates.iter().filter(|c| c.connected) {
+            let conn_for = state
+                .connected_since
+                .get(&dev.path)
+                .map(|&since| Instant::now().saturating_duration_since(since));
+
+            if should_try_connected_hfp(hfp_up, dev.connected, dev.has_hfp_ag, conn_for)
+                && state.hfp_conn_backoff.should_try(&dev.path, Instant::now())
+            {
+                if call_connect_hfp_hf(conn, &dev.path).await {
+                    state
+                        .hfp_conn_backoff
+                        .record_success(&dev.path, Instant::now());
+                    hfp_up = true;
+                    tracing::info!(device = ?dev.label, "bt: ConnectProfile HFP HF succeeded");
+                } else {
+                    let next_wait = state
+                        .hfp_conn_backoff
+                        .record_failure(&dev.path, Instant::now());
+                    if state.hfp_conn_backoff.failure_count(&dev.path) == 1 {
+                        tracing::warn!(
+                            device = ?dev.label,
+                            retry_in_s = next_wait.as_secs(),
+                            "bt: ConnectProfile HFP HF failed"
+                        );
+                    } else {
+                        tracing::debug!(
+                            device = ?dev.label,
+                            retry_in_s = next_wait.as_secs(),
+                            "bt: ConnectProfile HFP HF deferred by backoff"
+                        );
+                    }
                 }
+            }
+
+            if should_try_connected_nap(pan_up, dev.connected, dev.has_nap, conn_for)
+                && state.nap_backoff.should_try(&dev.path, Instant::now())
+            {
                 let fut = conn.call_method(
                     Some("org.bluez"),
                     dev.path.as_str(),
@@ -1223,55 +1493,80 @@ mod linux {
                     "Connect",
                     &("nap",),
                 );
-                if let Ok(Ok(reply)) = tokio::time::timeout(Duration::from_secs(4), fut).await {
+                if let Ok(Ok(reply)) = tokio::time::timeout(BT_DBUS_CONNECT_TIMEOUT, fut).await {
                     let iface = reply.body().deserialize::<String>().ok();
-                    nap_backoff.record_success(&dev.path, Instant::now());
+                    state.nap_backoff.record_success(&dev.path, Instant::now());
+                    pan_up = true;
                     {
-                        let mut st = status.lock().unwrap();
+                        let mut st = shared.status.lock().unwrap();
                         st.bt_pan_connected = true;
                         st.bt_pan_iface = iface
                             .clone()
                             .or_else(|| detect_bt_pan_iface(Path::new("/sys/class/net")));
                     }
                     tracing::info!(device = ?dev.label, ?iface, "bt: Network1 NAP connected");
-                    break;
                 } else {
-                    let next_wait = nap_backoff.record_failure(&dev.path, Instant::now());
-                    tracing::debug!(
-                        device = ?dev.label,
-                        retry_in_s = next_wait.as_secs(),
-                        "bt: Network1 NAP deferred by backoff"
-                    );
+                    let next_wait = state.nap_backoff.record_failure(&dev.path, Instant::now());
+                    if state.nap_backoff.failure_count(&dev.path) == 1 {
+                        tracing::warn!(
+                            device = ?dev.label,
+                            retry_in_s = next_wait.as_secs(),
+                            "bt: Network1 NAP failed (enable Bluetooth tethering on phone)"
+                        );
+                    } else {
+                        tracing::debug!(
+                            device = ?dev.label,
+                            retry_in_s = next_wait.as_secs(),
+                            "bt: Network1 NAP deferred by backoff"
+                        );
+                    }
                 }
             }
         }
 
-        if aa_busy || !certs_ready {
-            return Ok(());
-        }
-
-        for dev in candidates {
-            if !aa_backoff.should_try(&dev.path, now) {
-                continue;
-            }
-            let fut = conn.call_method(
-                Some("org.bluez"),
-                dev.path.as_str(),
-                Some("org.bluez.Device1"),
-                "ConnectProfile",
-                &(AA_WIRELESS_UUID,),
-            );
-            if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(4), fut).await {
-                aa_backoff.record_success(&dev.path, Instant::now());
-                tracing::info!(device = ?dev.label, "bt: ConnectProfile AA Wireless succeeded");
-                break;
-            } else {
-                let next_wait = aa_backoff.record_failure(&dev.path, Instant::now());
-                tracing::debug!(
-                    device = ?dev.label,
-                    retry_in_s = next_wait.as_secs(),
-                    "bt: ConnectProfile AA Wireless deferred by backoff"
-                );
+        for dev in &candidates {
+            if should_try_offline_hfp(
+                certs_ready,
+                aa_busy,
+                hfp_up,
+                any_connected,
+                dev.connected,
+                dev.has_hfp_ag,
+            ) && state
+                .hfp_offline_backoff
+                .should_try(&dev.path, Instant::now())
+            {
+                let first_try = state.hfp_offline_backoff.failure_count(&dev.path) == 0;
+                if first_try {
+                    tracing::info!(device = ?dev.label, "bt: attempting HFP HF pocket reconnect");
+                }
+                if call_connect_hfp_hf(conn, &dev.path).await {
+                    state
+                        .hfp_offline_backoff
+                        .record_success(&dev.path, Instant::now());
+                    tracing::info!(
+                        device = ?dev.label,
+                        "bt: ConnectProfile HFP HF pocket reconnect succeeded"
+                    );
+                    break;
+                } else {
+                    let next_wait = state
+                        .hfp_offline_backoff
+                        .record_failure(&dev.path, Instant::now());
+                    if first_try {
+                        tracing::info!(
+                            device = ?dev.label,
+                            retry_in_s = next_wait.as_secs(),
+                            "bt: HFP HF pocket reconnect deferred by backoff"
+                        );
+                    } else {
+                        tracing::debug!(
+                            device = ?dev.label,
+                            retry_in_s = next_wait.as_secs(),
+                            "bt: HFP HF pocket reconnect deferred by backoff"
+                        );
+                    }
+                }
             }
         }
         Ok(())
@@ -1441,25 +1736,180 @@ mod tests {
     }
 
     #[test]
-    fn hfp_at_responder_replies_to_slc_sequence() {
-        let mut at = HfpAtResponder::default();
-        let mut replies = Vec::new();
-        for cmd in [
-            "AT+BRSF=255\r",
-            "AT+CIND=?\r",
-            "AT+CIND?\r",
-            "AT+CMER=3,0,0,1\r",
-            "AT+CHLD=?\r",
-            "AT+VGS=12\r",
-        ] {
-            replies.extend_from_slice(&at.feed(cmd.as_bytes()));
-        }
-        let text = String::from_utf8(replies).unwrap();
-        assert!(text.contains("+BRSF: 0\r\n\r\nOK\r\n"));
-        assert!(text.contains("+CIND: (\"service\",(0,1))"));
-        assert!(text.contains("+CIND: 1,0,0,0,5,0,5"));
-        assert!(text.contains("+CHLD: (0,1,2)"));
-        assert_eq!(text.matches("OK\r\n").count(), 6);
+    fn hfp_hf_client_completes_slc_with_and_without_three_way_and_codec() {
+        // Case 1: AG advertises 3-way calling (bit 0 = 1 in +BRSF: 1023) -> runs AT+CHLD=?
+        let mut hfp = HfpHfClient::default();
+        assert_eq!(hfp.initial_command(), b"AT+BRSF=32\r");
+        assert!(!hfp.is_ready());
+
+        let (reply, done) = hfp.feed(b"\r\n+BRSF: 1023\r\n\r\nOK\r\n");
+        assert!(!done);
+        assert!(hfp.three_way());
+        assert_eq!(hfp.ag_features(), 1023);
+        assert_eq!(reply, b"AT+CIND=?\r");
+
+        let (reply, done) = hfp.feed(b"\r\n+CIND: (\"service\",(0,1))\r\n\r\nOK\r\n");
+        assert!(!done);
+        assert_eq!(reply, b"AT+CIND?\r");
+
+        let (reply, done) = hfp.feed(b"\r\n+CIND: 1,0,0,0,5,0,5\r\n\r\nOK\r\n");
+        assert!(!done);
+        assert_eq!(reply, b"AT+CMER=3,0,0,1\r");
+
+        let (reply, done) = hfp.feed(b"\r\nOK\r\n");
+        assert!(!done);
+        assert_eq!(reply, b"AT+CHLD=?\r");
+
+        let (reply, done) = hfp.feed(b"\r\n+CHLD: (0,1,2)\r\n\r\nOK\r\n");
+        assert!(done);
+        assert!(hfp.is_ready());
+        assert!(reply.is_empty());
+
+        // Post-SLC codec negotiation (+BCS) & defensive AT+ handling
+        let (reply, done) = hfp.feed(b"\r\n+BCS: 2\r\n");
+        assert!(!done);
+        assert_eq!(reply, b"AT+BCS=2\r");
+        let (reply, _) = hfp.feed(b"\r\nOK\r\nAT+VGS=10\r");
+        assert_eq!(reply, b"\r\nOK\r\n");
+
+        // Case 2: AG does not advertise 3-way calling (+BRSF: 0) -> SLC ends after AT+CMER
+        let mut hfp2 = HfpHfClient::default();
+        let (r1, d1) = hfp2.feed(b"+BRSF: 0\r\nOK\r\n");
+        assert!(!d1 && !hfp2.three_way());
+        assert_eq!(r1, b"AT+CIND=?\r");
+        let (r2, d2) = hfp2.feed(b"OK\r\n");
+        assert!(!d2 && r2 == b"AT+CIND?\r");
+        let (r3, d3) = hfp2.feed(b"OK\r\n");
+        assert!(!d3 && r3 == b"AT+CMER=3,0,0,1\r");
+        let (r4, d4) = hfp2.feed(b"OK\r\n");
+        assert!(d4 && hfp2.is_ready() && r4.is_empty());
+    }
+
+    #[test]
+    fn aa_sdp_record_includes_public_browse_root_and_serial_profile() {
+        assert!(AA_SDP_RECORD.contains("4de17a00-52cb-11e6-bdf4-0800200c9a66"));
+        assert!(AA_SDP_RECORD.contains("id=\"0x0005\""));
+        assert!(AA_SDP_RECORD.contains("0x1002"));
+        assert!(AA_SDP_RECORD.contains("id=\"0x0009\""));
+        assert!(AA_SDP_RECORD.contains("0x0102"));
+    }
+
+    #[test]
+    fn hfp_hf_and_nap_gating_and_backoff_cadences() {
+        // Connected HFP needs dev.connected, !hfp_active, has_hfp_ag, >=2s settle
+        assert!(!should_try_connected_hfp(
+            false,
+            false,
+            true,
+            Some(Duration::from_secs(5))
+        ));
+        assert!(!should_try_connected_hfp(
+            true,
+            true,
+            true,
+            Some(Duration::from_secs(5))
+        ));
+        assert!(!should_try_connected_hfp(
+            false,
+            true,
+            false,
+            Some(Duration::from_secs(5))
+        ));
+        assert!(!should_try_connected_hfp(
+            false,
+            true,
+            true,
+            Some(Duration::from_secs(1))
+        ));
+        assert!(should_try_connected_hfp(
+            false,
+            true,
+            true,
+            Some(Duration::from_secs(2))
+        ));
+
+        // Connected NAP needs dev.connected, !pan_up, has_nap, >=3s settle
+        assert!(!should_try_connected_nap(
+            false,
+            false,
+            true,
+            Some(Duration::from_secs(10))
+        ));
+        assert!(!should_try_connected_nap(
+            true,
+            true,
+            true,
+            Some(Duration::from_secs(10))
+        ));
+        assert!(!should_try_connected_nap(
+            false,
+            true,
+            true,
+            Some(Duration::from_secs(2))
+        ));
+        assert!(should_try_connected_nap(
+            false,
+            true,
+            true,
+            Some(Duration::from_secs(3))
+        ));
+
+        // Offline HFP pocket reconnect only when certs ready, !aa_busy, !hfp_active, !any_connected, !dev_connected
+        assert!(!should_try_offline_hfp(
+            false, false, false, false, false, true
+        ));
+        assert!(!should_try_offline_hfp(
+            true, true, false, false, false, true
+        ));
+        assert!(!should_try_offline_hfp(
+            true, false, true, false, false, true
+        ));
+        assert!(!should_try_offline_hfp(
+            true, false, false, true, false, true
+        ));
+        assert!(should_try_offline_hfp(
+            true, false, false, false, false, true
+        ));
+
+        let dev = "/org/bluez/hci0/dev_10_16_B1_CA_F4_BA";
+        let t0 = Instant::now();
+        let mut hfp_conn = ConnectBackoffTracker::with_limits(
+            BT_HFP_CONNECTED_BASE_INTERVAL,
+            BT_HFP_CONNECTED_MAX_BACKOFF,
+        );
+        assert_eq!(hfp_conn.failure_count(dev), 0);
+        assert_eq!(hfp_conn.record_failure(dev, t0), Duration::from_secs(15));
+        assert_eq!(hfp_conn.failure_count(dev), 1);
+        assert_eq!(
+            hfp_conn.record_failure(dev, t0 + Duration::from_secs(15)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            hfp_conn.record_failure(dev, t0 + Duration::from_secs(45)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            hfp_conn.record_failure(dev, t0 + Duration::from_secs(105)),
+            Duration::from_secs(60)
+        );
+
+        let mut hfp_off = ConnectBackoffTracker::with_limits(
+            BT_HFP_OFFLINE_BASE_INTERVAL,
+            BT_HFP_OFFLINE_MAX_BACKOFF,
+        );
+        assert_eq!(hfp_off.record_failure(dev, t0), Duration::from_secs(20));
+        assert_eq!(
+            hfp_off.record_failure(dev, t0 + Duration::from_secs(20)),
+            Duration::from_secs(40)
+        );
+        assert_eq!(
+            hfp_off.record_failure(dev, t0 + Duration::from_secs(60)),
+            Duration::from_secs(80)
+        );
+        assert_eq!(
+            hfp_off.record_failure(dev, t0 + Duration::from_secs(140)),
+            Duration::from_secs(80)
+        );
     }
 
     #[test]

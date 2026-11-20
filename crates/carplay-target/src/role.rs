@@ -115,7 +115,7 @@ pub fn port_disable_path(usb1_dev_dir: &Path) -> PathBuf {
 }
 
 /// True when USB0 shows an active or wedged Host session (`USB-HOST=1`, lingering `1-1` hub on
-/// `ehci0`, or MUSB left in `b_peripheral` before gadget bind).
+/// `ehci0`, or MUSB in a Host mode such as `a_host`/`host` rather than `b_peripheral`/`b_idle`).
 pub fn needs_host_recovery(
     extcon_state_path: Option<&Path>,
     usb1_child_path: &Path,
@@ -129,7 +129,8 @@ pub fn needs_host_recovery(
     }
     if let Some(p) = mode_path {
         if let Ok(cur) = read_attr(p) {
-            if cur.trim().eq_ignore_ascii_case("b_peripheral") {
+            let trimmed = cur.trim().to_ascii_lowercase();
+            if trimmed.starts_with("a_") || trimmed == "host" {
                 return true;
             }
         }
@@ -401,12 +402,16 @@ mod tests {
         let mode = dir.join("musb-mode");
         let child = dir.join("1-1");
 
-        // Clean cold boot (`USB-HOST=0`, no `1-1`, `b_idle`/`(null)`) must never incur dwell.
+        // Clean cold boot (`USB-HOST=0`, no `1-1`, `b_idle`/`b_peripheral`/`(null)`) must never
+        // incur dwell (sun50i-h616-opi-zero2-carplay-otg.dts sets role-switch-default-mode="peripheral").
         std::fs::write(&extcon, "USB=1\nUSB-HOST=0\n").unwrap();
-        std::fs::write(&mode, "b_idle\n").unwrap();
-        assert!(!needs_host_recovery(Some(&extcon), &child, Some(&mode)));
-        std::fs::write(&mode, "(null)\n").unwrap();
-        assert!(!needs_host_recovery(Some(&extcon), &child, Some(&mode)));
+        for idle_mode in ["b_idle\n", "(null)\n", "b_peripheral\n", "B_PERIPHERAL\n"] {
+            std::fs::write(&mode, idle_mode).unwrap();
+            assert!(
+                !needs_host_recovery(Some(&extcon), &child, Some(&mode)),
+                "unexpected recovery for {idle_mode:?}"
+            );
+        }
 
         // Any lingering Host signal triggers recovery.
         std::fs::write(&extcon, "USB=1\nUSB-HOST=1\n").unwrap();
@@ -417,8 +422,13 @@ mod tests {
         assert!(needs_host_recovery(Some(&extcon), &child, Some(&mode)));
 
         std::fs::remove_dir(&child).unwrap();
-        std::fs::write(&mode, "b_peripheral\n").unwrap();
-        assert!(needs_host_recovery(Some(&extcon), &child, Some(&mode)));
+        for host_mode in ["a_host\n", "A_HOST\n", "a_wait_bcon\n", "host\n"] {
+            std::fs::write(&mode, host_mode).unwrap();
+            assert!(
+                needs_host_recovery(Some(&extcon), &child, Some(&mode)),
+                "missing recovery for {host_mode:?}"
+            );
+        }
 
         std::fs::remove_dir_all(dir).unwrap();
     }

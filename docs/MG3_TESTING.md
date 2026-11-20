@@ -1,17 +1,19 @@
-# MG3 In-Car & Desk Testing Guide (`v0.8.0`)
+# MG3 In-Car & Desk Testing Guide (`v0.8.1`)
 
 Hardware verification workflow for **Orange Pi Zero 2 (`Allwinner H616`)** -> **2019 MG3 (`Desay SV AS22`)** + **Android Phone** (Zero Phone App Needed).
 
 ---
 
-## 1. Flashing & Pre-Car Setup (`v0.8.0`)
+## 1. Flashing & Pre-Car Setup (`v0.8.1`)
 
-1. Flash `dist/OPi-CP2AA-v0.8.0-orangepizero2.img.xz` (after `xz -dk` decompressing to `.img`; verify `.sha256` first).
+1. Flash `dist/OPi-CP2AA-v0.8.1-orangepizero2.img.xz` (after `xz -dk` decompressing to `.img`; verify `.sha256` first).
 2. Confirm `/boot/cp2aa-mode.txt` is `carplay`.
-3. Enable **Bluetooth Tethering** on your Android phone (*Settings -> Network / Hotspot -> Bluetooth tethering*).
-4. Power the board on a steady `5 V >= 2 A` supply, pair phone Bluetooth to **`OPi-CP2AA`** (`JustWorks`), connect to Wi-Fi **`OPi-CP2AA`** (`88888888`), and open **`http://192.168.50.1/`**:
-   - Confirm **`v0.8.0`**, H616 thermal telemetry, **`AA TLS Cert: Installed ✓`** (upload `headunit.{crt,key}` if absent), and **`BT PAN (bnep0)`** coming online cleanly.
-   - Optionally over SSH (`root` / `cp2aa`), confirm `mount` shows **`overlay` on `/`** (`overlayroot=tmpfs`), **`/boot` mounted `ro`**, and **`cp2aa-wifi-mode status`** JSON reports `bnep_up` + `online`.
+3. **One-Time Forget `OPi-CP2AA` (Important if previously paired to `v0.8.0`):** On your Android phone, open *Settings -> Connected devices / Bluetooth -> `OPi-CP2AA` -> Forget / Unpair*. Leaving an old `v0.8.0` bond cached keeps Android's stale `0x240408` Headphones icon and `0x111F` HFP AG SDP cache instead of refreshing **`Class = 0x240420` (Car)** and **`HFP_HF` (`0x111E`)**.
+4. Enable **Bluetooth Tethering** on your Android phone (*Settings -> Network / Hotspot -> Bluetooth tethering*).
+5. Power the board on a steady `5 V >= 2 A` supply (note clean cold boot no longer burns `~1.8 s` in spurious USB0 host recovery):
+   - Pair phone Bluetooth to **`OPi-CP2AA`** (`JustWorks`, Classic BR/EDR): confirm the phone displays a **Car icon** (not Headphones) and `Call audio` (`HFP_HF`) + `Internet access` (`PAN`) toggles.
+   - Connect to Wi-Fi **`OPi-CP2AA`** (`88888888`) and open **`http://192.168.50.1/`**: confirm **`v0.8.1`**, H616 thermal telemetry, **`AA TLS Cert: Installed ✓`** (upload `headunit.{crt,key}` if absent), and **`BT PAN (bnep0)`** coming online cleanly.
+   - Optionally over SSH (`root` / `cp2aa`), confirm `mount` shows **`overlay` on `/`** (`overlayroot=tmpfs`), **`/boot` mounted `ro`**, `/etc/nsswitch.conf` `hosts: files dns`, `/usr/local/bin/deno` present, and **`cp2aa-wifi-mode status`** JSON reports `bnep_up` + `online`.
 
 ---
 
@@ -22,9 +24,9 @@ Hardware verification workflow for **Orange Pi Zero 2 (`Allwinner H616`)** -> **
 
 ---
 
-## 3. Wired & Wireless Android Auto + Native Car-Icon Exit (`v0.8.0`)
+## 3. Wired & Wireless Android Auto + Native Car-Icon Exit (`v0.8.1`)
 
-1. **Wired (`USB-A`) & Wireless (`BT RFCOMM + 5 GHz`):** Verify AA launches onto `AS22` (`100%` of screen touches pass straight to AA with zero corner-gesture interference), audio (`48 kHz`), car mic (`speechRecognition`), and steering-wheel media keys.
+1. **Wired (`USB-A`) & Wireless (`Classic BT HFP_HF 0x111E + RFCOMM + 5 GHz`):** Verify AA launches onto `AS22` (`100%` of screen touches pass straight to AA with zero corner-gesture interference), audio (`48 kHz`), car mic (`speechRecognition`), and steering-wheel media keys (and verify pocket auto-reconnect when Bluetooth connects).
 2. **Car-Icon Exit (`VIDEO_FOCUS_NATIVE`):** Tap Android Auto's native **Car / Exit** icon on the MG3 screen:
    - Confirm AA exits smoothly to the `800×480` YouTube HUD (`state == "native_paused"`), AA TLS stays connected, `bt_wireless` does NOT fight/re-dial AA over YouTube, and the floating translucent **`[ ◀ Android Auto ]`** pill renders on Home / Browse / Keyboard / Overlay.
 3. **Return Bubble (`VIDEO_FOCUS_PROJECTED`):** Tap **`[ ◀ Android Auto ]`** -> confirm YouTube stops cleanly and live Android Auto projection resumes immediately!
