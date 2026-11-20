@@ -120,10 +120,103 @@ impl Drop for ClearTouchGuard<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct SessionSinks<'a> {
     aa: Option<&'a AaBridgeHandle>,
     youtube: Option<&'a YoutubeHandle>,
     hud: Option<&'a (HudHandle, HudActionDeps)>,
+}
+
+fn dispatch_car_inputs(
+    car: &Client,
+    sinks: SessionSinks<'_>,
+    touch: &mut ClearTouchGuard<'_>,
+    yt_wake_suppress_up: &mut bool,
+) {
+    let SessionSinks { aa, youtube, hud } = sinks;
+    for ev in car.drain_inputs() {
+        match ev {
+            CarInputEvent::Touch {
+                down,
+                x,
+                y,
+                max_x,
+                max_y,
+            } => {
+                let yt_full_now = youtube.is_some_and(YoutubeHandle::is_fullscreen_video);
+                let aa_streaming_now = aa.is_some_and(AaBridgeHandle::is_streaming);
+                let screen_active_now = car.is_screen_active();
+                match select_touch_route(
+                    yt_full_now,
+                    aa_streaming_now,
+                    screen_active_now,
+                    down,
+                    *yt_wake_suppress_up,
+                ) {
+                    TouchRoute::WakeYoutubeOverlay => {
+                        touch.clear_if_down();
+                        *yt_wake_suppress_up = true;
+                        if let Some(yt) = youtube {
+                            yt.show_overlay();
+                        }
+                        if let Some((hud_h, _)) = hud {
+                            hud_h.open_youtube_overlay();
+                            hud_h.request_idr();
+                        }
+                    }
+                    TouchRoute::SuppressWakeLift => {
+                        *yt_wake_suppress_up = false;
+                    }
+                    TouchRoute::AndroidAuto => {
+                        *yt_wake_suppress_up = false;
+                        if let Some(bridge) = aa {
+                            touch.down = down;
+                            bridge.send_input(AaInputCmd::Touch {
+                                down,
+                                x,
+                                y,
+                                max_x,
+                                max_y,
+                            });
+                        }
+                    }
+                    TouchRoute::Hud => {
+                        *yt_wake_suppress_up = false;
+                        touch.clear_if_down();
+                        if let Some((hud_h, hud_d)) = hud {
+                            if let Some(action) = hud_h.on_touch(down, x, y, max_x, max_y) {
+                                hud_h.execute_action(action, hud_d);
+                            }
+                        }
+                    }
+                    TouchRoute::Ignore => {}
+                }
+            }
+            CarInputEvent::NightMode(night) => {
+                if let Some((hud_h, _)) = hud {
+                    hud_h.set_night_mode(night);
+                }
+                if let Some(bridge) = aa {
+                    bridge.send_input(AaInputCmd::NightMode(night));
+                }
+            }
+            CarInputEvent::MediaKey {
+                usage_page,
+                usage,
+                down,
+            } => {
+                if let Some(yt) = youtube.filter(|y| y.is_active()) {
+                    yt.handle_media_key(usage_page, usage, down);
+                } else if let Some(bridge) = aa {
+                    bridge.send_input(AaInputCmd::MediaKey {
+                        usage_page,
+                        usage,
+                        down,
+                    });
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +303,10 @@ fn run(
         result.dhcp,
         Some(audio_ring.clone()),
     )?;
+    car.set_event_waker({
+        let r = ring.clone();
+        Arc::new(move || r.wake())
+    });
     let (width, height) = car.dimensions();
     tracing::info!(width, height, "CarPlay screen channel established");
     carplay_target::bringup::carplog_deferred(format!(
@@ -229,7 +326,7 @@ fn run(
             yt_wake_suppress_up = false;
             if let Some(bridge) = aa {
                 if !bridge.status().bt_pan_connected {
-                    bridge.trigger_bt_pan_connect();
+                    bridge.nudge_bt_pan();
                 }
             }
             if let Some((hud_h, _)) = hud {
@@ -240,7 +337,6 @@ fn run(
         let screen_active = car.is_screen_active();
         let aa_streaming = aa.is_some_and(AaBridgeHandle::is_streaming);
         let youtube_fullscreen = youtube.is_some_and(YoutubeHandle::is_fullscreen_video);
-        let youtube_active = youtube.is_some_and(YoutubeHandle::is_active);
         let live_streaming = youtube_fullscreen || aa_streaming;
         if was_live_streaming && !live_streaming {
             touch.clear_if_down();
@@ -250,6 +346,8 @@ fn run(
             }
         }
         was_live_streaming = live_streaming;
+
+        dispatch_car_inputs(&car, sinks, &mut touch, &mut yt_wake_suppress_up);
 
         if screen_active {
             if car.take_needs_idr_prime() {
@@ -271,7 +369,7 @@ fn run(
                     hud_h.request_idr_only();
                 }
             }
-            if let Some(frame) = ring.wait_pop(Duration::from_millis(200)) {
+            if let Some(frame) = ring.wait_pop_or_wake(Duration::from_millis(200)) {
                 car.send_frame(&frame.data, frame.pts_90khz, frame.is_idr)?;
             }
         } else {
@@ -279,90 +377,13 @@ fn run(
             yt_wake_suppress_up = false;
             std::thread::sleep(Duration::from_millis(10));
         }
-        for ev in car.drain_inputs() {
-            match ev {
-                CarInputEvent::Touch {
-                    down,
-                    x,
-                    y,
-                    max_x,
-                    max_y,
-                } => {
-                    let yt_full_now = youtube.is_some_and(YoutubeHandle::is_fullscreen_video);
-                    match select_touch_route(
-                        yt_full_now,
-                        aa_streaming,
-                        screen_active,
-                        down,
-                        yt_wake_suppress_up,
-                    ) {
-                        TouchRoute::WakeYoutubeOverlay => {
-                            touch.clear_if_down();
-                            yt_wake_suppress_up = true;
-                            if let Some(yt) = youtube {
-                                yt.show_overlay();
-                            }
-                            if let Some((hud_h, _)) = hud {
-                                hud_h.open_youtube_overlay();
-                                hud_h.request_idr();
-                            }
-                        }
-                        TouchRoute::SuppressWakeLift => {
-                            yt_wake_suppress_up = false;
-                        }
-                        TouchRoute::AndroidAuto => {
-                            yt_wake_suppress_up = false;
-                            if let Some(bridge) = aa {
-                                touch.down = down;
-                                bridge.send_input(AaInputCmd::Touch {
-                                    down,
-                                    x,
-                                    y,
-                                    max_x,
-                                    max_y,
-                                });
-                            }
-                        }
-                        TouchRoute::Hud => {
-                            yt_wake_suppress_up = false;
-                            touch.clear_if_down();
-                            if let Some((hud_h, hud_d)) = hud {
-                                if let Some(action) = hud_h.on_touch(down, x, y, max_x, max_y) {
-                                    hud_h.execute_action(action, hud_d);
-                                }
-                            }
-                        }
-                        TouchRoute::Ignore => {}
-                    }
-                }
-                CarInputEvent::NightMode(night) => {
-                    if let Some((hud_h, _)) = hud {
-                        hud_h.set_night_mode(night);
-                    }
-                    if let Some(bridge) = aa {
-                        bridge.send_input(AaInputCmd::NightMode(night));
-                    }
-                }
-                CarInputEvent::MediaKey {
-                    usage_page,
-                    usage,
-                    down,
-                } => {
-                    if let Some(yt) = youtube.filter(|y| y.is_active()) {
-                        yt.handle_media_key(usage_page, usage, down);
-                    } else if let Some(bridge) = aa {
-                        bridge.send_input(AaInputCmd::MediaKey {
-                            usage_page,
-                            usage,
-                            down,
-                        });
-                    }
-                }
-            }
-        }
-        shared.set_phase(if aa_streaming {
+
+        dispatch_car_inputs(&car, sinks, &mut touch, &mut yt_wake_suppress_up);
+        let aa_streaming_phase = aa.is_some_and(AaBridgeHandle::is_streaming);
+        let youtube_active_phase = youtube.is_some_and(YoutubeHandle::is_active);
+        shared.set_phase(if aa_streaming_phase {
             SessionPhase::AndroidAuto
-        } else if youtube_active {
+        } else if youtube_active_phase {
             SessionPhase::Youtube
         } else {
             SessionPhase::CarPlayActive

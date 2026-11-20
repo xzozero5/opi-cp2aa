@@ -1531,15 +1531,25 @@ struct EventState {
     screen_teardown_pending: AtomicBool,
     unborrow_keyframe_pending: AtomicBool,
     inputs: std::sync::Mutex<std::collections::VecDeque<CarInputEvent>>,
+    waker: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl EventState {
-    fn push_input(&self, ev: CarInputEvent) {
-        let mut q = self.inputs.lock().unwrap();
-        if q.len() >= 256 {
-            q.pop_front();
+    fn notify_waker(&self) {
+        if let Some(w) = self.waker.lock().unwrap().as_ref().cloned() {
+            w();
         }
-        q.push_back(ev);
+    }
+
+    fn push_input(&self, ev: CarInputEvent) {
+        {
+            let mut q = self.inputs.lock().unwrap();
+            if q.len() >= 256 {
+                q.pop_front();
+            }
+            q.push_back(ev);
+        }
+        self.notify_waker();
     }
 }
 
@@ -1588,17 +1598,20 @@ fn evaluate_change_modes(cmd: &Value, state: &EventState) -> (bool, Value) {
                 UNTAKE => {
                     state.screen_owned_by_car.store(false, Ordering::Relaxed);
                     state.screen_borrowed.store(false, Ordering::Relaxed);
-                    state.ui_granted.store(true, Ordering::Relaxed);
+                    state.modes_dirty.store(true, Ordering::Relaxed);
+                    state.ui_granted.store(true, Ordering::Release);
                     state.force_keyframe.store(true, Ordering::Relaxed);
                 }
                 BORROW => {
                     state.screen_borrowed.store(true, Ordering::Relaxed);
+                    state.modes_dirty.store(true, Ordering::Relaxed);
                 }
                 UNBORROW => {
                     let was_borrowed = state.screen_borrowed.swap(false, Ordering::Relaxed);
                     if state.screen_owned_by_car.load(Ordering::Relaxed) {
                         state.screen_owned_by_car.store(false, Ordering::Relaxed);
-                        state.ui_granted.store(true, Ordering::Relaxed);
+                        state.modes_dirty.store(true, Ordering::Relaxed);
+                        state.ui_granted.store(true, Ordering::Release);
                         state.force_keyframe.store(true, Ordering::Relaxed);
                     } else if was_borrowed {
                         state.modes_dirty.store(true, Ordering::Relaxed);
@@ -1613,6 +1626,7 @@ fn evaluate_change_modes(cmd: &Value, state: &EventState) -> (bool, Value) {
             state
                 .audio_borrowed
                 .store(matches!(t, TAKE | BORROW), Ordering::Relaxed);
+            state.modes_dirty.store(true, Ordering::Relaxed);
         }
     }
 
@@ -1648,6 +1662,7 @@ fn spawn_event_responder(
         .spawn(move || {
             let mut buffer = Vec::new();
             let mut last_touch_down: Option<bool> = None;
+            let mut touch_move_count: u32 = 0;
             let mut media_pressed: HashMap<String, Vec<(u16, u16)>> = HashMap::new();
             while !stop.load(Ordering::Relaxed) {
                 match read_message(&mut events, &mut buffer) {
@@ -1665,7 +1680,6 @@ fn spawn_event_responder(
                         match cmd_type.as_deref() {
                             Some("requestUI") => {
                                 state.request_ui.store(true, Ordering::Relaxed);
-                                state.ui_granted.store(true, Ordering::Relaxed);
                                 state.screen_owned_by_car.store(false, Ordering::Relaxed);
                                 if state.screen_borrowed.swap(false, Ordering::Relaxed) {
                                     state
@@ -1674,6 +1688,8 @@ fn spawn_event_responder(
                                 } else {
                                     state.force_keyframe.store(true, Ordering::Relaxed);
                                 }
+                                state.modes_dirty.store(true, Ordering::Relaxed);
+                                state.ui_granted.store(true, Ordering::Release);
                                 notify_modes = true;
                                 carplog_deferred("car event: requestUI".into());
                                 tracing::info!("car event: requestUI");
@@ -1696,6 +1712,7 @@ fn spawn_event_responder(
                             Some("forceKeyFrame") => {
                                 state.force_keyframe.store(true, Ordering::Relaxed);
                                 state.force_keyframe_notify.store(true, Ordering::Relaxed);
+                                state.notify_waker();
                                 carplog_deferred("car event: forceKeyFrame".into());
                                 tracing::info!("car event: forceKeyFrame");
                             }
@@ -1798,18 +1815,40 @@ fn spawn_event_responder(
                                                 .unwrap_or((disp_w.max(1), disp_h.max(1)));
                                             if last_touch_down != Some(down) {
                                                 last_touch_down = Some(down);
-                                                tracing::info!(
-                                                    down,
-                                                    x,
-                                                    y,
-                                                    max_x,
-                                                    max_y,
-                                                    "car touch HID edge"
-                                                );
-                                                carplog_deferred(format!(
-                                                    "car touch down={down} x={x}/{max_x} y={y}/{max_y}"
-                                                ));
+                                                if down {
+                                                    touch_move_count = 0;
+                                                    tracing::info!(
+                                                        down,
+                                                        x,
+                                                        y,
+                                                        max_x,
+                                                        max_y,
+                                                        "car touch HID edge"
+                                                    );
+                                                    carplog_deferred(format!(
+                                                        "car touch down={down} x={x}/{max_x} y={y}/{max_y}"
+                                                    ));
+                                                } else {
+                                                    let moves = touch_move_count;
+                                                    touch_move_count = 0;
+                                                    tracing::info!(
+                                                        down,
+                                                        x,
+                                                        y,
+                                                        max_x,
+                                                        max_y,
+                                                        moves,
+                                                        "car touch HID edge"
+                                                    );
+                                                    carplog_deferred(format!(
+                                                        "car touch down={down} x={x}/{max_x} y={y}/{max_y} moves={moves}"
+                                                    ));
+                                                }
                                             } else {
+                                                if down {
+                                                    touch_move_count =
+                                                        touch_move_count.saturating_add(1);
+                                                }
                                                 tracing::debug!(
                                                     down,
                                                     x,
@@ -1866,7 +1905,7 @@ fn spawn_event_responder(
                             break;
                         }
                         if notify_modes {
-                            state.modes_dirty.store(true, Ordering::Relaxed);
+                            state.notify_waker();
                         }
                     }
                     Err(e)
@@ -2633,6 +2672,11 @@ impl Client {
             .swap(false, Ordering::Relaxed)
     }
 
+    /// Register a callback invoked whenever reverse-RTSP events or HID inputs arrive.
+    pub fn set_event_waker(&self, waker: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        *self.events.waker.lock().unwrap() = Some(waker);
+    }
+
     pub fn drain_inputs(&self) -> Vec<CarInputEvent> {
         let mut q = self.events.inputs.lock().unwrap();
         q.drain(..).collect()
@@ -2752,9 +2796,7 @@ impl Client {
         if !self.is_screen_active() {
             return Ok(());
         }
-        if self.events.force_keyframe.swap(false, Ordering::Relaxed) && self.codec_sent {
-            self.pending_video_config = true;
-        }
+        let _ = self.events.force_keyframe.swap(false, Ordering::Relaxed);
         let idr_au = if idr || !self.codec_sent {
             Some(parse_avcc(avcc)?)
         } else {
@@ -2894,7 +2936,7 @@ impl Client {
             self.pending_video_config = true;
             self.needs_idr_prime = true;
         }
-        if self.screen.is_none() && self.events.ui_granted.load(Ordering::Relaxed) {
+        if self.screen.is_none() && self.events.ui_granted.load(Ordering::Acquire) {
             self.events.ui_granted.store(false, Ordering::Relaxed);
             self.events
                 .screen_owned_by_car
@@ -3802,15 +3844,17 @@ mod tests {
     }
 
     #[test]
-    fn force_keyframe_retains_pframes_and_resends_video_config_on_next_idr() {
+    fn force_keyframe_retains_pframes_without_resending_unchanged_video_config() {
         let (mut client, vid_srv, _ctrl, _) = make_test_client(true, Instant::now(), false);
         let mut vid_srv = vid_srv.unwrap();
         let sps = [0x67, 0x42, 0x00, 0x1e, 0x9a];
+        let sps2 = [0x67, 0x42, 0x00, 0x1f, 0x9a];
         let pps = [0x68, 0xce, 0x3c, 0x80];
         let idr_nal = [0x65, 0x88, 0x84, 0x21];
         let p_nal = [0x41, 0x9a, 0x22, 0x11];
 
         let idr_au = make_avcc(&[&sps, &pps, &idr_nal]);
+        let idr_au_changed = make_avcc(&[&sps2, &pps, &idr_nal]);
         let p_au = make_avcc(&[&p_nal]);
         let idr_no_sps = make_avcc(&[&idr_nal]);
 
@@ -3827,24 +3871,33 @@ mod tests {
         assert_eq!(read_stream_packet(&mut vid_srv).0, 1);
         assert_eq!(read_stream_packet(&mut vid_srv).0, 0);
 
-        // Periodic forceKeyFrame sets pending_video_config WITHOUT clearing codec_sent or dropping P-frames.
+        // Routine forceKeyFrame does NOT re-arm pending_video_config or drop P-frames.
         client.events.force_keyframe.store(true, Ordering::Relaxed);
         client.send_frame(&p_au, 6_000, false).unwrap();
         assert!(client.codec_sent);
-        assert!(client.pending_video_config);
+        assert!(!client.pending_video_config);
         assert_eq!(client.frames_sent, 2);
         assert_eq!(read_stream_packet(&mut vid_srv).0, 0);
 
         client.send_frame(&p_au, 9_000, false).unwrap();
-        assert!(client.pending_video_config);
+        assert!(!client.pending_video_config);
         assert_eq!(client.frames_sent, 3);
         assert_eq!(read_stream_packet(&mut vid_srv).0, 0);
 
-        // Next IDR (even without inline SPS/PPS) resends cached VideoConfig before the IDR packet.
+        // Subsequent IDR with unchanged SPS/PPS emits only the encrypted IDR (no redundant VideoConfig).
+        client.events.force_keyframe.store(true, Ordering::Relaxed);
         client.send_frame(&idr_no_sps, 12_000, true).unwrap();
-        assert!(client.codec_sent);
-        assert!(!client.pending_video_config);
         assert_eq!(client.frames_sent, 4);
+        assert_eq!(read_stream_packet(&mut vid_srv).0, 0);
+
+        client.events.force_keyframe.store(true, Ordering::Relaxed);
+        client.send_frame(&idr_au, 15_000, true).unwrap();
+        assert_eq!(client.frames_sent, 5);
+        assert_eq!(read_stream_packet(&mut vid_srv).0, 0);
+
+        // Actual SPS/PPS change still emits an updated VideoConfig before the IDR.
+        client.send_frame(&idr_au_changed, 18_000, true).unwrap();
+        assert_eq!(client.frames_sent, 6);
         let (cfg_op, cfg_body) = read_stream_packet(&mut vid_srv);
         assert_eq!(cfg_op, 1);
         assert!(!cfg_body.is_empty());
@@ -3870,7 +3923,7 @@ mod tests {
         assert!(!client.take_needs_idr_prime());
 
         // Car sends periodic forceKeyFrame: edge-triggered notify does NOT set needs_idr_prime,
-        // queued P-frames keep streaming, and the next IDR resends VideoConfig.
+        // queued P-frames keep streaming, and unchanged SPS/PPS does not re-emit VideoConfig.
         client.events.force_keyframe.store(true, Ordering::Relaxed);
         client
             .events
@@ -3882,10 +3935,9 @@ mod tests {
 
         client.send_frame(&p_au, 3_000, false).unwrap();
         assert_eq!(read_stream_packet(&mut vid_srv).0, 0);
-        assert!(client.pending_video_config);
+        assert!(!client.pending_video_config);
 
         client.send_frame(&idr_au, 6_000, true).unwrap();
-        assert_eq!(read_stream_packet(&mut vid_srv).0, 1);
         assert_eq!(read_stream_packet(&mut vid_srv).0, 0);
         assert!(!client.pending_video_config);
     }
@@ -4246,5 +4298,103 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn event_waker_fires_on_touch_hid_reports_and_control_events() {
+        let (client, _vid, _ctrl, _) = make_test_client(false, Instant::now(), false);
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes_cb = wakes.clone();
+        client.set_event_waker(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ev_client = TcpStream::connect(addr).unwrap();
+        let (mut ev_car, _) = listener.accept().unwrap();
+        ev_car
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let touch_specs = vec![TouchHidSpec {
+            uuid: "touch-uuid".into(),
+            uses_report_id: false,
+            max_x: 32767,
+            max_y: 32767,
+        }];
+        spawn_event_responder(
+            ev_client,
+            stop.clone(),
+            client.events.clone(),
+            touch_specs,
+            Vec::new(),
+            800,
+            480,
+        )
+        .unwrap();
+
+        let mut car_buf = Vec::new();
+        for (cseq, payload) in [
+            (
+                1,
+                dict([
+                    ("type", text("hidSendReport")),
+                    ("uuid", text("touch-uuid")),
+                    ("hidReport", Value::Data(vec![0x01, 100, 0, 200, 0])),
+                ]),
+            ),
+            (
+                2,
+                dict([
+                    ("type", text("hidSendReport")),
+                    ("uuid", text("touch-uuid")),
+                    ("hidReport", Value::Data(vec![0x01, 120, 0, 210, 0])),
+                ]),
+            ),
+            (
+                3,
+                dict([
+                    ("type", text("hidSendReport")),
+                    ("uuid", text("touch-uuid")),
+                    ("hidReport", Value::Data(vec![0x00, 120, 0, 210, 0])),
+                ]),
+            ),
+            (4, dict([("type", text("forceKeyFrame"))])),
+        ] {
+            let body = encode(&payload).unwrap();
+            let req = format!(
+                "POST /command RTSP/1.0\r\nCSeq: {cseq}\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            ev_car.write_all(req.as_bytes()).unwrap();
+            ev_car.write_all(&body).unwrap();
+            let resp = read_message(&mut ev_car, &mut car_buf).unwrap();
+            assert_eq!(resp.uri, "200");
+        }
+        stop.store(true, Ordering::Relaxed);
+
+        assert_eq!(wakes.load(Ordering::Relaxed), 4);
+        let got = client.drain_inputs();
+        assert_eq!(got.len(), 3);
+        assert!(matches!(
+            got[0],
+            CarInputEvent::Touch {
+                down: true,
+                x: 100,
+                y: 200,
+                ..
+            }
+        ));
+        assert!(matches!(
+            got[2],
+            CarInputEvent::Touch {
+                down: false,
+                x: 120,
+                y: 210,
+                ..
+            }
+        ));
     }
 }

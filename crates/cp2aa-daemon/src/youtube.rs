@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zune_jpeg::JpegDecoder;
 
 pub const YT_THUMB_W: usize = 144;
@@ -44,11 +44,19 @@ const DATA_YT_DLP_TMP_PATH: &str = "/data/bin/yt-dlp.tmp";
 const ROM_YT_DLP_PATH: &str = "/usr/share/cp2aa/yt-dlp";
 const PYTHON3_PATH: &str = "/usr/bin/python3";
 const INNERTUBE_SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
+const INNERTUBE_CLIENT_VERSION: &str = "2.20250520.01.00";
+const CLOCK_SYNC_HEAD_URL: &str = "http://connectivitycheck.gstatic.com/generate_204";
+const MIN_BUILD_EPOCH_SECS: u64 = 1_795_132_800; // 2026-11-20T00:00:00Z
+const CLOCK_SKEW_TOLERANCE_SECS: u64 = 600;
 const SEARCH_LIMIT: usize = 8;
 const ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(3);
-const OFFLINE_WAIT_BUDGET: Duration = Duration::from_millis(3_500);
-const OFFLINE_WAIT_POLL: Duration = Duration::from_millis(250);
+const OFFLINE_NO_PAN_BUDGET: Duration = Duration::from_millis(1_200);
+const OFFLINE_PAN_DHCP_BUDGET: Duration = Duration::from_millis(5_500);
+const OFFLINE_WAIT_POLL: Duration = Duration::from_millis(200);
 const YT_DLP_TIMEOUT: Duration = Duration::from_secs(30);
+const EXTRACT_CACHE_MAX_ENTRIES: usize = 16;
+const EXTRACT_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const FFMPEG_RW_TIMEOUT_US: &str = "15000000";
 const OVERLAY_AUTO_HIDE_DELAY: Duration = Duration::from_secs(5);
 const MAX_FLV_TAG_BYTES: usize = 8 * 1024 * 1024;
 const AUDIO_READ_CHUNK_BYTES: usize = 3840; // 20 ms of 48 kHz stereo s16le
@@ -209,6 +217,69 @@ impl ActiveChild {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExtractCacheKey {
+    pub video_id: String,
+    pub quality: YoutubeQuality,
+    pub ipv4_only: bool,
+}
+
+struct ExtractCacheEntry {
+    key: ExtractCacheKey,
+    media: ExtractedMedia,
+    inserted_at: Instant,
+    last_used_at: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct ExtractCache {
+    entries: Vec<ExtractCacheEntry>,
+}
+
+impl ExtractCache {
+    pub fn get(&mut self, key: &ExtractCacheKey, now: Instant) -> Option<ExtractedMedia> {
+        self.prune_expired(now);
+        let entry = self.entries.iter_mut().find(|e| &e.key == key)?;
+        entry.last_used_at = now;
+        Some(entry.media.clone())
+    }
+
+    pub fn put(&mut self, key: ExtractCacheKey, media: ExtractedMedia, now: Instant) {
+        self.prune_expired(now);
+        self.entries.retain(|e| e.key != key);
+        if self.entries.len() >= EXTRACT_CACHE_MAX_ENTRIES {
+            if let Some((oldest_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used_at)
+            {
+                self.entries.remove(oldest_idx);
+            }
+        }
+        self.entries.push(ExtractCacheEntry {
+            key,
+            media,
+            inserted_at: now,
+            last_used_at: now,
+        });
+    }
+
+    pub fn invalidate_video(&mut self, video_id: &str) {
+        self.entries.retain(|e| e.key.video_id != video_id);
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries
+            .retain(|e| now.saturating_duration_since(e.inserted_at) < EXTRACT_CACHE_TTL);
+    }
+}
+
 struct ActivePlayback {
     url: String,
     extracted: Option<ExtractedMedia>,
@@ -227,6 +298,8 @@ struct EngineCore {
     search_gen: AtomicU64,
     active_child: Mutex<ActiveChild>,
     playback: Mutex<Option<ActivePlayback>>,
+    extract_cache: Mutex<ExtractCache>,
+    clock_sync_started: AtomicBool,
     pts_base_90khz: AtomicU64,
     last_pts_90khz: AtomicU64,
     wake: (Mutex<()>, Condvar),
@@ -416,6 +489,8 @@ impl YoutubeHandle {
                 sock_path: None,
             }),
             playback: Mutex::new(None),
+            extract_cache: Mutex::new(ExtractCache::default()),
+            clock_sync_started: AtomicBool::new(false),
             pts_base_90khz: AtomicU64::new(0),
             last_pts_90khz: AtomicU64::new(0),
             wake: (Mutex::new(()), Condvar::new()),
@@ -535,43 +610,254 @@ pub(crate) fn detect_network_route() -> NetRouteInfo {
 
 fn refresh_net_state(core: &EngineCore) -> NetRouteInfo {
     let net = detect_network_route();
-    let mut st = core.state.lock().unwrap();
-    st.online = net.online;
-    st.net_source = net.net_source.clone();
-    st.route_dev = net.route_dev.clone();
+    let became_online = {
+        let mut st = core.state.lock().unwrap();
+        let was_online = st.online;
+        st.online = net.online;
+        st.net_source = net.net_source.clone();
+        st.route_dev = net.route_dev.clone();
+        !was_online && net.online
+    };
+    if became_online && !core.clock_sync_started.swap(true, Ordering::AcqRel) {
+        let ipv4_only = net.ipv4_only_bnep;
+        std::thread::Builder::new()
+            .name("cp2aa-yt-clocksync".into())
+            .spawn(move || maybe_sync_clock_from_http_date(ipv4_only))
+            .ok();
+    }
     net
 }
 
-/// Wait briefly for BT PAN (`bnep0`) when offline and `AaBridgeHandle` is wired, canceling on stop/supersede.
-fn wait_for_online_route<F>(core: &EngineCore, wait_budget: Duration, cancelled: F) -> NetRouteInfo
+pub(crate) fn has_pan_netdev_in(sys_class_net: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(sys_class_net) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with("bnep") {
+            return true;
+        }
+        if name == "br-pan" {
+            let carrier = std::fs::read_to_string(entry.path().join("carrier")).unwrap_or_default();
+            if carrier.trim() == "1" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn wait_for_online_route_with<P, H, T, C>(
+    no_pan_budget: Duration,
+    pan_dhcp_budget: Duration,
+    poll_interval: Duration,
+    mut poll_net: P,
+    mut has_pan_netdev: H,
+    mut trigger_pan: T,
+    cancelled: C,
+) -> NetRouteInfo
 where
-    F: Fn() -> bool,
+    P: FnMut() -> NetRouteInfo,
+    H: FnMut() -> bool,
+    T: FnMut(),
+    C: Fn() -> bool,
 {
-    let mut net = refresh_net_state(core);
-    if net.online || wait_budget.is_zero() {
+    let mut net = poll_net();
+    if net.online || no_pan_budget.is_zero() {
         return net;
     }
-    let Some(ref aa) = core.aa else {
-        return net;
-    };
-    tracing::info!("youtube: triggering BT PAN connect and waiting up to 3.5s for online route");
-    aa.trigger_bt_pan_connect();
-    let deadline = Instant::now() + wait_budget;
-    while !core.stop.load(Ordering::Acquire) && !cancelled() {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
+    trigger_pan();
+    let start = Instant::now();
+    while !cancelled() {
+        let active_budget = if has_pan_netdev() {
+            pan_dhcp_budget
+        } else {
+            no_pan_budget
+        };
+        let elapsed = start.elapsed();
+        if elapsed >= active_budget {
             break;
         }
-        std::thread::sleep(OFFLINE_WAIT_POLL.min(rem));
-        if core.stop.load(Ordering::Acquire) || cancelled() {
+        std::thread::sleep(poll_interval.min(active_budget - elapsed));
+        if cancelled() {
             break;
         }
-        net = refresh_net_state(core);
+        net = poll_net();
         if net.online {
             break;
         }
     }
     net
+}
+
+/// Wait smartly for BT PAN (`bnep*` / `br-pan`) when offline: 1.2s early abort if no PAN netdev,
+/// or up to 5.5s when waiting for DHCP/RA default route.
+fn wait_for_online_route<F>(core: &EngineCore, allow_wait: bool, cancelled: F) -> NetRouteInfo
+where
+    F: Fn() -> bool,
+{
+    let net = refresh_net_state(core);
+    if net.online || !allow_wait {
+        return net;
+    }
+    let Some(ref aa) = core.aa else {
+        return net;
+    };
+    wait_for_online_route_with(
+        OFFLINE_NO_PAN_BUDGET,
+        OFFLINE_PAN_DHCP_BUDGET,
+        OFFLINE_WAIT_POLL,
+        || refresh_net_state(core),
+        || has_pan_netdev_in(Path::new("/sys/class/net")),
+        || {
+            tracing::info!("youtube: triggering BT PAN connect and waiting for online route");
+            aa.trigger_bt_pan_connect();
+        },
+        || core.stop.load(Ordering::Acquire) || cancelled(),
+    )
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m64 = u64::from(m);
+    let doy = (153 * (if m64 > 2 { m64 - 3 } else { m64 + 9 }) + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y, m, d)
+}
+
+pub(crate) fn parse_http_date_epoch(val: &str) -> Option<u64> {
+    let body = val.split_once(',').map_or(val, |(_, rest)| rest).trim();
+    let mut parts = body.split_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let mon_str = parts.next()?;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let hms = parts.next()?;
+    let mut t = hms.split(':');
+    let hh: u64 = t.next()?.parse().ok()?;
+    let mm: u64 = t.next()?.parse().ok()?;
+    let ss: u64 = t.next()?.parse().ok()?;
+    let mon = match mon_str {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    if !(1..=31).contains(&day) || year < 1970 || hh >= 24 || mm >= 60 || ss > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, mon, day);
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+pub(crate) fn format_utc_datetime(epoch_secs: u64) -> String {
+    let days = (epoch_secs / 86_400) as i64;
+    let rem = epoch_secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+}
+
+pub(crate) fn should_sync_clock(system_epoch: u64, server_epoch: u64) -> bool {
+    server_epoch >= MIN_BUILD_EPOCH_SECS
+        && (system_epoch < MIN_BUILD_EPOCH_SECS
+            || system_epoch.abs_diff(server_epoch) > CLOCK_SKEW_TOLERANCE_SECS)
+}
+
+fn maybe_sync_clock_from_http_date(ipv4_only: bool) {
+    let mut args = Vec::new();
+    if ipv4_only {
+        args.push("-4");
+    }
+    args.extend([
+        "-fsSI",
+        "--connect-timeout",
+        "3",
+        "--max-time",
+        "5",
+        CLOCK_SYNC_HEAD_URL,
+    ]);
+    let Ok(out) = Command::new("curl")
+        .args(&args)
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let headers = String::from_utf8_lossy(&out.stdout);
+    let server_epoch = headers.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case("date")
+            .then(|| parse_http_date_epoch(v.trim()))
+            .flatten()
+    });
+    let Some(server_epoch) = server_epoch else {
+        return;
+    };
+    let system_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if !should_sync_clock(system_epoch, server_epoch) {
+        return;
+    }
+    let dt = format_utc_datetime(server_epoch);
+    match Command::new("date")
+        .args(["-u", "-s", &dt])
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(res) if res.status.success() => {
+            tracing::info!(
+                utc = %dt,
+                prev_epoch = system_epoch,
+                new_epoch = server_epoch,
+                "youtube: synchronized system clock from HTTP Date header"
+            );
+        }
+        Ok(res) => {
+            let err = String::from_utf8_lossy(&res.stderr);
+            tracing::warn!(utc = %dt, stderr = %err.trim(), "youtube: date -u -s failed");
+        }
+        Err(e) => {
+            tracing::warn!(utc = %dt, "youtube: failed to invoke date -u -s: {e}");
+        }
+    }
 }
 
 pub(crate) fn require_online_route(net: &NetRouteInfo) -> std::result::Result<(), &'static str> {
@@ -911,6 +1197,18 @@ fn is_gen_current(core: &EngineCore, my_gen: u64) -> bool {
     !core.stop.load(Ordering::Acquire) && core.play_gen.load(Ordering::Acquire) == my_gen
 }
 
+fn invalidate_playback_cache(core: &EngineCore, url_vid: Option<&str>, ex_vid: Option<&str>) {
+    let mut cache = core.extract_cache.lock().unwrap();
+    if let Some(v) = url_vid {
+        cache.invalidate_video(v);
+    }
+    if let Some(v) = ex_vid {
+        if Some(v) != url_vid {
+            cache.invalidate_video(v);
+        }
+    }
+}
+
 fn run_playback_worker(
     core: Arc<EngineCore>,
     my_gen: u64,
@@ -918,9 +1216,7 @@ fn run_playback_worker(
     start_ms: u64,
     cached_extract: Option<ExtractedMedia>,
 ) {
-    let net = wait_for_online_route(&core, OFFLINE_WAIT_BUDGET, || {
-        !is_gen_current(&core, my_gen)
-    });
+    let net = wait_for_online_route(&core, true, || !is_gen_current(&core, my_gen));
     if !is_gen_current(&core, my_gen) {
         return;
     }
@@ -949,24 +1245,49 @@ fn run_playback_worker_with_net(
     }
 
     let quality = core.state.lock().unwrap().quality;
-    let is_bnep = net
-        .route_dev
-        .as_deref()
-        .is_some_and(|d| d.starts_with("bnep"));
+    let is_bnep = net.route_dev.as_deref().is_some_and(is_pan_iface);
+    let ipv4_only = net.ipv4_only_bnep;
+    let url_vid = extract_video_id_from_url(&url);
+    let cache_key = url_vid.as_ref().map(|vid| ExtractCacheKey {
+        video_id: vid.clone(),
+        quality,
+        ipv4_only,
+    });
 
     let extracted = match cached_extract {
         Some(ex) => ex,
-        None => match extract_stream(&core, my_gen, &url, quality, is_bnep, net.ipv4_only_bnep) {
-            Ok(ex) => ex,
-            Err(e) => {
-                if is_gen_current(&core, my_gen) {
-                    tracing::warn!("youtube extract failed: {e:#}");
-                    core.state.lock().unwrap().last_error = Some(format!("{e:#}"));
-                    core.stop_all();
-                }
-                return;
+        None => {
+            let hit = cache_key
+                .as_ref()
+                .and_then(|k| core.extract_cache.lock().unwrap().get(k, Instant::now()));
+            match hit {
+                Some(ex) => ex,
+                None => match extract_stream(&core, my_gen, &url, quality, is_bnep, ipv4_only) {
+                    Ok(ex) => {
+                        if let Some(vid) = url_vid.clone().or_else(|| ex.video_id.clone()) {
+                            let k = ExtractCacheKey {
+                                video_id: vid,
+                                quality,
+                                ipv4_only,
+                            };
+                            core.extract_cache
+                                .lock()
+                                .unwrap()
+                                .put(k, ex.clone(), Instant::now());
+                        }
+                        ex
+                    }
+                    Err(e) => {
+                        if is_gen_current(&core, my_gen) {
+                            tracing::warn!("youtube extract failed: {e:#}");
+                            core.state.lock().unwrap().last_error = Some(format!("{e:#}"));
+                            core.stop_all();
+                        }
+                        return;
+                    }
+                },
             }
-        },
+        }
     };
 
     if !is_gen_current(&core, my_gen) {
@@ -1032,6 +1353,7 @@ fn run_playback_worker_with_net(
         Err(e) => {
             let _ = std::fs::remove_file(&sock_path);
             if is_gen_current(&core, my_gen) {
+                invalidate_playback_cache(&core, url_vid.as_deref(), extracted.video_id.as_deref());
                 core.state.lock().unwrap().last_error = Some(format!("spawn ffmpeg: {e}"));
                 core.stop_all();
             }
@@ -1078,6 +1400,7 @@ fn run_playback_worker_with_net(
     let stream_res = read_flv_stream(&core, my_gen, stdout, start_ms);
     if is_gen_current(&core, my_gen) {
         if let Err(e) = stream_res {
+            invalidate_playback_cache(&core, url_vid.as_deref(), extracted.video_id.as_deref());
             let extra = stderr_tail
                 .and_then(|j| j.join().ok())
                 .map(|s| s.trim().to_string())
@@ -1267,10 +1590,7 @@ fn execute_search_and_thumbs(core: &EngineCore, my_search_gen: u64, q: &str, net
             }
         }
     };
-    let is_bnep = net
-        .route_dev
-        .as_deref()
-        .is_some_and(|d| d.starts_with("bnep"));
+    let is_bnep = net.route_dev.as_deref().is_some_and(is_pan_iface);
     let batch_size = if is_bnep { 2 } else { 4 };
     let ipv4_only = net.ipv4_only_bnep;
     run_thumbnail_batches(core, my_search_gen, batch_size, &targets, |vid| {
@@ -1295,7 +1615,7 @@ fn spawn_search_worker(core: Arc<EngineCore>, query: String) {
         std::thread::Builder::new()
             .name("cp2aa-yt-search".into())
             .spawn(move || {
-                let waited = wait_for_online_route(&core, OFFLINE_WAIT_BUDGET, || {
+                let waited = wait_for_online_route(&core, true, || {
                     core.search_gen.load(Ordering::Acquire) != my_search_gen
                 });
                 if core.stop.load(Ordering::Acquire)
@@ -1627,7 +1947,7 @@ pub(crate) fn build_innertube_curl_args(ipv4_only: bool) -> Vec<&'static str> {
         "-H",
         "X-YouTube-Client-Name: 1",
         "-H",
-        "X-YouTube-Client-Version: 2.20241120.00.00",
+        concat!("X-YouTube-Client-Version: ", "2.20250520.01.00"),
         "-A",
         USER_AGENT_WEB,
         "-d",
@@ -1686,7 +2006,7 @@ fn innertube_search_curl(query: &str, limit: usize, ipv4_only: bool) -> Result<V
         "context": {
             "client": {
                 "clientName": "WEB",
-                "clientVersion": "2.20241120.00.00",
+                "clientVersion": INNERTUBE_CLIENT_VERSION,
                 "hl": "en",
                 "gl": "TH"
             }
@@ -1898,6 +2218,10 @@ pub fn resize_rgb_box(
     out
 }
 
+pub(crate) fn is_pan_iface(iface: &str) -> bool {
+    iface.starts_with("bnep") || iface == "br-pan"
+}
+
 pub fn classify_net_route(
     proc_net_route: &str,
     wifi_mode_hotspot: bool,
@@ -1936,7 +2260,7 @@ pub fn classify_net_route_with_v6(
     }
     candidates.sort_by_key(|(metric, _, _)| *metric);
     for (_, flags, iface) in candidates {
-        if iface.starts_with("bnep") {
+        if is_pan_iface(&iface) {
             return (true, "BT Tethering", Some(iface));
         }
         if iface == "wlan0" && (wifi_mode_hotspot || (flags & 2) != 0) {
@@ -1953,7 +2277,7 @@ pub fn classify_net_route_with_v6(
     }
 
     for iface in iter_default_v6_ifaces(proc_net_ipv6_route) {
-        if iface.starts_with("bnep") {
+        if is_pan_iface(iface) {
             return (true, "BT Tethering", Some(iface.to_string()));
         }
         if iface == "wlan0" && wifi_mode_hotspot {
@@ -1981,7 +2305,7 @@ fn iter_default_v6_ifaces(proc_net_ipv6_route: &str) -> impl Iterator<Item = &st
 }
 
 pub fn has_bnep_v6_default_route(proc_net_ipv6_route: &str) -> bool {
-    iter_default_v6_ifaces(proc_net_ipv6_route).any(|iface| iface.starts_with("bnep"))
+    iter_default_v6_ifaces(proc_net_ipv6_route).any(is_pan_iface)
 }
 
 pub(crate) fn compute_ipv4_only_bnep(
@@ -1989,9 +2313,7 @@ pub(crate) fn compute_ipv4_only_bnep(
     route_dev: Option<&str>,
     proc_net_ipv6_route: &str,
 ) -> bool {
-    online
-        && route_dev.is_some_and(|d| d.starts_with("bnep"))
-        && !has_bnep_v6_default_route(proc_net_ipv6_route)
+    online && route_dev.is_some_and(is_pan_iface) && !has_bnep_v6_default_route(proc_net_ipv6_route)
 }
 
 pub fn is_valid_video_id(id: &str) -> bool {
@@ -2515,6 +2837,10 @@ fn push_input_args(args: &mut Vec<String>, url: &str, headers: &[(String, String
     if seek_ms > 0 {
         args.push("-ss".into());
         args.push(format!("{:.3}", (seek_ms as f64) / 1000.0));
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        args.push("-rw_timeout".into());
+        args.push(FFMPEG_RW_TIMEOUT_US.into());
     }
     args.extend(
         [
@@ -3672,5 +3998,184 @@ fe800000000000000000000000000000 40 00000000000000000000000000000000 00 00000000
         assert_eq!(audio.stats().media_frames_buffered, 0);
 
         stop.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn br_pan_route_detection_and_smart_pan_wait_behavior() {
+        let br_pan_v4 = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+br-pan\t00000000\t012BA8C0\t0003\t0\t0\t200\t00000000\t0\t0\t0
+wlan0\t0032A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+";
+        assert_eq!(
+            classify_net_route(br_pan_v4, false),
+            (true, "BT Tethering", Some("br-pan".into()))
+        );
+        let ll_only = "fe800000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000000 00000000 00000001 br-pan\n";
+        assert!(compute_ipv4_only_bnep(true, Some("br-pan"), ll_only));
+        let v6_br_pan = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 000000c8 00000001 00000000 00030003 br-pan\n";
+        assert!(!compute_ipv4_only_bnep(true, Some("br-pan"), v6_br_pan));
+        assert_eq!(
+            classify_net_route_with_v6("", v6_br_pan, false),
+            (true, "BT Tethering", Some("br-pan".into()))
+        );
+
+        let dir = std::env::temp_dir().join(format!("cp2aa-pan-sysnet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("br-pan")).unwrap();
+        std::fs::write(dir.join("br-pan/carrier"), "0\n").unwrap();
+        assert!(!has_pan_netdev_in(&dir));
+
+        std::fs::write(dir.join("br-pan/carrier"), "1\n").unwrap();
+        assert!(has_pan_netdev_in(&dir));
+
+        std::fs::write(dir.join("br-pan/carrier"), "0\n").unwrap();
+        std::fs::create_dir_all(dir.join("bnep0")).unwrap();
+        assert!(has_pan_netdev_in(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Fast no-PAN exit stops at no_pan_budget; PAN-present stretches up to pan_dhcp_budget.
+        let offline = NetRouteInfo {
+            online: false,
+            net_source: "Offline".into(),
+            route_dev: None,
+            ipv4_only_bnep: false,
+        };
+        let mut triggers = 0usize;
+        let t0 = Instant::now();
+        let res = wait_for_online_route_with(
+            Duration::from_millis(45),
+            Duration::from_millis(250),
+            Duration::from_millis(15),
+            || offline.clone(),
+            || false,
+            || triggers += 1,
+            || false,
+        );
+        assert!(!res.online);
+        assert_eq!(triggers, 1);
+        assert!(t0.elapsed() < Duration::from_millis(140));
+
+        let mut polls = 0usize;
+        let res2 = wait_for_online_route_with(
+            Duration::from_millis(30),
+            Duration::from_millis(300),
+            Duration::from_millis(15),
+            || {
+                polls += 1;
+                if polls >= 5 {
+                    NetRouteInfo {
+                        online: true,
+                        net_source: "BT Tethering".into(),
+                        route_dev: Some("br-pan".into()),
+                        ipv4_only_bnep: true,
+                    }
+                } else {
+                    offline.clone()
+                }
+            },
+            || true,
+            || {},
+            || false,
+        );
+        assert!(res2.online);
+        assert_eq!(res2.route_dev.as_deref(), Some("br-pan"));
+    }
+
+    #[test]
+    fn extracted_media_cache_hits_evicts_lru_expires_and_invalidates() {
+        let mk_media = |id: &str| ExtractedMedia {
+            video_id: Some(id.into()),
+            title: Some(format!("Video {id}")),
+            channel: None,
+            duration_ms: 60_000,
+            stream: SelectedStream {
+                video_url: format!("https://cdn.example/{id}.mp4"),
+                audio_url: None,
+                zero_copy: true,
+                width: 640,
+                height: 360,
+                codec_label: "360p Zero-Copy".into(),
+                video_headers: Vec::new(),
+                audio_headers: Vec::new(),
+            },
+        };
+        let mk_key = |id: &str| ExtractCacheKey {
+            video_id: id.into(),
+            quality: YoutubeQuality::Auto,
+            ipv4_only: true,
+        };
+
+        let mut cache = ExtractCache::default();
+        let t0 = Instant::now();
+        for i in 0..EXTRACT_CACHE_MAX_ENTRIES {
+            let id = format!("v{i}");
+            cache.put(
+                mk_key(&id),
+                mk_media(&id),
+                t0 + Duration::from_millis(i as u64),
+            );
+        }
+        assert_eq!(cache.len(), EXTRACT_CACHE_MAX_ENTRIES);
+
+        // Touch v0 so v1 becomes least recently used before inserting v16.
+        let hit = cache
+            .get(&mk_key("v0"), t0 + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(hit.video_id.as_deref(), Some("v0"));
+
+        cache.put(mk_key("v16"), mk_media("v16"), t0 + Duration::from_secs(2));
+        assert_eq!(cache.len(), EXTRACT_CACHE_MAX_ENTRIES);
+        assert!(cache
+            .get(&mk_key("v0"), t0 + Duration::from_secs(3))
+            .is_some());
+        assert!(cache
+            .get(&mk_key("v1"), t0 + Duration::from_secs(3))
+            .is_none());
+
+        // Invalidating a failing playback removes it immediately.
+        cache.invalidate_video("v0");
+        assert!(cache
+            .get(&mk_key("v0"), t0 + Duration::from_secs(4))
+            .is_none());
+
+        // TTL expires entries >= 10 minutes old.
+        assert!(cache
+            .get(
+                &mk_key("v2"),
+                t0 + EXTRACT_CACHE_TTL + Duration::from_secs(1)
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn ffmpeg_rw_timeout_innertube_version_and_http_date_clock_sync() {
+        let stream = SelectedStream {
+            video_url: "https://cdn.example/v.mp4".into(),
+            audio_url: None,
+            zero_copy: true,
+            width: 640,
+            height: 360,
+            codec_label: "360p Zero-Copy".into(),
+            video_headers: Vec::new(),
+            audio_headers: Vec::new(),
+        };
+        let args = build_ffmpeg_args_with_net(&stream, Path::new("/tmp/a.sock"), 0, true);
+        assert!(args.windows(2).any(|w| w == ["-rw_timeout", "15000000"]));
+
+        assert!(build_innertube_curl_args(true)
+            .iter()
+            .any(|a| a.contains("2.20250520.01.00")));
+
+        let parsed = parse_http_date_epoch("Fri, 20 Nov 2026 09:15:00 GMT").unwrap();
+        assert_eq!(parsed, 1_795_166_100);
+        assert_eq!(format_utc_datetime(parsed), "2026-11-20 09:15:00");
+        assert!(parse_http_date_epoch("bad date").is_none());
+
+        // Skewed / pre-build system clocks trigger sync; accurate or ancient server dates do not.
+        assert!(should_sync_clock(1_000_000, parsed));
+        assert!(should_sync_clock(parsed - 601, parsed));
+        assert!(!should_sync_clock(parsed - 120, parsed));
+        assert!(!should_sync_clock(1_000_000, 1_000_000));
     }
 }

@@ -1,27 +1,27 @@
-# OPi-CP2AA (`v0.8.2`)
+# OPi-CP2AA (`v0.8.3`)
 
 Open-source, **zero-phone-app CarPlay-in to Wired & Wireless Android Auto + Built-in YouTube bridge** (`MIT OR Apache-2.0`) for **Orange Pi Zero 2 (Allwinner H616)** and wired-CarPlay head units (CarPlay/AA pipeline hardware-proven on **2019 MG3 Desay SV `AS22`** + **OPPO Find N6**).
 
-Running on a power-cut-safe **Armbian `6.12.58` read-only rootfs** (`overlayroot=tmpfs` with BusyBox initramfs, read-only `/boot`, and `256 MiB` journaled `/data`), `OPi-CP2AA` (`v0.8.2`) pairs with your phone over standard **Classic BR/EDR Bluetooth (`Class = 0x260420` Car Audio + Networking + `HFP_HF` `0x111E` + Wireless AA over `5 GHz ch 149` + BT PAN `bnep0`)** with **zero companion Android app**, projects a bilingual **Thai + English `800×480` Standby HUD**, switches seamlessly to **Wired or Wireless Android Auto**, and runs a **board-native YouTube player** right on the car screen and phone browser (`http://192.168.50.1/`).
+Running on a power-cut-safe **Armbian `6.12.58` read-only rootfs** (`overlayroot=tmpfs` with BusyBox initramfs, read-only `/boot`, and `256 MiB` journaled `/data`), `OPi-CP2AA` (`v0.8.3`) pairs with your phone over standard **Classic BR/EDR Bluetooth (`Class = 0x260420` Car Audio + Networking + `HFP` + Dual PAN `br-pan`/`bnep0` + Wireless AA over `5 GHz ch 149`)** with **zero companion Android app**, projects a bilingual **Thai + English `800×480` Standby HUD**, switches seamlessly to **Wired or Wireless Android Auto**, and runs a **board-native YouTube player** right on the car screen and phone browser (`http://192.168.50.1/`).
 
 ---
 
-## Hardware & Features (`v0.8.2`)
+## Hardware & Features (`v0.8.3`)
 
 - **SBC:** Orange Pi Zero 2 (`Allwinner H616` Quad-A53, `1 GB` DDR3, `UWE5622` / `AW859A` Wi-Fi + Bluetooth)
 - **Head-Unit Side (`carplay-target`):**
-  - ConfigFS + FunctionFS multi-config USB peripheral gadget (`05ac:12a8`), software OTG `musb` -> `ehci0` role switch (`usb0`), true `0 ms` cold-boot USB0 host recovery (`role.rs` triggers only on `1-1` hub or `a_*`/`host` MUSB mode, saving `~1.8 s`, while preserving `SoftUsbReset`), fast `cp2aa-data.service` boot (no `systemd-udev-settle`), and isolated `cdc_ncm` link-local + DHCPv4 (`table 100`, `wlan0`/`bnep0` never disturbed)
+  - ConfigFS + FunctionFS multi-config USB peripheral gadget (`05ac:12a8`), software OTG `musb` -> `ehci0` role switch (`usb0`), true `0 ms` cold-boot USB0 host recovery (`role.rs` triggers only on `1-1` hub or `a_*`/`host` MUSB mode, saving `~1.8 s`, while preserving `SoftUsbReset`), fast `cp2aa-data.service` boot (no `systemd-udev-settle`), `EventState` instant touch wakeup + move telemetry, `forceKeyFrame` without redundant `VideoConfig`, and isolated `cdc_ncm` link-local + DHCPv4 (`table 100`, `wlan0`/`bnep0` never disturbed)
   - Full-duplex iAP2 (`DETECT`, `SYN/ACK` clamp, MFi 2.0C 20 B / 3.0 32 B auth + AIS §12->§13, `0xAE01` power updates)
   - AirPlay RTSP `:5000`/`:7000` client, zero-transcode Annex-B -> AVCC + AES-128-CTR video (`type=110`), `48 kHz` stereo S16BE audio + dynamic `24 kHz` car mic (`type=100`), non-destructive `forceKeyFrame` IDR wake, `Take`/`Untake`/`Borrow` screen lifecycle, HID touch/NightMode/Consumer/Telephony inputs
 - **Wired & Wireless Android Auto Sink + BT Tethering (`aa-sink`):**
-  - USB-A AOA2 host (`usb2..4`, strictly isolated from USB0) + fast-wake TCP `:5288`/`:5277` (`Condvar` + `50 ms` accept poll eliminating `~0.9 s` launch lag, `SO_RCVBUF = 262 KiB`, `SO_KEEPALIVE`), TLS 1.2 (`rustls`), GAL `1.7`, zero-copy H.264 pass-through (`bridge-core`), bidirectional `CH_MIC`, `CH_INPUT` touch + dynamic HID media keys
-  - **`5 GHz (ch 149)` Default AP + Classic Car BT (`0x260420`, `ControllerMode = bredr`), `HFP_HF` (`0x111E`) & BT PAN (`bnep0`):** Default non-DFS `5 GHz ch 149` separates Wireless AA from single-antenna `UWE5622` Bluetooth (`2.4 GHz`, removing RF contention; `cp2aa-wifi-band set 2.4g` fallback included); `cp2aa-bt-init` runs cleanly post-`aw859a-bluetooth` without bouncing `hci0` (`power off`), auto-trusts phones, establishes `0x111E` HF SLC + SPP (`PublicBrowseRoot` `0x1002`), and runs `!aa_active`-gated `NAP` (`5s -> 10s -> 15s` backoff + exact `bt_pan_last_error` + **`Retry BT Net`** button) feeding `bnep0` (`MTUBytes=1440`, `RouteMetric=200`) + IPv4 `FallbackDNS` (`1.1.1.1 8.8.8.8`) + `/etc/nsswitch.conf` (`hosts: files dns`)
-  - **Native Car-Icon -> Main Home (`VIDEO_FOCUS_NATIVE` <-> `VIDEO_FOCUS_PROJECTED`):** Zero invisible corner/edge gesture interception inside AA (`100%` of AA touches pass straight to Android Auto); tapping Android Auto's native **Car / Exit icon** pauses AA projection (keeping TLS alive) and lands on **OPi's Main Home screen (`HudPage::Main`)** (`[ YouTube ]`, `System Health`, `Display Preset`, QR, plus auto-retry for `bnep0`), where a floating translucent **`[ ◀ Android Auto ]`** pill resumes live AA on tap
+  - USB-A AOA2 host (`usb2..4`, strictly isolated from USB0) + fast-wake TCP `:5288`/`:5277` (`Condvar` + `50 ms` accept poll eliminating `~0.9 s` launch lag, `SO_RCVBUF = 262 KiB`, `SO_KEEPALIVE`), TLS 1.2 (`rustls`), GAL `1.7`, zero-copy H.264 pass-through (`bridge-core::wait_pop_or_wake`), cached cert status, lossless priority `CH_INPUT` queue, bidirectional `CH_MIC`, and dynamic HID media keys
+  - **`5 GHz (ch 149)` Default AP + Classic Car BT (`0x260420`, `Privacy = off`), `HFP` Auto-Reconnect & Dual BT PAN (`br-pan` / `bnep0`):** Default non-DFS `5 GHz ch 149` separates Wireless AA from single-antenna `UWE5622` Bluetooth (`2.4 GHz`, removing RF contention; `cp2aa-wifi-band set 2.4g` fallback included); `cp2aa-bt-init` settles cleanly post-`aw859a-bluetooth` (`--noplugin=...,hostname`, no `Busy`/`Rejected` races), auto-trusts phones, dials `HFP_AG` (`0x111F`) -> `HFP_HF` (`0x111E`) with `[3s..30s]` exact `sleep_until` pocket reconnect, registers inbound **`PANU` (`0x1115`)** on `br-pan`, and runs `!aa_active`-gated outbound **`NAP`** (`5s -> 10s -> 15s` backoff + **`Retry BT Net`** / `nudge_bt_pan` + exact `bt_pan_last_error` + `bluetoothd` journal capture) feeding `br-pan`/`bnep0` (`MTUBytes=1440`, `RouteMetric=200`) + IPv4 `FallbackDNS` (`1.1.1.1 8.8.8.8`) + `/etc/nsswitch.conf` (`hosts: files dns`)
+  - **Native Car-Icon -> Main Home (`VIDEO_FOCUS_NATIVE` <-> `VIDEO_FOCUS_PROJECTED`):** Zero invisible corner/edge gesture interception inside AA (`100%` of AA touches pass straight to Android Auto); tapping Android Auto's native **Car / Exit icon** pauses AA projection (keeping TLS alive) and lands on **OPi's Main Home screen (`HudPage::Main`)** (`[ YouTube ]`, `System Health`, `Display Preset`, QR, plus passive PAN nudge), where a floating translucent **`[ ◀ Android Auto ]`** pill resumes live AA on tap
 - **Built-in Board-Native YouTube Engine (`cp2aa-daemon::youtube`, Zero Companion App):**
-  - Auto-triggers BT PAN + `3.5 s` online wait before failing fast offline; non-blocking incremental search publishes InnerTube `youtubei/v1/search` text in `< 0.5 s` while `144×81` JPEG thumbnails (`zune-jpeg`) fill asynchronously (`--js-runtimes deno` + `30 s` bounded `yt-dlp` fallback + IPv4 `-4`/`--force-ipv4` on IPv4-only `bnep0`); extracts/plays via `/data/bin/yt-dlp` + `ffmpeg` + static **Deno** (`/usr/local/bin/deno`)
-  - Streams **`format_id == "18"` (`360p` Baseline `-c:v copy` zero-transcode)** on BT Tethering / `Auto` / `360p` (and `520k` `bnep0`-capped `libx264 -preset ultrafast` for `480p`), demuxed by a pure-Rust FLV/AVCC parser feeding `VideoSource::Youtube` + `48 kHz` stereo PCM (`AudioRing` flushed on pause/stop/seek), atomic IDR handoff between the `5 s` Player Overlay and Fullscreen (`0` black flash), AA audio muting, and MG3 `MediaKey` transport controls
+  - Auto-triggers BT PAN with smart PAN-aware timing (`1.2 s` fast exit if no `bnep*`/carrier-up `br-pan`, up to `5.5 s` when awaiting PAN DHCP); one-shot HTTP `Date:` wall-clock sync on online transition; non-blocking incremental search publishes InnerTube `youtubei/v1/search` text in `< 0.5 s` while `144×81` JPEG thumbnails (`zune-jpeg`) fill asynchronously (`--js-runtimes deno` + `30 s` bounded `yt-dlp` fallback + IPv4 `-4`/`--force-ipv4` on IPv4-only `bnep*`/`br-pan` + bounded `ExtractedMedia` LRU cache); extracts/plays via `/data/bin/yt-dlp` + `ffmpeg` (`-rw_timeout 15000000`) + static **Deno** (`/usr/local/bin/deno`)
+  - Streams **`format_id == "18"` (`360p` Baseline `-c:v copy` zero-transcode)** on BT Tethering / `Auto` / `360p` (and `520k` PAN-capped `libx264 -preset ultrafast` for `480p`), demuxed by a pure-Rust FLV/AVCC parser feeding `VideoSource::Youtube` + `48 kHz` stereo PCM (`AudioRing` flushed on pause/stop/seek), atomic IDR handoff between the `5 s` Player Overlay and Fullscreen (`0` black flash), AA audio muting, and MG3 `MediaKey` transport controls
 - **Thai + English `800×480` Standby HUD & Web Remote (`http://192.168.50.1`):**
-  - Embedded `Roboto` + `NotoSansThai` (`OFL-1.1`) glyph fallback rendering Thai/English titles across the Main Home screen, `2×2` YouTube Browse grid (`Retry BT Net` banner when offline), QWERTY Keyboard, `5 s` translucent Player Overlay, **System Diagnostics** (`BT PAN bnep0`, `Retry BT Net`, `[ Update YouTube ]`, snapshot trigger), Display Presets, cached QR rendering, and 2-tap **Restart Bridge**
+  - Embedded `Roboto` + `NotoSansThai` (`OFL-1.1`) glyph fallback rendering Thai/English titles across the Main Home screen, `2×2` YouTube Browse grid (prioritizing live `bt_pan_last_error` + OPPO setup hint when offline + **`Retry BT Net`** button), QWERTY Keyboard, `5 s` translucent Player Overlay, **System Diagnostics** (`BT PAN`, `Retry BT Net`, `[ Update YouTube ]`, snapshot trigger), non-blocking **Display Preset** save, cached QR rendering, and 2-tap **Restart Bridge**
   - Sleek Web Remote (`http://192.168.50.1/`) usable from any phone/passenger browser without installing an app: YouTube search/URL paste/playback controls, `bnep0` live status + **`Retry Bluetooth Tethering`** (`POST /api/bt/pan-retry`, showing `bt_pan_last_error`), `5G / 2.4G` Wi-Fi Band controls, optional **Wi-Fi Hotspot Client Mode** (`cp2aa-wifi-mode`), AA TLS cert status/upload, bounded wear-safe logs (`<= 16.2 MiB`), and 1-click ELF OTA upload
 
 > **Phone Setup / Upgrade Tip (`OPPO` / `ColorOS` & Prior Pairings):** On Android, enable **both** *Hotspot & Tethering -> Bluetooth tethering* **and** *Bluetooth -> `OPi-CP2AA` -> **Allow internet access*** (`Internet access` toggle) so BT PAN `bnep0` connects cleanly. If previously paired to `v0.8.0`/`v0.8.1`, **Forget / Unpair `OPi-CP2AA`** once so Android drops cached Class `0x240408`/`0x240420` and refreshes **`Class = 0x260420` (Car + Networking)** + **`HFP_HF` (`0x111E`)**.
@@ -38,7 +38,7 @@ make lint
 make test
 make build-daemon
 
-# Build complete v0.8.2 Armbian SD card image (3072 MiB with yt-dlp, deno, ffmpeg, wpa_supplicant)
+# Build complete v0.8.3 Armbian SD card image (3072 MiB with yt-dlp, deno, ffmpeg, wpa_supplicant)
 make build-image
 
 # Push daemon OTA over Wi-Fi AP (192.168.50.1, Wi-Fi password default: 88888888)
@@ -63,7 +63,7 @@ On Windows PowerShell (no `make` required for Rust/OTA/certs):
 
 | Branch | Release | Target Use Case |
 |---|---|---|
-| **`main`** | **`v0.8.2`** | **Zero-App `5 GHz ch 149` Wireless AA (`0x260420` Car+Net, `0x111E` HFP_HF) + BT PAN (`bnep0`) + YouTube (`Deno`)** |
+| **`main`** | **`v0.8.3`** | **Zero-App `5 GHz ch 149` Wireless AA (`0x260420` Car+Net, `Privacy=off`, HFP Fast-Reconnect) + Dual BT PAN (`br-pan`/`bnep0`) + YouTube (`Deno`)** |
 | `release/v0.7` | `v0.7.0` | Companion APK (`0xC2AA` `:5290` Direct Cast + Screen Mirror Blackout) + Wireless AA |
 | `release/v0.6` | `v0.6.1` | Lean Phase 1 CarPlay <-> Wired/TCP AA + Standby HUD (`overlayroot` + `/boot ro` + `SoftUsbReset` fixed) |
 
@@ -71,10 +71,10 @@ On Windows PowerShell (no `make` required for Rust/OTA/certs):
 
 ## Documentation
 
-- [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — Hardware isolation, `bnep0` BT PAN + `systemd-resolved`, USB0 role switch, `cp2aa-daemon::youtube`, and AA `VIDEO_FOCUS_NATIVE` switching
-- [`docs/DEBUGGING_GUIDE.md`](./docs/DEBUGGING_GUIDE.md) — BT Tethering (`Retry BT Net`), `5 GHz` default vs `2.4 GHz` AP fallback / Wi-Fi Hotspot Client mode (`cp2aa-wifi-mode`), `dev` mode (`192.168.66.1`), OTA updates, and logs
-- [`docs/MG3_TESTING.md`](./docs/MG3_TESTING.md) — In-car verification checklist (`v0.8.2`: BT Car+Net Forget/Re-pair & Allow Internet Access, `5 GHz` Wireless AA, Car-Icon -> Main Home <-> Return Bubble, Built-in YouTube, BT Tethering / Hotspot Client)
-- [`docs/PHASE2_ROADMAP.md`](./docs/PHASE2_ROADMAP.md) — Hardware boundaries (`UWE5622`, `sunxi-cedrus`, `AirPlay 210.81`) across `v0.6.1` -> `v0.7.0` -> `v0.8.2` and future directions
+- [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — Hardware isolation, dual BT PAN (`br-pan`/`bnep0`) + `systemd-resolved`, USB0 role switch, `cp2aa-daemon::youtube`, and lossless AA `CH_INPUT` / `VIDEO_FOCUS_NATIVE` switching
+- [`docs/DEBUGGING_GUIDE.md`](./docs/DEBUGGING_GUIDE.md) — BT Tethering (`Retry BT Net` / `br-pan`), `5 GHz` default vs `2.4 GHz` AP fallback / Wi-Fi Hotspot Client mode (`cp2aa-wifi-mode`), `dev` mode (`192.168.66.1`), OTA updates, and logs
+- [`docs/MG3_TESTING.md`](./docs/MG3_TESTING.md) — In-car verification checklist (`v0.8.3`: BT Car+Net Forget/Re-pair & Allow Internet Access, `5 GHz` Wireless AA, Car-Icon -> Main Home <-> Return Bubble, Built-in YouTube, BT Tethering / Hotspot Client)
+- [`docs/PHASE2_ROADMAP.md`](./docs/PHASE2_ROADMAP.md) — Hardware boundaries (`UWE5622`, `sunxi-cedrus`, `AirPlay 210.81`) across `v0.6.1` -> `v0.7.0` -> `v0.8.3` and future directions
 - [`HANDOFF.md`](./HANDOFF.md) — Release/build verification status and hardware investigation log
 
 ---

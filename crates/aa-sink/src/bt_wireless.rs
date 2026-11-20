@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 pub const AA_WIRELESS_UUID: &str = "4de17a00-52cb-11e6-bdf4-0800200c9a66";
 pub const HFP_HF_UUID: &str = "0000111e-0000-1000-8000-00805f9b34fb";
 pub const HFP_AG_UUID: &str = "0000111f-0000-1000-8000-00805f9b34fb";
+pub const BT_PANU_UUID: &str = "00001115-0000-1000-8000-00805f9b34fb";
 pub const BT_NAP_UUID: &str = "00001116-0000-1000-8000-00805f9b34fb";
 pub const DEFAULT_HOSTAPD_CONF: &str = "/run/cp2aa/hostapd-wlan0.conf";
 pub const DEFAULT_WLAN_MAC_PATH: &str = "/sys/class/net/wlan0/address";
@@ -34,10 +35,12 @@ pub const BT_NAP_BASE_INTERVAL: Duration = Duration::from_secs(5);
 pub const BT_NAP_MAX_BACKOFF: Duration = Duration::from_secs(15);
 pub const BT_HFP_CONNECTED_BASE_INTERVAL: Duration = Duration::from_secs(15);
 pub const BT_HFP_CONNECTED_MAX_BACKOFF: Duration = Duration::from_secs(60);
-pub const BT_HFP_OFFLINE_BASE_INTERVAL: Duration = Duration::from_secs(20);
-pub const BT_HFP_OFFLINE_MAX_BACKOFF: Duration = Duration::from_secs(80);
+pub const BT_HFP_OFFLINE_SCHEDULE_SECS: &[u64] = &[3, 3, 4, 5, 5, 8, 10, 15, 20, 30];
+pub const BT_HFP_OFFLINE_BASE_INTERVAL: Duration = Duration::from_secs(3);
+pub const BT_HFP_OFFLINE_MAX_BACKOFF: Duration = Duration::from_secs(30);
 pub const BT_HFP_CONNECTED_SETTLE: Duration = Duration::from_secs(2);
 pub const BT_NAP_CONNECTED_SETTLE: Duration = Duration::from_secs(2);
+pub const BT_HFP_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 pub const BT_DBUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub const AA_SDP_RECORD: &str = concat!(
@@ -509,12 +512,13 @@ struct BackoffEntry {
     next_try_at: Instant,
 }
 
-/// Per-device exponential backoff for `ConnectProfile` (`30s..300s`) and BT PAN `NAP`
-/// (`15s..60s`) so unreachable devices do not churn BlueZ/HCI every poll tick.
+/// Per-device backoff for `ConnectProfile` (`30s..300s`), BT PAN `NAP` (`5s..15s`), and
+/// scheduled car-restart HFP reconnects (`[3, 3, 4, 5, 5, 8, 10, 15, 20, 30]s`).
 #[derive(Debug)]
 pub struct ConnectBackoffTracker {
     base: Duration,
     max: Duration,
+    schedule_secs: Option<&'static [u64]>,
     per_device: HashMap<String, BackoffEntry>,
 }
 
@@ -529,6 +533,26 @@ impl ConnectBackoffTracker {
         Self {
             base,
             max,
+            schedule_secs: None,
+            per_device: HashMap::new(),
+        }
+    }
+
+    pub fn with_schedule(schedule_secs: &'static [u64]) -> Self {
+        let base = schedule_secs
+            .first()
+            .copied()
+            .map(Duration::from_secs)
+            .unwrap_or(BT_HFP_OFFLINE_BASE_INTERVAL);
+        let max = schedule_secs
+            .last()
+            .copied()
+            .map(Duration::from_secs)
+            .unwrap_or(BT_HFP_OFFLINE_MAX_BACKOFF);
+        Self {
+            base,
+            max,
+            schedule_secs: Some(schedule_secs),
             per_device: HashMap::new(),
         }
     }
@@ -537,6 +561,13 @@ impl ConnectBackoffTracker {
         self.per_device
             .get(device_path)
             .is_none_or(|e| now >= e.next_try_at)
+    }
+
+    pub fn next_due_after(&self, now: Instant) -> Option<Duration> {
+        self.per_device
+            .values()
+            .filter_map(|e| e.next_try_at.checked_duration_since(now))
+            .min()
     }
 
     pub fn failure_count(&self, device_path: &str) -> u32 {
@@ -561,9 +592,18 @@ impl ConnectBackoffTracker {
         let failures = self
             .per_device
             .get(device_path)
-            .map_or(1, |e| e.failures.saturating_add(1).min(10));
-        let shift = (failures - 1).min(4);
-        let delay = self.base.saturating_mul(1u32 << shift).min(self.max);
+            .map_or(1, |e| e.failures.saturating_add(1));
+        let delay = if let Some(sched) = self.schedule_secs {
+            if sched.is_empty() {
+                self.base
+            } else {
+                let idx = ((failures - 1) as usize).min(sched.len() - 1);
+                Duration::from_secs(sched[idx])
+            }
+        } else {
+            let shift = (failures - 1).min(4);
+            self.base.saturating_mul(1u32 << shift).min(self.max)
+        };
         self.per_device.insert(
             device_path.to_string(),
             BackoffEntry {
@@ -625,6 +665,53 @@ pub fn is_invalid_args_dbus_error(err: &str) -> bool {
         || lower.contains("invalid args")
 }
 
+pub fn should_fallback_to_hfp_hf_uuid(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("notavailable")
+        || lower.contains("not available")
+        || lower.contains("doesnotexist")
+        || lower.contains("does not exist")
+        || is_invalid_args_dbus_error(err)
+}
+
+pub fn format_bt_pan_last_error(err_str: &str) -> String {
+    if err_str.contains("Input/output error") {
+        "Input/output error (enable Bluetooth Tethering + OPi-CP2AA Internet access on phone)"
+            .to_string()
+    } else {
+        err_str.to_string()
+    }
+}
+
+pub fn extract_bluetooth_pan_journal_lines(raw: &str) -> String {
+    let matches: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            let low = line.to_ascii_lowercase();
+            low.contains("bnep") || low.contains("network") || low.contains("pan")
+        })
+        .collect();
+    if matches.is_empty() {
+        return "<none>".to_string();
+    }
+    let start = matches.len().saturating_sub(6);
+    matches[start..].join(" | ")
+}
+
+pub fn sync_hfp_offline_backoff_with_link(
+    hfp_offline_backoff: &mut ConnectBackoffTracker,
+    hfp_up: bool,
+    aa_busy: bool,
+) -> bool {
+    if hfp_up || aa_busy {
+        hfp_offline_backoff.clear();
+        true
+    } else {
+        false
+    }
+}
+
 pub fn should_try_offline_hfp(
     certs_ready: bool,
     aa_busy: bool,
@@ -636,7 +723,19 @@ pub fn should_try_offline_hfp(
     certs_ready && !aa_busy && !hfp_active && !any_connected && !dev_connected && has_hfp_ag
 }
 
-/// Detect whether any BlueZ PAN `bnep*` interface exists and has link/up state in `sys_class_net`.
+fn iface_is_link_up(dir: &Path) -> bool {
+    let oper = std::fs::read_to_string(dir.join("operstate"))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let carrier = std::fs::read_to_string(dir.join("carrier"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    oper != "down" && (carrier == "1" || oper == "up")
+}
+
+/// Detect whether any BlueZ PAN `bnep*` interface (or bridged `br-pan`) exists and has link/up state in `sys_class_net`.
 pub fn detect_bt_pan_iface(sys_class_net: &Path) -> Option<String> {
     let Ok(entries) = std::fs::read_dir(sys_class_net) else {
         return None;
@@ -647,21 +746,19 @@ pub fn detect_bt_pan_iface(sys_class_net: &Path) -> Option<String> {
         .filter(|n| n.starts_with("bnep"))
         .collect();
     names.sort();
-    for name in names {
-        let dir = sys_class_net.join(&name);
-        let oper = std::fs::read_to_string(dir.join("operstate"))
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        let carrier = std::fs::read_to_string(dir.join("carrier"))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if oper != "down" && (carrier == "1" || oper == "up") {
-            return Some(name);
+    for name in &names {
+        let dir = sys_class_net.join(name);
+        if let Ok(target) = std::fs::read_link(dir.join("master")) {
+            let is_br_pan = target.file_name().is_some_and(|f| f == "br-pan")
+                || target.to_string_lossy().ends_with("/br-pan");
+            if is_br_pan && iface_is_link_up(&sys_class_net.join("br-pan")) {
+                return Some("br-pan".to_string());
+            }
         }
     }
-    None
+    names
+        .into_iter()
+        .find(|name| iface_is_link_up(&sys_class_net.join(name)))
 }
 
 // ── Linux BlueZ D-Bus Coordinator & Poll-Based RFCOMM Workers ────────────────
@@ -1080,13 +1177,19 @@ mod linux {
             });
     }
 
-    struct BluezPollState {
+    pub(super) struct BluezPollState {
         was_connected: HashMap<String, bool>,
         connected_since: HashMap<String, Instant>,
+        configured_adapters: std::collections::HashSet<String>,
         hfp_conn_backoff: ConnectBackoffTracker,
-        hfp_offline_backoff: ConnectBackoffTracker,
+        pub(super) hfp_offline_backoff: ConnectBackoffTracker,
         nap_backoff: ConnectBackoffTracker,
         last_nap_error: HashMap<String, String>,
+        last_hfp_offline_error: HashMap<String, String>,
+        startup_ticks: u8,
+        any_adapter_powered: bool,
+        has_paired_devices: bool,
+        any_connected: bool,
     }
 
     impl Default for BluezPollState {
@@ -1094,20 +1197,43 @@ mod linux {
             Self {
                 was_connected: HashMap::new(),
                 connected_since: HashMap::new(),
+                configured_adapters: std::collections::HashSet::new(),
                 hfp_conn_backoff: ConnectBackoffTracker::with_limits(
                     BT_HFP_CONNECTED_BASE_INTERVAL,
                     BT_HFP_CONNECTED_MAX_BACKOFF,
                 ),
-                hfp_offline_backoff: ConnectBackoffTracker::with_limits(
-                    BT_HFP_OFFLINE_BASE_INTERVAL,
-                    BT_HFP_OFFLINE_MAX_BACKOFF,
+                hfp_offline_backoff: ConnectBackoffTracker::with_schedule(
+                    BT_HFP_OFFLINE_SCHEDULE_SECS,
                 ),
                 nap_backoff: ConnectBackoffTracker::with_limits(
                     BT_NAP_BASE_INTERVAL,
                     BT_NAP_MAX_BACKOFF,
                 ),
                 last_nap_error: HashMap::new(),
+                last_hfp_offline_error: HashMap::new(),
+                startup_ticks: 0,
+                any_adapter_powered: false,
+                has_paired_devices: false,
+                any_connected: false,
             }
+        }
+    }
+
+    impl BluezPollState {
+        pub(super) fn next_wakeup_delay(&self, now: Instant, default_poll: Duration) -> Duration {
+            let min_due = [
+                self.hfp_offline_backoff.next_due_after(now),
+                self.hfp_conn_backoff.next_due_after(now),
+                self.nap_backoff.next_due_after(now),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let raw = match min_due {
+                Some(d) => d.min(default_poll),
+                None => default_poll,
+            };
+            raw.clamp(Duration::from_millis(250), Duration::from_secs(5))
         }
     }
 
@@ -1160,11 +1286,13 @@ mod linux {
             .await?;
 
         register_agent_and_profiles(&conn).await?;
-        configure_adapters(&conn).await?;
+        let mut poll_state = BluezPollState::default();
+        for adapter in configure_adapters(&conn).await? {
+            poll_state.configured_adapters.insert(adapter);
+        }
         status.lock().unwrap().bt_ready = true;
         tracing::info!("bt: BlueZ Agent1 + AA Wireless, HFP HF & BT PAN NAP maintainer ready");
 
-        let mut poll_state = BluezPollState::default();
         let mut was_paused_no_cert = false;
         while !stop.load(Ordering::Relaxed) {
             let force_pan_retry =
@@ -1188,6 +1316,7 @@ mod linux {
             } else if was_paused_no_cert {
                 was_paused_no_cert = false;
                 poll_state.hfp_offline_backoff.clear();
+                poll_state.last_hfp_offline_error.clear();
             }
             let _ = poll_devices_and_connect(
                 &conn,
@@ -1206,8 +1335,19 @@ mod linux {
             if shared.pan_retry_requested.load(Ordering::Acquire) {
                 continue;
             }
+            poll_state.startup_ticks = poll_state.startup_ticks.saturating_add(1);
+            let fast_startup = !poll_state.any_adapter_powered
+                || (poll_state.startup_ticks <= 8
+                    && !poll_state.any_connected
+                    && !poll_state.has_paired_devices);
+            let default_poll = if fast_startup {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(5)
+            };
+            let wait_for = poll_state.next_wakeup_delay(Instant::now(), default_poll);
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = tokio::time::sleep(wait_for) => {}
                 _ = shared.bt_notify.notified() => {}
             }
         }
@@ -1327,7 +1467,113 @@ mod linux {
         Ok(reply.body().deserialize()?)
     }
 
-    async fn configure_adapters(conn: &zbus::Connection) -> Result<()> {
+    async fn sync_br_pan_mac_with_adapter(adapter_path: &str) {
+        let adapter = adapter_path.rsplit('/').next().unwrap_or("hci0");
+        let hci_addr_path = Path::new("/sys/class/bluetooth")
+            .join(adapter)
+            .join("address");
+        let br_addr_path = Path::new("/sys/class/net/br-pan/address");
+        if !hci_addr_path.exists() || !br_addr_path.exists() {
+            return;
+        }
+        let Ok(hci_mac_raw) = std::fs::read_to_string(&hci_addr_path) else {
+            return;
+        };
+        let Some(hci_mac_upper) = format_bssid_upper(&hci_mac_raw) else {
+            return;
+        };
+        let hci_mac = hci_mac_upper.to_ascii_lowercase();
+        let cur_br_mac = std::fs::read_to_string(br_addr_path)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if cur_br_mac == hci_mac {
+            return;
+        }
+        let mut cmd = tokio::process::Command::new("ip");
+        cmd.args(["link", "set", "dev", "br-pan", "address", &hci_mac])
+            .kill_on_drop(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), cmd.output()).await;
+    }
+
+    async fn configure_adapter(conn: &zbus::Connection, path: &str) {
+        let _ = set_dbus_prop(
+            conn,
+            "org.bluez",
+            path,
+            "org.bluez.Adapter1",
+            "Powered",
+            Value::from(true),
+        )
+        .await;
+        let _ = set_dbus_prop(
+            conn,
+            "org.bluez",
+            path,
+            "org.bluez.Adapter1",
+            "Alias",
+            Value::from("OPi-CP2AA"),
+        )
+        .await;
+        let _ = set_dbus_prop(
+            conn,
+            "org.bluez",
+            path,
+            "org.bluez.Adapter1",
+            "PairableTimeout",
+            Value::from(0u32),
+        )
+        .await;
+        let _ = set_dbus_prop(
+            conn,
+            "org.bluez",
+            path,
+            "org.bluez.Adapter1",
+            "Pairable",
+            Value::from(true),
+        )
+        .await;
+        let _ = set_dbus_prop(
+            conn,
+            "org.bluez",
+            path,
+            "org.bluez.Adapter1",
+            "DiscoverableTimeout",
+            Value::from(0u32),
+        )
+        .await;
+        let _ = set_dbus_prop(
+            conn,
+            "org.bluez",
+            path,
+            "org.bluez.Adapter1",
+            "Discoverable",
+            Value::from(true),
+        )
+        .await;
+        sync_br_pan_mac_with_adapter(path).await;
+        if let Err(e) = conn
+            .call_method(
+                Some("org.bluez"),
+                path,
+                Some("org.bluez.NetworkServer1"),
+                "Register",
+                &("panu", "br-pan"),
+            )
+            .await
+        {
+            let msg = e.to_string();
+            if !msg.contains("AlreadyExists") {
+                tracing::debug!(
+                    adapter = %path,
+                    uuid = BT_PANU_UUID,
+                    "bt: NetworkServer1.Register panu note: {msg}"
+                );
+            }
+        }
+    }
+
+    async fn configure_adapters(conn: &zbus::Connection) -> Result<Vec<String>> {
         let mut adapters = Vec::new();
         if let Ok(objs) = get_managed_objects(conn).await {
             for (path, ifaces) in objs {
@@ -1336,66 +1582,10 @@ mod linux {
                 }
             }
         }
-        if adapters.is_empty() {
-            adapters.push("/org/bluez/hci0".to_string());
+        for path in &adapters {
+            configure_adapter(conn, path).await;
         }
-        for path in adapters {
-            let _ = set_dbus_prop(
-                conn,
-                "org.bluez",
-                &path,
-                "org.bluez.Adapter1",
-                "Powered",
-                Value::from(true),
-            )
-            .await;
-            let _ = set_dbus_prop(
-                conn,
-                "org.bluez",
-                &path,
-                "org.bluez.Adapter1",
-                "Alias",
-                Value::from("OPi-CP2AA"),
-            )
-            .await;
-            let _ = set_dbus_prop(
-                conn,
-                "org.bluez",
-                &path,
-                "org.bluez.Adapter1",
-                "PairableTimeout",
-                Value::from(0u32),
-            )
-            .await;
-            let _ = set_dbus_prop(
-                conn,
-                "org.bluez",
-                &path,
-                "org.bluez.Adapter1",
-                "Pairable",
-                Value::from(true),
-            )
-            .await;
-            let _ = set_dbus_prop(
-                conn,
-                "org.bluez",
-                &path,
-                "org.bluez.Adapter1",
-                "DiscoverableTimeout",
-                Value::from(0u32),
-            )
-            .await;
-            let _ = set_dbus_prop(
-                conn,
-                "org.bluez",
-                &path,
-                "org.bluez.Adapter1",
-                "Discoverable",
-                Value::from(true),
-            )
-            .await;
-        }
-        Ok(())
+        Ok(adapters)
     }
 
     fn prop_bool(props: &HashMap<String, OwnedValue>, key: &str) -> bool {
@@ -1429,18 +1619,72 @@ mod linux {
         has_hfp_ag: bool,
     }
 
-    async fn call_connect_hfp_hf(conn: &zbus::Connection, dev_path: &str) -> bool {
+    async fn call_connect_profile_with_timeout(
+        conn: &zbus::Connection,
+        dev_path: &str,
+        uuid: &str,
+        timeout: Duration,
+    ) -> std::result::Result<(), String> {
+        let args = (uuid,);
         let fut = conn.call_method(
             Some("org.bluez"),
             dev_path,
             Some("org.bluez.Device1"),
             "ConnectProfile",
-            &(HFP_HF_UUID,),
+            &args,
         );
-        matches!(
-            tokio::time::timeout(BT_DBUS_CONNECT_TIMEOUT, fut).await,
-            Ok(Ok(_))
-        )
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_) => Err(format!(
+                "D-Bus Device1.ConnectProfile({uuid}) timeout after {}s",
+                timeout.as_secs()
+            )),
+        }
+    }
+
+    async fn connect_hfp_ag(
+        conn: &zbus::Connection,
+        dev_path: &str,
+    ) -> std::result::Result<&'static str, String> {
+        match call_connect_profile_with_timeout(conn, dev_path, HFP_AG_UUID, BT_HFP_CONNECT_TIMEOUT)
+            .await
+        {
+            Ok(()) => Ok("HFP AG"),
+            Err(ag_err) if should_fallback_to_hfp_hf_uuid(&ag_err) => {
+                match call_connect_profile_with_timeout(
+                    conn,
+                    dev_path,
+                    HFP_HF_UUID,
+                    BT_HFP_CONNECT_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(()) => Ok("HFP HF"),
+                    Err(hf_err) => Err(format!("HFP AG: {ag_err}; HFP HF: {hf_err}")),
+                }
+            }
+            Err(ag_err) => Err(ag_err),
+        }
+    }
+
+    async fn capture_bt_pan_journal_summary() -> String {
+        let mut cmd = tokio::process::Command::new("journalctl");
+        cmd.args(["-b", "-u", "bluetooth", "-n", "20", "--no-pager"])
+            .kill_on_drop(true);
+        match tokio::time::timeout(Duration::from_secs(1), cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                extract_bluetooth_pan_journal_lines(&text)
+            }
+            Ok(Ok(out)) => format!(
+                "(journalctl exit {}: {})",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+            Ok(Err(err)) => format!("(journalctl exec error: {err})"),
+            Err(_) => "(journalctl timeout after 1s)".to_string(),
+        }
     }
 
     async fn connect_bt_nap(
@@ -1493,12 +1737,44 @@ mod linux {
         let pan_iface = detect_bt_pan_iface(Path::new("/sys/class/net"));
         let objs = get_managed_objects(conn).await?;
         let now = Instant::now();
+        let mut seen_adapters = std::collections::HashSet::new();
+        let mut any_adapter_powered = false;
         let mut connected_name = None;
         let mut any_connected = false;
         let mut candidates = Vec::new();
         let mut seen_paths = std::collections::HashSet::new();
 
-        for (path, ifaces) in objs {
+        for (path, ifaces) in &objs {
+            let Some(adapter) = ifaces.get("org.bluez.Adapter1") else {
+                continue;
+            };
+            let path_str = path.to_string();
+            seen_adapters.insert(path_str.clone());
+            let powered = prop_bool(adapter, "Powered");
+            let discoverable = prop_bool(adapter, "Discoverable");
+            let pairable = prop_bool(adapter, "Pairable");
+            if powered {
+                any_adapter_powered = true;
+            }
+            let newly_seen = state.configured_adapters.insert(path_str.clone());
+            if newly_seen || !powered || !discoverable || !pairable {
+                tracing::info!(
+                    adapter = %path_str,
+                    newly_seen,
+                    powered,
+                    discoverable,
+                    pairable,
+                    "bt: configuring BlueZ adapter + PANU server"
+                );
+                configure_adapter(conn, &path_str).await;
+            }
+        }
+        state
+            .configured_adapters
+            .retain(|path| seen_adapters.contains(path));
+        state.any_adapter_powered = any_adapter_powered;
+
+        for (path, ifaces) in &objs {
             let Some(dev) = ifaces.get("org.bluez.Device1") else {
                 continue;
             };
@@ -1523,7 +1799,6 @@ mod linux {
                     state.nap_backoff.reset_device(&path_str);
                     state.last_nap_error.remove(&path_str);
                     state.hfp_conn_backoff.reset_device(&path_str);
-                    state.hfp_offline_backoff.reset_device(&path_str);
                 }
             } else {
                 state.connected_since.remove(&path_str);
@@ -1557,7 +1832,10 @@ mod linux {
             }
         }
         state.connected_since.retain(|k, _| seen_paths.contains(k));
+        state.was_connected.retain(|k, _| seen_paths.contains(k));
         candidates.sort_by_key(|c| !c.connected);
+        state.has_paired_devices = !candidates.is_empty();
+        state.any_connected = any_connected;
 
         {
             let mut st = shared.status.lock().unwrap();
@@ -1581,28 +1859,37 @@ mod linux {
             if should_try_connected_hfp(hfp_up, dev.connected, dev.has_hfp_ag, conn_for)
                 && state.hfp_conn_backoff.should_try(&dev.path, Instant::now())
             {
-                if call_connect_hfp_hf(conn, &dev.path).await {
-                    state
-                        .hfp_conn_backoff
-                        .record_success(&dev.path, Instant::now());
-                    hfp_up = true;
-                    tracing::info!(device = ?dev.label, "bt: ConnectProfile HFP HF succeeded");
-                } else {
-                    let next_wait = state
-                        .hfp_conn_backoff
-                        .record_failure(&dev.path, Instant::now());
-                    if state.hfp_conn_backoff.failure_count(&dev.path) == 1 {
-                        tracing::warn!(
+                match connect_hfp_ag(conn, &dev.path).await {
+                    Ok(profile) => {
+                        state
+                            .hfp_conn_backoff
+                            .record_success(&dev.path, Instant::now());
+                        hfp_up = true;
+                        tracing::info!(
                             device = ?dev.label,
-                            retry_in_s = next_wait.as_secs(),
-                            "bt: ConnectProfile HFP HF failed"
+                            profile,
+                            "bt: ConnectProfile HFP succeeded"
                         );
-                    } else {
-                        tracing::debug!(
-                            device = ?dev.label,
-                            retry_in_s = next_wait.as_secs(),
-                            "bt: ConnectProfile HFP HF deferred by backoff"
-                        );
+                    }
+                    Err(err) => {
+                        let next_wait = state
+                            .hfp_conn_backoff
+                            .record_failure(&dev.path, Instant::now());
+                        if state.hfp_conn_backoff.failure_count(&dev.path) == 1 {
+                            tracing::warn!(
+                                device = ?dev.label,
+                                error = %err,
+                                retry_in_s = next_wait.as_secs(),
+                                "bt: ConnectProfile HFP failed"
+                            );
+                        } else {
+                            tracing::debug!(
+                                device = ?dev.label,
+                                error = %err,
+                                retry_in_s = next_wait.as_secs(),
+                                "bt: ConnectProfile HFP deferred by backoff"
+                            );
+                        }
                     }
                 }
             }
@@ -1640,20 +1927,24 @@ mod linux {
                             .insert(dev.path.clone(), err_str.clone())
                             .as_deref()
                             != Some(err_str.as_str());
-                        shared.status.lock().unwrap().bt_pan_last_error = Some(err_str.clone());
+                        let formatted_err = format_bt_pan_last_error(&err_str);
+                        shared.status.lock().unwrap().bt_pan_last_error =
+                            Some(formatted_err.clone());
                         if attempt == 1 || err_changed {
+                            let bt_journal = capture_bt_pan_journal_summary().await;
                             tracing::warn!(
                                 device = ?dev.label,
                                 attempt,
-                                error = %err_str,
+                                error = %formatted_err,
                                 retry_in_s = next_wait.as_secs(),
+                                bt_journal = %bt_journal,
                                 "bt: Network1 NAP failed (enable Bluetooth tethering + Allow internet access on phone)"
                             );
                         } else if attempt % 6 == 0 {
                             tracing::info!(
                                 device = ?dev.label,
                                 attempt,
-                                error = %err_str,
+                                error = %formatted_err,
                                 retry_in_s = next_wait.as_secs(),
                                 "bt: Network1 NAP retry failed"
                             );
@@ -1661,7 +1952,7 @@ mod linux {
                             tracing::debug!(
                                 device = ?dev.label,
                                 attempt,
-                                error = %err_str,
+                                error = %formatted_err,
                                 retry_in_s = next_wait.as_secs(),
                                 "bt: Network1 NAP deferred by backoff"
                             );
@@ -1669,6 +1960,10 @@ mod linux {
                     }
                 }
             }
+        }
+
+        if sync_hfp_offline_backoff_with_link(&mut state.hfp_offline_backoff, hfp_up, aa_busy) {
+            state.last_hfp_offline_error.clear();
         }
 
         for dev in &candidates {
@@ -1685,33 +1980,48 @@ mod linux {
             {
                 let first_try = state.hfp_offline_backoff.failure_count(&dev.path) == 0;
                 if first_try {
-                    tracing::info!(device = ?dev.label, "bt: attempting HFP HF pocket reconnect");
+                    tracing::info!(device = ?dev.label, "bt: attempting HFP pocket reconnect");
                 }
-                if call_connect_hfp_hf(conn, &dev.path).await {
-                    state
-                        .hfp_offline_backoff
-                        .record_success(&dev.path, Instant::now());
-                    tracing::info!(
-                        device = ?dev.label,
-                        "bt: ConnectProfile HFP HF pocket reconnect succeeded"
-                    );
-                    break;
-                } else {
-                    let next_wait = state
-                        .hfp_offline_backoff
-                        .record_failure(&dev.path, Instant::now());
-                    if first_try {
+                match connect_hfp_ag(conn, &dev.path).await {
+                    Ok(profile) => {
+                        state
+                            .hfp_offline_backoff
+                            .record_success(&dev.path, Instant::now());
+                        state.last_hfp_offline_error.remove(&dev.path);
                         tracing::info!(
                             device = ?dev.label,
-                            retry_in_s = next_wait.as_secs(),
-                            "bt: HFP HF pocket reconnect deferred by backoff"
+                            profile,
+                            "bt: ConnectProfile HFP pocket reconnect succeeded"
                         );
-                    } else {
-                        tracing::debug!(
-                            device = ?dev.label,
-                            retry_in_s = next_wait.as_secs(),
-                            "bt: HFP HF pocket reconnect deferred by backoff"
-                        );
+                        break;
+                    }
+                    Err(err) => {
+                        let next_wait = state
+                            .hfp_offline_backoff
+                            .record_failure(&dev.path, Instant::now());
+                        let attempt = state.hfp_offline_backoff.failure_count(&dev.path);
+                        let err_changed = state
+                            .last_hfp_offline_error
+                            .insert(dev.path.clone(), err.clone())
+                            .as_deref()
+                            != Some(err.as_str());
+                        if attempt <= 3 || attempt % 5 == 0 || err_changed {
+                            tracing::info!(
+                                device = ?dev.label,
+                                attempt,
+                                error = %err,
+                                retry_in_s = next_wait.as_secs(),
+                                "bt: HFP pocket reconnect failed; scheduled retry"
+                            );
+                        } else {
+                            tracing::debug!(
+                                device = ?dev.label,
+                                attempt,
+                                error = %err,
+                                retry_in_s = next_wait.as_secs(),
+                                "bt: HFP pocket reconnect deferred by backoff"
+                            );
+                        }
                     }
                 }
             }
@@ -2072,23 +2382,18 @@ mod tests {
             Duration::from_secs(60)
         );
 
-        let mut hfp_off = ConnectBackoffTracker::with_limits(
-            BT_HFP_OFFLINE_BASE_INTERVAL,
-            BT_HFP_OFFLINE_MAX_BACKOFF,
-        );
-        assert_eq!(hfp_off.record_failure(dev, t0), Duration::from_secs(20));
-        assert_eq!(
-            hfp_off.record_failure(dev, t0 + Duration::from_secs(20)),
-            Duration::from_secs(40)
-        );
-        assert_eq!(
-            hfp_off.record_failure(dev, t0 + Duration::from_secs(60)),
-            Duration::from_secs(80)
-        );
-        assert_eq!(
-            hfp_off.record_failure(dev, t0 + Duration::from_secs(140)),
-            Duration::from_secs(80)
-        );
+        let mut hfp_off = ConnectBackoffTracker::with_schedule(BT_HFP_OFFLINE_SCHEDULE_SECS);
+        let mut cursor = t0;
+        for &expected_s in &[3u64, 3, 4, 5, 5, 8, 10, 15, 20, 30, 30] {
+            let step = hfp_off.record_failure(dev, cursor);
+            assert_eq!(step, Duration::from_secs(expected_s));
+            assert!(!hfp_off.should_try(
+                dev,
+                cursor + Duration::from_secs(expected_s.saturating_sub(1))
+            ));
+            cursor += step;
+            assert!(hfp_off.should_try(dev, cursor));
+        }
     }
 
     #[test]
@@ -2159,6 +2464,24 @@ mod tests {
         std::fs::write(dir3.join("bnep1/operstate"), "up\n").unwrap();
         assert_eq!(super::detect_bt_pan_iface(&dir3).as_deref(), Some("bnep1"));
 
+        #[cfg(unix)]
+        {
+            // 4. `bnep0` enslaved to live `br-pan` (`master -> ../br-pan`) -> Some("br-pan")
+            let dir4 = root.join("case4");
+            std::fs::create_dir_all(dir4.join("br-pan")).unwrap();
+            std::fs::write(dir4.join("br-pan/operstate"), "up\n").unwrap();
+            std::fs::create_dir_all(dir4.join("bnep0")).unwrap();
+            std::fs::write(dir4.join("bnep0/operstate"), "unknown\n").unwrap();
+            std::fs::write(dir4.join("bnep0/carrier"), "1\n").unwrap();
+            std::os::unix::fs::symlink("../br-pan", dir4.join("bnep0/master")).unwrap();
+            assert_eq!(super::detect_bt_pan_iface(&dir4).as_deref(), Some("br-pan"));
+
+            // 5. `br-pan` down while `bnep0` is up -> falls back to standalone `bnep0`
+            std::fs::write(dir4.join("br-pan/operstate"), "down\n").unwrap();
+            std::fs::write(dir4.join("br-pan/carrier"), "0\n").unwrap();
+            assert_eq!(super::detect_bt_pan_iface(&dir4).as_deref(), Some("bnep0"));
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2212,5 +2535,138 @@ mod tests {
         assert!(!super::is_invalid_args_dbus_error(
             "org.bluez.Error.Failed: Input/output error"
         ));
+    }
+
+    #[test]
+    fn bt_pan_error_formatting_journal_filter_and_hfp_fallback() {
+        assert_eq!(
+            super::format_bt_pan_last_error("org.bluez.Error.Failed: Input/output error"),
+            "Input/output error (enable Bluetooth Tethering + OPi-CP2AA Internet access on phone)"
+        );
+        assert_eq!(
+            super::format_bt_pan_last_error("org.bluez.Error.NotReady: Resource Not Ready"),
+            "org.bluez.Error.NotReady: Resource Not Ready"
+        );
+
+        assert_eq!(
+            super::extract_bluetooth_pan_journal_lines(" unrelated log\nstarting bluetoothd\n"),
+            "<none>"
+        );
+        let sample = "\
+line 0 noise
+bluetoothd: bnep0 disconnected
+bluetoothd: network setup 1
+bluetoothd: panu bridge 2
+bluetoothd: unrelated line
+bluetoothd: network setup 3
+bluetoothd: bnep0 err 4
+bluetoothd: pan failed 5
+bluetoothd: network final 6
+bluetoothd: bnep0 final 7
+";
+        assert_eq!(
+            super::extract_bluetooth_pan_journal_lines(sample),
+            "bluetoothd: panu bridge 2 | bluetoothd: network setup 3 | bluetoothd: bnep0 err 4 | bluetoothd: pan failed 5 | bluetoothd: network final 6 | bluetoothd: bnep0 final 7"
+        );
+
+        assert!(super::should_fallback_to_hfp_hf_uuid(
+            "org.bluez.Error.NotAvailable: Operation currently not available"
+        ));
+        assert!(super::should_fallback_to_hfp_hf_uuid(
+            "org.bluez.Error.DoesNotExist: Does Not Exist"
+        ));
+        assert!(super::should_fallback_to_hfp_hf_uuid(
+            "org.bluez.Error.InvalidArguments: Invalid arguments in method call"
+        ));
+        assert!(!super::should_fallback_to_hfp_hf_uuid(
+            "org.bluez.Error.Failed: Input/output error"
+        ));
+        assert!(!super::should_fallback_to_hfp_hf_uuid(
+            "org.bluez.Error.AlreadyConnected: Already Connected"
+        ));
+    }
+
+    #[test]
+    fn hfp_offline_backoff_preserved_across_acl_flicker_until_link_ready() {
+        let mut hfp_off =
+            super::ConnectBackoffTracker::with_schedule(super::BT_HFP_OFFLINE_SCHEDULE_SECS);
+        let dev = "/org/bluez/hci0/dev_11_22_33_44_55_66";
+        let t0 = Instant::now();
+        assert_eq!(hfp_off.record_failure(dev, t0), Duration::from_secs(3));
+        assert_eq!(
+            hfp_off.record_failure(dev, t0 + Duration::from_secs(3)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            hfp_off.record_failure(dev, t0 + Duration::from_secs(6)),
+            Duration::from_secs(4)
+        );
+        assert_eq!(hfp_off.failure_count(dev), 3);
+
+        // Next due time reflects the 4s backoff cleanly.
+        assert_eq!(
+            hfp_off.next_due_after(t0 + Duration::from_secs(7)),
+            Some(Duration::from_secs(3))
+        );
+
+        // Transient ACL flicker (neither HFP SLC nor AA session up) preserves accumulated backoff.
+        assert!(!super::sync_hfp_offline_backoff_with_link(
+            &mut hfp_off,
+            false,
+            false
+        ));
+        assert_eq!(hfp_off.failure_count(dev), 3);
+
+        // Reset occurs once HFP SLC comes up, or once AA session becomes active.
+        assert!(super::sync_hfp_offline_backoff_with_link(
+            &mut hfp_off,
+            true,
+            false
+        ));
+        assert_eq!(hfp_off.failure_count(dev), 0);
+
+        assert_eq!(hfp_off.record_failure(dev, t0), Duration::from_secs(3));
+        assert!(super::sync_hfp_offline_backoff_with_link(
+            &mut hfp_off,
+            false,
+            true
+        ));
+        assert_eq!(hfp_off.failure_count(dev), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bluez_poll_state_next_wakeup_delay_avoids_overshoot() {
+        let mut state = super::linux::BluezPollState::default();
+        let dev = "/org/bluez/hci0/dev_11_22_33_44_55_66";
+        let t0 = Instant::now();
+
+        // With no active timers, default_poll is clamped inside 250ms..=5s.
+        assert_eq!(
+            state.next_wakeup_delay(t0, Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            state.next_wakeup_delay(t0, Duration::from_millis(500)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            state.next_wakeup_delay(t0, Duration::from_millis(100)),
+            Duration::from_millis(250)
+        );
+
+        // An HFP offline failure scheduling a 3s retry wakes at 3s rather than overshooting to 5s.
+        assert_eq!(
+            state.hfp_offline_backoff.record_failure(dev, t0),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            state.next_wakeup_delay(t0, Duration::from_secs(5)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            state.next_wakeup_delay(t0 + Duration::from_millis(2950), Duration::from_secs(5)),
+            Duration::from_millis(250)
+        );
     }
 }

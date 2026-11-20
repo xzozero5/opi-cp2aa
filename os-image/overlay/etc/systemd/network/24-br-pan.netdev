@@ -1,0 +1,4 @@
+[NetDev]
+Name=br-pan
+Kind=bridge
+MTUBytes=1440

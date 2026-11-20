@@ -96,7 +96,42 @@ iface_ipv4() {
         | awk '{print $4}' | cut -d/ -f1 | head -n1 || true
 }
 
+iface_is_up() {
+    _if=$1
+    [ -d "$SYS_NET/$_if" ] || return 1
+    _ip4=$(iface_ipv4 "$_if" || true)
+    _oper=$(tr -d '\r\n' < "$SYS_NET/$_if/operstate" 2>/dev/null || true)
+    _car=$(tr -d '\r\n' < "$SYS_NET/$_if/carrier" 2>/dev/null || true)
+    [ "$_oper" = "up" ] || [ "$_car" = "1" ] || { [ -n "$_ip4" ] && [ "$_oper" != "down" ]; }
+}
+
 find_bnep_iface() {
+    if [ -d "$SYS_NET/br-pan" ]; then
+        for d in "$SYS_NET"/bnep*; do
+            [ -d "$d" ] || continue
+            _master=$(readlink "$d/master" 2>/dev/null || true)
+            if [ "${_master##*/}" = "br-pan" ] || [ -e "$SYS_NET/br-pan/brif/${d##*/}" ]; then
+                if iface_is_up br-pan; then
+                    printf 'br-pan'
+                    return 0
+                fi
+            fi
+        done
+        _br_oper=$(tr -d '\r\n' < "$SYS_NET/br-pan/operstate" 2>/dev/null || true)
+        _br_car=$(tr -d '\r\n' < "$SYS_NET/br-pan/carrier" 2>/dev/null || true)
+        if [ "$_br_car" = "1" ] && [ "$_br_oper" != "down" ]; then
+            printf 'br-pan'
+            return 0
+        fi
+    fi
+    for d in "$SYS_NET"/bnep*; do
+        [ -d "$d" ] || continue
+        _bname=${d##*/}
+        if iface_is_up "$_bname"; then
+            printf '%s' "$_bname"
+            return 0
+        fi
+    done
     if [ -d "$SYS_NET/bnep0" ]; then
         printf 'bnep0'
         return 0
@@ -137,9 +172,7 @@ print_status() {
     bnep_dev=$(find_bnep_iface || true)
     if [ -n "$bnep_dev" ]; then
         bnep_ip=$(iface_ipv4 "$bnep_dev" || true)
-        oper=$(tr -d '\r\n' < "$SYS_NET/$bnep_dev/operstate" 2>/dev/null || true)
-        carrier=$(tr -d '\r\n' < "$SYS_NET/$bnep_dev/carrier" 2>/dev/null || true)
-        if [ "$oper" = "up" ] || [ "$carrier" = "1" ] || { [ -n "$bnep_ip" ] && [ "$oper" != "down" ]; }; then
+        if iface_is_up "$bnep_dev"; then
             bnep_up=true
         fi
     fi

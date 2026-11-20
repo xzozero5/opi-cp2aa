@@ -21,20 +21,24 @@ echo;  echo "## net addrs"; ip -br addr 2>/dev/null
 echo;  echo "## ip route"; ip route show 2>/dev/null; ip -6 route show default 2>/dev/null
 echo;  echo "## resolv.conf & resolved"; ls -la /etc/resolv.conf 2>/dev/null; cat /etc/resolv.conf 2>/dev/null; resolvectl status 2>/dev/null
 echo;  echo "## bnep / bluetooth PAN"
-for d in /sys/class/net/bnep*; do
+for d in /sys/class/net/br-pan /sys/class/net/bnep*; do
     [ -e "$d" ] || continue
     b=$(basename "$d")
     echo "$b: operstate=$(cat "$d/operstate" 2>/dev/null) carrier=$(cat "$d/carrier" 2>/dev/null) mtu=$(cat "$d/mtu" 2>/dev/null)"
     ip addr show dev "$b" 2>/dev/null
 done
 btmgmt --index 0 info 2>/dev/null
+hciconfig -a 2>/dev/null
+timeout 3 bluetoothctl show </dev/null 2>/dev/null
+timeout 3 bluetoothctl devices Paired </dev/null 2>/dev/null
+echo; echo "## journal: bluetooth (this boot)"; journalctl -b -u bluetooth -n 80 --no-pager 2>/dev/null
 echo;  echo "## /sys/class/net"; ls -l /sys/class/net/ 2>/dev/null
 
 echo; echo "## rfkill"; rfkill list 2>/dev/null
 echo; echo "## iw dev"; iw dev 2>/dev/null
 echo; echo "## iw reg get"; iw reg get 2>/dev/null
 
-echo; echo "## loaded wifi modules"; lsmod 2>/dev/null | grep -iE 'sprd|uwe|cfg80211|mac80211|unisoc'
+echo; echo "## loaded wifi modules"; lsmod 2>/dev/null | grep -iE 'sprd|uwe|cfg80211|mac80211|unisoc|bnep|rfcomm|bluetooth'
 echo; echo "## firmware files (sprd/uwe/wcn/sdio wifi)"
 ls -la /lib/firmware/ 2>/dev/null | grep -iE 'sprd|uwe|wcn|sc2355|aw85|ap6|bcm|unisoc'
 find /lib/firmware \( -iname '*sprd*' -o -iname '*wcn*' -o -iname '*uwe*' -o -iname '*unisoc*' -o -iname '*aw85*' \) 2>/dev/null

@@ -5,6 +5,10 @@ set -euxo pipefail
 
 # 1. Root FS overlay (systemd units, hostapd/dnsmasq, sshd drop-ins, scripts, daemon binaries)
 cp -a /tmp/overlay/rootfs/. /
+while IFS= read -r -d '' d; do
+    rel=${d#/tmp/overlay/rootfs}
+    chmod 0755 "${rel:-/}"
+done < <(find /tmp/overlay/rootfs -type d -print0)
 chmod 0755 /usr/local/sbin/* /usr/local/bin/*
 chmod 0755 /usr/local/sbin/cp2aa-wifi-mode
 
@@ -35,7 +39,8 @@ chmod 0644 /etc/systemd/system/hostapd@wlan0.service.d/10-cp2aa.conf \
     /etc/systemd/resolved.conf.d/10-cp2aa.conf \
     /etc/systemd/journald.conf.d/10-cp2aa.conf /etc/systemd/system/cp2aa-*.service \
     /etc/systemd/system/dnsmasq-cp2aa@.service /etc/systemd/network/* \
-    /etc/systemd/network/25-bnep.network \
+    /etc/systemd/network/05-eth0.network /etc/systemd/network/24-br-pan.netdev \
+    /etc/systemd/network/24-br-pan.network /etc/systemd/network/25-bnep.network \
     /etc/udev/rules.d/*.rules /etc/sysctl.d/90-cp2aa.conf \
     /etc/initramfs-tools/conf.d/* /etc/initramfs-tools/modules \
     /etc/hostapd/wlan0.conf /etc/bluetooth/main.conf /etc/modules-load.d/cp2aa-bt.conf /etc/cp2aa/*.conf \
@@ -47,6 +52,7 @@ if [ -d /etc/cp2aa/aa ]; then
     [ -f /etc/cp2aa/aa/headunit.crt ] && chmod 0644 /etc/cp2aa/aa/headunit.crt
     [ -f /etc/cp2aa/aa/headunit.key ] && chmod 0600 /etc/cp2aa/aa/headunit.key
 fi
+[ -d /etc/bluetooth ] && chmod 0555 /etc/bluetooth
 
 # 3c. Pin Avahi away from usb0 (persistent under working overlayroot=tmpfs)
 if [ -f /etc/avahi/avahi-daemon.conf ]; then

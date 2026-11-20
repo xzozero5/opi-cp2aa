@@ -4,7 +4,7 @@ set -euo pipefail
 image=$(realpath "${1:?Usage: verify-rom.sh IMAGE.img}")
 workspace=${2:-/work}
 default_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$workspace/Cargo.toml" | head -n1)
-expected_version=${3:-${default_version:-0.8.0}}
+expected_version=${3:-${default_version:-0.8.3}}
 verify_dir=$(mktemp -d /tmp/cp2aa-verify.XXXXXX)
 boot_loop=
 root_loop=
@@ -15,6 +15,7 @@ cleanup() {
     mountpoint -q "$verify_dir/root" && umount "$verify_dir/root" || true
     [ -z "$boot_loop" ] || losetup -d "$boot_loop"
     [ -z "$root_loop" ] || losetup -d "$root_loop"
+    rm -rf "$verify_dir/mock_net" 2>/dev/null || true
     rmdir "$verify_dir/yt_merged" "$verify_dir/yt_tmp" "$verify_dir/boot" "$verify_dir/root" "$verify_dir" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -170,10 +171,24 @@ case "$expected_version" in
         verify_v06_common
         verify_v07_bt_common
         test -n "$(find "$root/lib/modules" -name 'bnep.ko*' -print -quit)"
+        test "$(stat -c %a "$root/etc")" = 755
+        test "$(stat -c %a "$root/usr/local/sbin")" = 755
+        test "$(stat -c %a "$root/etc/systemd/network")" = 755
+        test "$(stat -c %a "$root/etc/bluetooth")" = 555
+        grep -q -- '--noplugin=sap,vcp,mcp,bap,hostname' "$root/etc/systemd/system/bluetooth.service.d/10-cp2aa.conf"
         grep -q 'modprobe bnep' "$root/usr/local/sbin/cp2aa-bt-init"
+        grep -q 'sleep 1.5' "$root/usr/local/sbin/cp2aa-bt-init"
+        grep -q 'br-pan' "$root/usr/local/sbin/cp2aa-bt-init"
         grep -q 'btmgmt --index 0 class 4 32' "$root/usr/local/sbin/cp2aa-bt-init"
         grep -q 'hciconfig hci0 class 0x260420' "$root/usr/local/sbin/cp2aa-bt-init"
         ! grep -q 'btmgmt --index 0 power off' "$root/usr/local/sbin/cp2aa-bt-init"
+        ! grep -q 'btmgmt --index 0 power on' "$root/usr/local/sbin/cp2aa-bt-init"
+        ! grep -q 'btmgmt --index 0 bredr on' "$root/usr/local/sbin/cp2aa-bt-init"
+        grep -Fq 'bnep|rfcomm|bluetooth' "$root/usr/local/sbin/cp2aa-selftest"
+        grep -q 'hciconfig -a' "$root/usr/local/sbin/cp2aa-selftest"
+        grep -q 'bluetoothctl show' "$root/usr/local/sbin/cp2aa-selftest"
+        grep -q 'bluetoothctl devices Paired' "$root/usr/local/sbin/cp2aa-selftest"
+        grep -q 'journalctl -b -u bluetooth -n 80 --no-pager' "$root/usr/local/sbin/cp2aa-selftest"
         grep -q ',256M,L' "$root/usr/local/sbin/cp2aa-data-init"
         grep -q 'udevadm settle --timeout=3' "$root/usr/local/sbin/cp2aa-data-init"
         grep -q '/data/bin/yt-dlp' "$root/usr/local/sbin/cp2aa-data-init"
@@ -184,6 +199,7 @@ case "$expected_version" in
         file "$root/usr/local/bin/deno" | grep -qi 'aarch64\|arm aarch64'
         grep -qx 'Class = 0x260420' "$root/etc/bluetooth/main.conf"
         grep -qx 'ControllerMode = bredr' "$root/etc/bluetooth/main.conf"
+        grep -qx 'Privacy = off' "$root/etc/bluetooth/main.conf"
         grep -q 'aw859a-bluetooth.service' "$root/etc/systemd/system/cp2aa-bt-init.service"
         test -f "$root/etc/modules-load.d/cp2aa-bt.conf"
         test "$(stat -c %a "$root/etc/modules-load.d/cp2aa-bt.conf")" = 644
@@ -196,7 +212,27 @@ case "$expected_version" in
         CP2AA_WIFI_CONF=/nonexistent CP2AA_HOSTAPD_BASE_CONF="$root/etc/hostapd/wlan0.conf" \
             "$root/usr/local/sbin/cp2aa-wifi-band" status \
             | grep -Fx '{"band":"5g","channel":149,"ssid":"OPi-CP2AA"}'
-        grep -qx 'Name=end0 eth0' "$root/etc/systemd/network/20-eth0.network"
+        ! test -e "$root/etc/systemd/network/20-eth0.network"
+        test -f "$root/etc/systemd/network/05-eth0.network"
+        test "$(stat -c %a "$root/etc/systemd/network/05-eth0.network")" = 644
+        grep -qx 'Name=end0 eth0' "$root/etc/systemd/network/05-eth0.network"
+        test -f "$root/etc/systemd/network/24-br-pan.netdev"
+        test "$(stat -c %a "$root/etc/systemd/network/24-br-pan.netdev")" = 644
+        grep -qx 'Name=br-pan' "$root/etc/systemd/network/24-br-pan.netdev"
+        grep -qx 'Kind=bridge' "$root/etc/systemd/network/24-br-pan.netdev"
+        grep -qx 'MTUBytes=1440' "$root/etc/systemd/network/24-br-pan.netdev"
+        test -f "$root/etc/systemd/network/24-br-pan.network"
+        test "$(stat -c %a "$root/etc/systemd/network/24-br-pan.network")" = 644
+        grep -qx 'Name=br-pan' "$root/etc/systemd/network/24-br-pan.network"
+        grep -qx 'MTUBytes=1440' "$root/etc/systemd/network/24-br-pan.network"
+        grep -qx 'RequiredForOnline=no' "$root/etc/systemd/network/24-br-pan.network"
+        grep -qx 'DHCP=yes' "$root/etc/systemd/network/24-br-pan.network"
+        grep -qx 'IPv6AcceptRA=yes' "$root/etc/systemd/network/24-br-pan.network"
+        grep -qx 'MulticastDNS=no' "$root/etc/systemd/network/24-br-pan.network"
+        grep -qx 'LLMNR=no' "$root/etc/systemd/network/24-br-pan.network"
+        grep -qx 'UseDNS=yes' "$root/etc/systemd/network/24-br-pan.network"
+        grep -qx 'UseRoutes=yes' "$root/etc/systemd/network/24-br-pan.network"
+        grep -qx 'RouteMetric=200' "$root/etc/systemd/network/24-br-pan.network"
         test -f "$root/etc/systemd/network/25-bnep.network"
         test "$(stat -c %a "$root/etc/systemd/network/25-bnep.network")" = 644
         grep -Fxq 'Name=bnep*' "$root/etc/systemd/network/25-bnep.network"
@@ -218,6 +254,18 @@ case "$expected_version" in
             CP2AA_PROC_ROUTE=/nonexistent \
             "$root/usr/local/sbin/cp2aa-wifi-mode" status \
             | grep -Fx '{"mode":"ap","ssid":"OPi-CP2AA","ip":"","bnep_up":false,"bnep_ip":"","online":false,"route_dev":""}'
+        mkdir -p "$verify_dir/mock_net/br-pan" "$verify_dir/mock_net/bnep0"
+        echo 'up' > "$verify_dir/mock_net/br-pan/operstate"
+        echo '1' > "$verify_dir/mock_net/br-pan/carrier"
+        echo '192.168.44.50' > "$verify_dir/mock_net/br-pan/mock_ipv4"
+        ln -s ../br-pan "$verify_dir/mock_net/bnep0/master"
+        CP2AA_MOCK=1 CP2AA_WIFI_CONF=/nonexistent CP2AA_HOSTAPD_BASE_CONF="$root/etc/hostapd/wlan0.conf" \
+            CP2AA_SYS_NET="$verify_dir/mock_net" CP2AA_RUN_DIR=/nonexistent CP2AA_NET_RUN_DIR=/nonexistent \
+            CP2AA_WIFI_MODE_FILE=/nonexistent CP2AA_WIFI_CLIENT_CONF=/nonexistent \
+            CP2AA_PROC_ROUTE=/nonexistent \
+            "$root/usr/local/sbin/cp2aa-wifi-mode" status \
+            | grep -Fx '{"mode":"ap","ssid":"OPi-CP2AA","ip":"","bnep_up":true,"bnep_ip":"192.168.44.50","online":false,"route_dev":""}'
+        rm -rf "$verify_dir/mock_net"
         qemu_bin=$(command -v qemu-aarch64-static || echo /usr/bin/qemu-aarch64-static)
         test -x "$qemu_bin"
         if [ -x "$root/usr/bin/qemu-aarch64-static" ]; then

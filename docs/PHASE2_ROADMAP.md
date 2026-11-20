@@ -1,23 +1,23 @@
-# OPi-CP2AA — Hardware Capabilities & Feature Evolution (`v0.6.1` -> `v0.7.0` -> `v0.8.2`)
+# OPi-CP2AA — Hardware Capabilities & Feature Evolution (`v0.6.1` -> `v0.7.0` -> `v0.8.3`)
 
-This document records the hardware-verified radio/media boundaries on the **Orange Pi Zero 2 (`H616` / `UWE5622` / Armbian `6.12.58-current-sunxi64`)** and **2019 MG3 (`Desay SV AS22`)** that shaped `v0.6.1` (Phase 1 wired/TCP), `v0.7.0` (Phase 2 Companion APK), and **`v0.8.2` (`5 GHz ch 149` AA + Classic `0x260420` BT/`0x111E` `HFP_HF`, Zero-App BT Tethering + `Deno` YouTube)**.
+This document records the hardware-verified radio/media boundaries on the **Orange Pi Zero 2 (`H616` / `UWE5622` / Armbian `6.12.58-current-sunxi64`)** and **2019 MG3 (`Desay SV AS22`)** that shaped `v0.6.1` (Phase 1 wired/TCP), `v0.7.0` (Phase 2 Companion APK), and **`v0.8.3` (`5 GHz ch 149` AA + Classic `0x260420` BT/`Privacy=off`, Dual BT PAN `br-pan`/`bnep0` + Zero-Lag `CH_INPUT` + `Deno` YouTube)**.
 
 ---
 
-## 1. Wireless Connectivity Evolution (`#7b` -> `v0.8.2`)
+## 1. Wireless Connectivity Evolution (`#7b` -> `v0.8.3`)
 
 ### Hardware Baseline (Verified on Board Logs & Kernel Config)
-- **Bluetooth Controller (`hci0`):** `sprdbt_tty`, `uwe5622_bsp_sdio` (`chipid 0x2355b001`, firmware `MARLIN3_19B_W21.05.3`), `rfkill` unblocked, `bluetoothd`, `ControllerMode = bredr` (`Class = 0x260420`), `CONFIG_BT_RFCOMM=m`, `CONFIG_BT_RFCOMM_TTY=y`, and `CONFIG_BT_BNEP=m` (`bnep` PAN). Single-antenna (`wifi_2355b001_1ant.ini`) radio shares `2.4 GHz` between Wi-Fi and BT; defaulting Wireless AA to `5 GHz ch 149` eliminates `2.4 GHz` RF contention.
+- **Bluetooth Controller (`hci0`):** `sprdbt_tty`, `uwe5622_bsp_sdio` (`chipid 0x2355b001`, firmware `MARLIN3_19B_W21.05.3`), `rfkill` unblocked, `bluetoothd`, `ControllerMode = bredr` (`Class = 0x260420`, `Privacy = off`), `CONFIG_BT_RFCOMM=m`, `CONFIG_BT_RFCOMM_TTY=y`, and `CONFIG_BT_BNEP=m` (`bnep` PAN). Single-antenna (`wifi_2355b001_1ant.ini`) radio shares `2.4 GHz` between Wi-Fi and BT; defaulting Wireless AA to `5 GHz ch 149` eliminates `2.4 GHz` RF contention.
 - **5 GHz Wi-Fi AP (`UWE5622`):** `fw_capa=0x120f7f` sets `SPRDWL_CAPA_5G=1` (1×1 VHT MCS 0–9). Country `TH` (`iw reg get`) exposes non-DFS **UNII-1 (`ch 36–48`, `17 dBm`)** and **UNII-3 (`ch 149–165`, `30 dBm`)** without `NO-IR` (`DFS_MASTER` omitted).
 - **No Concurrent `AP+STA` (`SPRDWL_CAPA_AP_STA=0`):** Single `wlan0` interface cannot run `hostapd` AP and `wpa_supplicant` STA simultaneously.
 
-### How `v0.8.2` Solves Internet Access Without Losing `wlan0` AP
-- **Primary (`bnep0` Bluetooth Tethering + `5 GHz wlan0` AP simultaneously):** `cp2aa-bt-init` runs `After=bluetooth.service aw859a-bluetooth.service` alongside `/etc/modules-load.d/cp2aa-bt.conf` (`rfcomm` + `bnep`, no `power off` bounce); `aa-sink::bt_wireless` exposes `HFP_HF` (`0x111E`) + Wireless AA SPP (`PublicBrowseRoot` `0x1002`), auto-trusts paired phones, wakes via `bt_notify` (`5s -> 10s -> 15s` backoff + **`Retry BT Net`** / `POST /api/bt/pan-retry`), and calls `Network1.Connect("nap")` on `Connected=true && !aa_active` phones (`bnep0` `MTUBytes=1440`, `RouteMetric=200`) + IPv4 `FallbackDNS=1.1.1.1 8.8.8.8` + `/etc/nsswitch.conf` (`hosts: files dns`) while `wlan0` runs **`5 GHz ch 149` AP** (`192.168.50.1`, `2.4 GHz` fallback available).
+### How `v0.8.3` Solves Internet Access Without Losing `wlan0` AP
+- **Primary (Dual BT Tethering `br-pan`/`bnep0` + `5 GHz wlan0` AP simultaneously):** `cp2aa-bt-init` runs post-`aw859a-bluetooth` (`1.5 s` settle after `hci0` attach, `MAC`-synced `br-pan`, clean `btmgmt --index 0 class 4 32`) alongside `/etc/modules-load.d/cp2aa-bt.conf` (`rfcomm` + `bnep`); `aa-sink::bt_wireless` exposes `HFP_HF` (`0x111E`), dials `[3s..30s]` `HFP_AG`/`HFP_HF` fast pocket reconnect, auto-trusts paired phones, registers inbound **`PANU` (`0x1115`)** on `br-pan` (`24-br-pan.{netdev,network}`), and runs `!aa_active`-gated outbound **`NAP`** (`5s -> 10s -> 15s` backoff + **`Retry BT Net`** / `nudge_bt_pan` + exact `bt_pan_last_error` + `bluetoothd` journal capture) onto `br-pan`/`bnep0` (`MTUBytes=1440`, `RouteMetric=200`) + IPv4 `FallbackDNS=1.1.1.1 8.8.8.8` + `/etc/nsswitch.conf` (`hosts: files dns`) while `wlan0` runs **`5 GHz ch 149` AP** (`192.168.50.1`, `2.4 GHz` fallback available).
 - **Optional Hotspot Client Mode (`cp2aa-wifi-mode`):** Explicitly switches `wlan0` between `hostapd` AP (`set-ap`) and `wpa_supplicant` STA (`set-hotspot <ssid> [psk]`, `RouteMetric=100`) when higher Wi-Fi bandwidth from a phone/car router is preferred over BT PAN.
 
 ---
 
-## 2. Media & Video Pipeline (`#7a` -> `v0.8.2`)
+## 2. Media & Video Pipeline (`#7a` -> `v0.8.3`)
 
 ### Verified Hardware & Protocol Constraints
 1. **AirPlay `type=110` (`DTS == PTS`, `bframes=0`) & Decode-Only VPU:** Each 128 B AirPlay `StreamHeader` carries one `u64` timestamp and `client.rs` enforces monotonic PTS; `CONFIG_VIDEO_SUNXI_CEDRUS=m` lacks H.264 encode, so `format_id == "18"` Baseline MP4 pass-through (`-c:v copy`) is essential on H616.
@@ -26,11 +26,11 @@ This document records the hardware-verified radio/media boundaries on the **Oran
 
 ### Evolution Across Branches
 - **`release/v0.7` (`v0.7.0`):** Phone-side Android Companion APK (`0xC2AA` `:5290` Direct Cast + Screen Mirror Blackout).
-- **`main` (`v0.8.2`):** Moves YouTube search (`curl -4` InnerTube + bounded `30 s` `yt-dlp --js-runtimes deno --force-ipv4`, non-blocking async thumbnails, auto BT PAN retry), FLV/AVCC demuxing (`ffmpeg` + audio flush), fast-wake `:5288` AA (`Condvar` + `SO_KEEPALIVE`), `-1.8 s` cold-boot `role.rs` fix, and Thai/English UI (`HudPage::Main` exit on Car icon + `[ ◀ Android Auto ]` return) completely onto the Orange Pi Zero 2 with **zero phone app**.
+- **`main` (`v0.8.3`):** Moves YouTube search (`curl -4` InnerTube + bounded `30 s` `yt-dlp --js-runtimes deno --force-ipv4` + `ExtractedMedia` LRU cache + HTTP `Date:` clock sync, non-blocking async thumbnails, smart `1.2s`/`5.5s` BT PAN wait), FLV/AVCC demuxing (`ffmpeg -rw_timeout 15000000` + audio flush), fast-wake `:5288` AA (`Condvar` + `SO_KEEPALIVE` + lossless `CH_INPUT` + `EventState` waker), `-1.8 s` cold-boot `role.rs` fix, and Thai/English UI (`HudPage::Main` exit on Car icon + `[ ◀ Android Auto ]` return) completely onto the Orange Pi Zero 2 with **zero phone app**.
 
 ---
 
-## 3. Future Post-`v0.8.2` Possibilities
+## 3. Future Post-`v0.8.3` Possibilities
 
 - **Multi-phone Bluetooth profile switcher UI:** Select/forget among multiple paired phones directly on the Standby HUD and Web Remote.
 - **USB-A Phone Tether Fallback:** Optional `ipheth` / RNDIS USB-A internet detection alongside `bnep0` and `wlan0` STA.

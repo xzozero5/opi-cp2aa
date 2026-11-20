@@ -34,6 +34,7 @@ struct Inner {
     dropped: u64,
     delivered: u64,
     closed: bool,
+    woken: bool,
     last_idr: Option<Frame>,
     needs_idr_sync: bool,
     active_source: VideoSource,
@@ -61,6 +62,7 @@ impl VideoRing {
                     dropped: 0,
                     delivered: 0,
                     closed: false,
+                    woken: false,
                     last_idr: None,
                     needs_idr_sync: true,
                     active_source: VideoSource::TestPattern,
@@ -145,15 +147,38 @@ impl VideoRing {
         }
     }
 
+    /// Wake any thread blocked in [`Self::wait_pop_or_wake`] immediately (e.g. for HID input).
+    pub fn wake(&self) {
+        let (m, cv) = &*self.inner;
+        m.lock().unwrap().woken = true;
+        cv.notify_all();
+    }
+
     /// Consumer: wait up to `timeout` for a frame, waking immediately on push or close.
     pub fn wait_pop(&self, timeout: std::time::Duration) -> Option<Frame> {
+        self.wait_pop_inner(timeout, false)
+    }
+
+    /// Consumer: wait up to `timeout` for a frame, waking immediately on push, close, or [`Self::wake`].
+    pub fn wait_pop_or_wake(&self, timeout: std::time::Duration) -> Option<Frame> {
+        self.wait_pop_inner(timeout, true)
+    }
+
+    fn wait_pop_inner(&self, timeout: std::time::Duration, honor_wake: bool) -> Option<Frame> {
         let (m, cv) = &*self.inner;
         let mut g = m.lock().unwrap();
         let deadline = std::time::Instant::now() + timeout;
         loop {
             if let Some(f) = g.queue.pop_front() {
                 g.delivered += 1;
+                if honor_wake {
+                    g.woken = false;
+                }
                 return Some(f);
+            }
+            if honor_wake && g.woken {
+                g.woken = false;
+                return None;
             }
             if g.closed {
                 return None;
@@ -168,7 +193,13 @@ impl VideoRing {
             if res.timed_out() {
                 if let Some(f) = g.queue.pop_front() {
                     g.delivered += 1;
+                    if honor_wake {
+                        g.woken = false;
+                    }
                     return Some(f);
+                }
+                if honor_wake && g.woken {
+                    g.woken = false;
                 }
                 return None;
             }
@@ -355,5 +386,39 @@ mod tests {
 
         r.close();
         assert!(r.wait_pop(std::time::Duration::from_millis(200)).is_none());
+    }
+
+    #[test]
+    fn wait_pop_or_wake_unblocks_immediately_without_frames() {
+        let r = VideoRing::new(4);
+
+        // Pre-signaled wake returns immediately even when empty.
+        r.wake();
+        let t_pre = std::time::Instant::now();
+        assert!(r
+            .wait_pop_or_wake(std::time::Duration::from_millis(200))
+            .is_none());
+        assert!(t_pre.elapsed() < std::time::Duration::from_millis(15));
+
+        // Waiting thread unblocks immediately (< 15 ms from wake()) on an empty ring.
+        let r2 = r.clone();
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started2 = started.clone();
+        let handle = std::thread::spawn(move || {
+            started2.store(true, std::sync::atomic::Ordering::Release);
+            r2.wait_pop_or_wake(std::time::Duration::from_millis(200))
+        });
+        while !started.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let t_wake = std::time::Instant::now();
+        r.wake();
+        assert!(handle.join().unwrap().is_none());
+        assert!(
+            t_wake.elapsed() < std::time::Duration::from_millis(15),
+            "wait_pop_or_wake wake took {:?}",
+            t_wake.elapsed()
+        );
     }
 }

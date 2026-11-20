@@ -2028,33 +2028,19 @@ fn draw_youtube_browse(
         } else {
             "Tap a category chip or Search to load videos"
         };
-        canvas.draw_text_centered(bold, 16.5, 400, 238, pal.text_primary, headline);
-        let fallback_hint = if !snap.yt_online {
-            "OPPO/ColorOS: enable Bluetooth Tethering + Allow internet access"
-        } else {
-            "Remote control & Thai typing also at http://192.168.50.1/"
-        };
-        let sub_owned: String;
-        let sub = if let Some(ref err) = snap.yt_error {
-            err.as_str()
-        } else if !snap.yt_online {
-            if let Some(ref pan_err) = snap.bt_pan_last_error {
-                sub_owned = format!("BT PAN: {pan_err}");
-                &sub_owned
-            } else {
-                fallback_hint
-            }
-        } else {
-            fallback_hint
-        };
+        canvas.draw_text_centered(bold, 16.5, 400, 232, pal.text_primary, headline);
+        let (sub, opt_tip) = youtube_empty_subtext(snap);
         canvas.draw_text_centered(
             regular,
             13.5,
             400,
-            274,
+            264,
             pal.text_muted,
-            &truncate_chars(sub, 68),
+            &truncate_chars(&sub, 68),
         );
+        if let Some(tip) = opt_tip {
+            canvas.draw_text_centered(regular, 12.0, 400, 290, pal.text_secondary, tip);
+        }
         if !snap.yt_online {
             draw_button_rect(
                 canvas,
@@ -3366,7 +3352,7 @@ impl HudHandle {
                 if !yt_online {
                     if let Some(ref bridge) = deps.aa {
                         if !bridge.status().bt_pan_connected {
-                            bridge.trigger_bt_pan_connect();
+                            bridge.nudge_bt_pan();
                         }
                     }
                 }
@@ -3399,20 +3385,31 @@ impl HudHandle {
                 }
             }
             HudAction::CycleDisplayPreset => {
-                let (nw, nh, nfps) = {
+                let (nw, nh, nfps, cfg_snapshot, cfg_path) = {
                     let mut cfg = deps.config.blocking_lock();
                     let next = cycle_display_preset(cfg.screen_w, cfg.screen_h, cfg.fps);
                     cfg.screen_w = next.0;
                     cfg.screen_h = next.1;
                     cfg.fps = next.2;
-                    if let Err(e) = cfg.save(&deps.config_path) {
-                        tracing::warn!(
-                            path = %deps.config_path.display(),
-                            "hud: cannot save display preset: {e}"
-                        );
-                    }
-                    next
+                    (
+                        next.0,
+                        next.1,
+                        next.2,
+                        cfg.clone(),
+                        deps.config_path.clone(),
+                    )
                 };
+                std::thread::Builder::new()
+                    .name("cp2aa-cfg-save".into())
+                    .spawn(move || {
+                        if let Err(e) = cfg_snapshot.save(&cfg_path) {
+                            tracing::warn!(
+                                path = %cfg_path.display(),
+                                "hud: cannot save display preset: {e}"
+                            );
+                        }
+                    })
+                    .ok();
                 deps.shared.set_fps(nfps);
                 if let Ok(mut aac) = deps.aa_cfg.lock() {
                     aac.width = nw;
@@ -3759,6 +3756,28 @@ pub struct HudActionDeps {
     pub aa_cfg: Arc<StdMutex<AaConfig>>,
     pub youtube: Option<YoutubeHandle>,
     pub control: mpsc::Sender<ControlCmd>,
+}
+
+const OFFLINE_OPPO_TIP: &str =
+    "OPPO: Forget Wi-Fi OPi-CP2AA; enable BT Tethering + Internet access";
+
+fn youtube_empty_subtext(snap: &HudSnapshot) -> (String, Option<&'static str>) {
+    if !snap.yt_online {
+        if let Some(ref pan_err) = snap.bt_pan_last_error {
+            (format!("BT PAN: {pan_err}"), Some(OFFLINE_OPPO_TIP))
+        } else if let Some(ref err) = snap.yt_error {
+            (err.clone(), Some(OFFLINE_OPPO_TIP))
+        } else {
+            (OFFLINE_OPPO_TIP.into(), None)
+        }
+    } else if let Some(ref err) = snap.yt_error {
+        (err.clone(), None)
+    } else {
+        (
+            "Remote control & Thai typing also at http://192.168.50.1/".into(),
+            None,
+        )
+    }
 }
 
 fn hud_should_encode_frame(
@@ -4655,5 +4674,38 @@ mod tests {
             HudRenderSig::from(&ts1, &ui, now),
             HudRenderSig::from(&ts2, &ui, now)
         );
+    }
+
+    #[test]
+    fn offline_youtube_prioritizes_bt_pan_last_error_over_yt_error() {
+        let both_err = HudSnapshot {
+            yt_online: false,
+            bt_pan_last_error: Some("Input/output error".into()),
+            yt_error: Some("No internet — turn on Bluetooth Tethering on phone".into()),
+            ..HudSnapshot::default()
+        };
+        let (sub, tip) = youtube_empty_subtext(&both_err);
+        assert_eq!(sub, "BT PAN: Input/output error");
+        assert_eq!(tip, Some(OFFLINE_OPPO_TIP));
+
+        let yt_only_err = HudSnapshot {
+            yt_online: false,
+            bt_pan_last_error: None,
+            yt_error: Some("No internet — turn on Bluetooth Tethering on phone".into()),
+            ..HudSnapshot::default()
+        };
+        let (sub2, tip2) = youtube_empty_subtext(&yt_only_err);
+        assert_eq!(sub2, "No internet — turn on Bluetooth Tethering on phone");
+        assert_eq!(tip2, Some(OFFLINE_OPPO_TIP));
+
+        let online_err = HudSnapshot {
+            yt_online: true,
+            bt_pan_last_error: Some("stale pan error".into()),
+            yt_error: Some("search failed: timeout".into()),
+            ..HudSnapshot::default()
+        };
+        let (sub3, tip3) = youtube_empty_subtext(&online_err);
+        assert_eq!(sub3, "search failed: timeout");
+        assert_eq!(tip3, None);
     }
 }

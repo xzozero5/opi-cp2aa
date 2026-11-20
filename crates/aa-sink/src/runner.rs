@@ -101,7 +101,7 @@ pub struct AaBridgeHandle {
     session_connected: Arc<AtomicBool>,
     exited_to_native: Arc<AtomicBool>,
     youtube_audio_active: Arc<AtomicBool>,
-    active_tx: Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>>,
+    active_tx: Arc<Mutex<Option<ActiveSessionTx>>>,
     dial_tx: mpsc::Sender<SocketAddr>,
     dial_wake: AaCoordinatorWake,
     pan_retry_requested: Arc<AtomicBool>,
@@ -110,15 +110,31 @@ pub struct AaBridgeHandle {
     cert_dir: PathBuf,
 }
 
+#[derive(Debug, Clone)]
+struct StampedInput {
+    cmd: AaInputCmd,
+    ts_ns: u64,
+}
+
+struct ActiveSessionTx {
+    wake_tx: mpsc::SyncSender<ConnMsg>,
+    input_tx: mpsc::Sender<StampedInput>,
+}
+
 enum ConnMsg {
     Rx(Vec<u8>),
     RxClosed(Option<String>),
-    Input(AaInputCmd),
+    Wake,
 }
 
 impl AaBridgeHandle {
     pub fn status(&self) -> AaStatus {
-        let mut s = self.status.lock().unwrap().clone();
+        self.status.lock().unwrap().clone()
+    }
+
+    /// Re-scan certificate directories on disk and update cached status fields.
+    pub fn refresh_cert_status(&self) {
+        let mut s = self.status.lock().unwrap();
         if let Ok(id) = AaIdentity::discover(Some(&self.cert_dir)) {
             s.cert_installed = true;
             s.cert_source = Some(id.source.display().to_string());
@@ -134,7 +150,6 @@ impl AaBridgeHandle {
                 s.state = "waiting_for_cert".into();
             }
         }
-        s
     }
 
     pub fn is_streaming(&self) -> bool {
@@ -151,6 +166,12 @@ impl AaBridgeHandle {
 
     pub fn cert_dir(&self) -> &std::path::Path {
         &self.cert_dir
+    }
+
+    /// Wake the Bluetooth PAN NAP worker opportunistically without clearing retry backoff.
+    pub fn nudge_bt_pan(&self) {
+        #[cfg(target_os = "linux")]
+        self.bt_notify.notify_one();
     }
 
     /// Wake the Bluetooth PAN NAP worker immediately and clear its failure backoff.
@@ -170,8 +191,13 @@ impl AaBridgeHandle {
             self.dial_wake.notify();
             return;
         }
-        if let Some(tx) = self.active_tx.lock().unwrap().as_ref() {
-            let _ = tx.try_send(ConnMsg::Input(cmd));
+        let ts_ns = monotonic_ns();
+        if let Some(ref target) = *self.active_tx.lock().unwrap() {
+            if let Err(e) = target.input_tx.send(StampedInput { cmd, ts_ns }) {
+                tracing::warn!("aa: input channel closed, dropping input cmd: {e}");
+                return;
+            }
+            let _ = target.wake_tx.try_send(ConnMsg::Wake);
         }
     }
 }
@@ -215,7 +241,7 @@ pub fn spawn_aa_bridge(
     let session_connected = Arc::new(AtomicBool::new(false));
     let exited_to_native = Arc::new(AtomicBool::new(false));
     let youtube_audio_active = Arc::new(AtomicBool::new(false));
-    let active_tx: Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>> = Arc::new(Mutex::new(None));
+    let active_tx: Arc<Mutex<Option<ActiveSessionTx>>> = Arc::new(Mutex::new(None));
     let (dial_tx, dial_rx) = mpsc::channel::<SocketAddr>();
     let (tcp_conn_tx, tcp_conn_rx) = mpsc::sync_channel::<(TcpStream, String)>(2);
     let coord_wake = AaCoordinatorWake::default();
@@ -446,12 +472,13 @@ fn run_usb_session(
     session_connected: &Arc<AtomicBool>,
     exited_to_native: &Arc<AtomicBool>,
     youtube_audio_active: &Arc<AtomicBool>,
-    active_tx: &Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>>,
+    active_tx: &Arc<Mutex<Option<ActiveSessionTx>>>,
     stop: &Arc<AtomicBool>,
 ) {
     let desc = acc.describe().to_string();
     tracing::info!("aa: opened Android accessory {desc}");
     let (tx, rx) = mpsc::sync_channel::<ConnMsg>(64);
+    let (input_tx, input_rx) = mpsc::channel::<StampedInput>();
     let reader_acc = acc.clone();
     let reader_stop = Arc::new(AtomicBool::new(false));
     let r_stop = reader_stop.clone();
@@ -493,6 +520,8 @@ fn run_usb_session(
         stop,
         tx,
         rx,
+        input_tx,
+        input_rx,
         |wire| acc.write(wire).map_err(anyhow::Error::from),
     );
     reader_stop.store(true, Ordering::Relaxed);
@@ -511,7 +540,7 @@ fn run_tcp_session(
     session_connected: &Arc<AtomicBool>,
     exited_to_native: &Arc<AtomicBool>,
     youtube_audio_active: &Arc<AtomicBool>,
-    active_tx: &Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>>,
+    active_tx: &Arc<Mutex<Option<ActiveSessionTx>>>,
     #[cfg(target_os = "linux")] bt_notify: Option<&Arc<tokio::sync::Notify>>,
     stop: &Arc<AtomicBool>,
 ) {
@@ -521,6 +550,7 @@ fn run_tcp_session(
     };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let (tx, rx) = mpsc::sync_channel::<ConnMsg>(64);
+    let (input_tx, input_rx) = mpsc::channel::<StampedInput>();
     let reader_stop = Arc::new(AtomicBool::new(false));
     let r_stop = reader_stop.clone();
     let r_tx = tx.clone();
@@ -564,6 +594,8 @@ fn run_tcp_session(
         stop,
         tx,
         rx,
+        input_tx,
+        input_rx,
         |wire| stream.write_all(wire).map_err(anyhow::Error::from),
     );
     let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -582,11 +614,13 @@ fn drive_session(
     session_connected: &Arc<AtomicBool>,
     exited_to_native: &Arc<AtomicBool>,
     youtube_audio_active: &Arc<AtomicBool>,
-    active_tx: &Arc<Mutex<Option<mpsc::SyncSender<ConnMsg>>>>,
+    active_tx: &Arc<Mutex<Option<ActiveSessionTx>>>,
     #[cfg(target_os = "linux")] bt_notify: Option<&Arc<tokio::sync::Notify>>,
     stop: &Arc<AtomicBool>,
     tx: mpsc::SyncSender<ConnMsg>,
     rx: mpsc::Receiver<ConnMsg>,
+    input_tx: mpsc::Sender<StampedInput>,
+    input_rx: mpsc::Receiver<StampedInput>,
     mut write_fn: impl FnMut(&[u8]) -> anyhow::Result<()>,
 ) {
     if !youtube_audio_active.load(Ordering::Relaxed) {
@@ -611,7 +645,10 @@ fn drive_session(
         st.session_connected = false;
         st.native_paused = false;
     }
-    *active_tx.lock().unwrap() = Some(tx);
+    *active_tx.lock().unwrap() = Some(ActiveSessionTx {
+        wake_tx: tx,
+        input_tx,
+    });
 
     let mut apply_events = |evs: Vec<AaEvent>| -> anyhow::Result<bool> {
         for ev in evs {
@@ -762,12 +799,20 @@ fn drive_session(
     let mic_silence_20ms = [0u8; 640]; // 320 samples @ 16 kHz mono s16le
 
     while !stop.load(Ordering::Relaxed) {
+        if !drain_pending_inputs(&mut session, &input_rx, &mut apply_events) {
+            break;
+        }
         let poll_wait = if audio_ring.is_mic_requested() {
             Duration::from_millis(15)
         } else {
             Duration::from_millis(250)
         };
         match rx.recv_timeout(poll_wait) {
+            Ok(ConnMsg::Wake) => {
+                if !drain_pending_inputs(&mut session, &input_rx, &mut apply_events) {
+                    break;
+                }
+            }
             Ok(ConnMsg::Rx(bytes)) => match session.on_bytes(&bytes).and_then(&mut apply_events) {
                 Ok(true) => {}
                 Ok(false) => break,
@@ -782,36 +827,6 @@ fn drive_session(
                     tracing::info!("aa: link closed on {transport_label}: {e}");
                 }
                 break;
-            }
-            Ok(ConnMsg::Input(cmd)) => {
-                let res = match cmd {
-                    AaInputCmd::Touch {
-                        down,
-                        x,
-                        y,
-                        max_x,
-                        max_y,
-                    } => session.on_car_touch(down, x, y, max_x, max_y, monotonic_ns()),
-                    AaInputCmd::ClearTouch => session.on_car_clear_touch(monotonic_ns()),
-                    AaInputCmd::NightMode(night) => session.on_car_night_mode(night),
-                    AaInputCmd::MediaKey {
-                        usage_page,
-                        usage,
-                        down,
-                    } => session.on_car_media_key(usage_page, usage, down, monotonic_ns()),
-                    AaInputCmd::RequestKeyframe => session.request_keyframe(),
-                    AaInputCmd::SetVideoFocus { projected } => session.set_video_focus(projected),
-                    AaInputCmd::PauseMediaAudio => session.release_media_audio_focus(),
-                    AaInputCmd::SetYoutubeAudioActive(active) => {
-                        youtube_audio_active.store(active, Ordering::Relaxed);
-                        Ok(Vec::new())
-                    }
-                    AaInputCmd::ConnectTcp(_) => Ok(Vec::new()),
-                };
-                match res.and_then(&mut apply_events) {
-                    Ok(true) => {}
-                    _ => break,
-                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -888,6 +903,46 @@ fn drain_pending_without_cert(
             "inbound {label}: missing headunit.crt + headunit.key"
         ));
     }
+}
+
+fn dispatch_stamped_input(
+    session: &mut AaSession,
+    item: StampedInput,
+) -> anyhow::Result<Vec<AaEvent>> {
+    match item.cmd {
+        AaInputCmd::Touch {
+            down,
+            x,
+            y,
+            max_x,
+            max_y,
+        } => session.on_car_touch(down, x, y, max_x, max_y, item.ts_ns),
+        AaInputCmd::ClearTouch => session.on_car_clear_touch(item.ts_ns),
+        AaInputCmd::NightMode(night) => session.on_car_night_mode(night),
+        AaInputCmd::MediaKey {
+            usage_page,
+            usage,
+            down,
+        } => session.on_car_media_key(usage_page, usage, down, item.ts_ns),
+        AaInputCmd::RequestKeyframe => session.request_keyframe(),
+        AaInputCmd::SetVideoFocus { projected } => session.set_video_focus(projected),
+        AaInputCmd::PauseMediaAudio => session.release_media_audio_focus(),
+        AaInputCmd::SetYoutubeAudioActive(_) | AaInputCmd::ConnectTcp(_) => Ok(Vec::new()),
+    }
+}
+
+fn drain_pending_inputs(
+    session: &mut AaSession,
+    input_rx: &mpsc::Receiver<StampedInput>,
+    apply_events: &mut impl FnMut(Vec<AaEvent>) -> anyhow::Result<bool>,
+) -> bool {
+    while let Ok(item) = input_rx.try_recv() {
+        match dispatch_stamped_input(session, item).and_then(&mut *apply_events) {
+            Ok(true) => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn forward_audio_event(
@@ -1114,8 +1169,200 @@ mod tests {
         assert!(!h.youtube_audio_active.load(Ordering::Relaxed));
 
         assert!(!pan_retry_requested.load(Ordering::Relaxed));
+        h.nudge_bt_pan();
+        assert!(!pan_retry_requested.load(Ordering::Relaxed));
         h.trigger_bt_pan_connect();
         assert!(pan_retry_requested.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn status_returns_cached_cert_state_without_disk_discovery() {
+        let (dial_tx, _dial_rx) = mpsc::channel();
+        let h = AaBridgeHandle {
+            status: Arc::new(Mutex::new(AaStatus {
+                state: "waiting_for_phone".into(),
+                cert_installed: true,
+                cert_source: Some("/cached/custom-aa".into()),
+                ..Default::default()
+            })),
+            streaming: Arc::new(AtomicBool::new(false)),
+            session_connected: Arc::new(AtomicBool::new(false)),
+            exited_to_native: Arc::new(AtomicBool::new(false)),
+            youtube_audio_active: Arc::new(AtomicBool::new(false)),
+            active_tx: Arc::new(Mutex::new(None)),
+            dial_tx,
+            dial_wake: AaCoordinatorWake::default(),
+            pan_retry_requested: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            bt_notify: Arc::new(tokio::sync::Notify::new()),
+            cert_dir: PathBuf::from("/nonexistent-cp2aa-cert-dir"),
+        };
+
+        let cached = h.status();
+        assert!(cached.cert_installed);
+        assert_eq!(cached.cert_source.as_deref(), Some("/cached/custom-aa"));
+        assert_eq!(cached.state, "waiting_for_phone");
+    }
+
+    #[test]
+    fn touch_inputs_deliver_lossless_and_ordered_when_rx_channel_saturated() {
+        use crate::frame::{encode_message, EncryptedDeframer, RecordCipher};
+        use crate::proto::{
+            ChannelOpenRequest, InputReport, ServiceDiscoveryRequest, CH_INPUT, INPUT_REPORT,
+            MSG_CHANNEL_OPEN_REQUEST, MSG_ENCAPSULATED_SSL, MSG_SERVICE_DISCOVERY_REQUEST,
+            MSG_VERSION_RESPONSE, POINTER_ACTION_DOWN, POINTER_ACTION_UP,
+        };
+        use crate::tls::TlsEngine;
+        use prost::Message as _;
+
+        struct PlainTestTls {
+            done: bool,
+        }
+        impl RecordCipher for PlainTestTls {
+            fn encrypt_record(&mut self, p: &[u8]) -> anyhow::Result<Vec<u8>> {
+                Ok(p.to_vec())
+            }
+            fn decrypt_record(&mut self, c: &[u8]) -> anyhow::Result<Vec<u8>> {
+                Ok(c.to_vec())
+            }
+        }
+        impl TlsEngine for PlainTestTls {
+            fn client_hello(&mut self) -> anyhow::Result<Vec<u8>> {
+                Ok(b"CHLO".to_vec())
+            }
+            fn feed_handshake(&mut self, _incoming: &[u8]) -> anyhow::Result<Vec<u8>> {
+                self.done = true;
+                Ok(b"FIN".to_vec())
+            }
+            fn is_handshaking(&self) -> bool {
+                !self.done
+            }
+        }
+        fn pkt(ch: u8, ctrl: bool, enc: bool, id: u16, body: &[u8]) -> Vec<u8> {
+            let mut payload = id.to_be_bytes().to_vec();
+            payload.extend_from_slice(body);
+            let mut c = PlainTestTls { done: true };
+            encode_message(ch, ctrl, enc, &payload, enc.then_some(&mut c)).unwrap()
+        }
+
+        let mut session =
+            AaSession::new(AaConfig::default(), Box::new(PlainTestTls { done: false }));
+        let _ = session.start().unwrap();
+        let _ = session
+            .on_bytes(&pkt(
+                0,
+                false,
+                false,
+                MSG_VERSION_RESPONSE,
+                &[0, 1, 0, 7, 0, 0],
+            ))
+            .unwrap();
+        let _ = session
+            .on_bytes(&pkt(0, false, false, MSG_ENCAPSULATED_SSL, b"SHLO"))
+            .unwrap();
+        let sdr = ServiceDiscoveryRequest::default().encode_to_vec();
+        let _ = session
+            .on_bytes(&pkt(0, false, true, MSG_SERVICE_DISCOVERY_REQUEST, &sdr))
+            .unwrap();
+        let open_in = ChannelOpenRequest {
+            priority: 0,
+            service_id: i32::from(CH_INPUT),
+        }
+        .encode_to_vec();
+        let _ = session
+            .on_bytes(&pkt(
+                CH_INPUT,
+                true,
+                true,
+                MSG_CHANNEL_OPEN_REQUEST,
+                &open_in,
+            ))
+            .unwrap();
+
+        let (wake_tx, _wake_rx) = mpsc::sync_channel::<ConnMsg>(64);
+        for _ in 0..64 {
+            wake_tx.try_send(ConnMsg::Rx(vec![0xaa])).unwrap();
+        }
+        assert!(matches!(
+            wake_tx.try_send(ConnMsg::Wake),
+            Err(mpsc::TrySendError::Full(_))
+        ));
+
+        let (input_tx, input_rx) = mpsc::channel::<StampedInput>();
+        let (dial_tx, _dial_rx) = mpsc::channel();
+        let h = AaBridgeHandle {
+            status: Arc::new(Mutex::new(AaStatus::default())),
+            streaming: Arc::new(AtomicBool::new(false)),
+            session_connected: Arc::new(AtomicBool::new(true)),
+            exited_to_native: Arc::new(AtomicBool::new(false)),
+            youtube_audio_active: Arc::new(AtomicBool::new(false)),
+            active_tx: Arc::new(Mutex::new(Some(ActiveSessionTx { wake_tx, input_tx }))),
+            dial_tx,
+            dial_wake: AaCoordinatorWake::default(),
+            pan_retry_requested: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            bt_notify: Arc::new(tokio::sync::Notify::new()),
+            cert_dir: PathBuf::from("/nonexistent"),
+        };
+
+        h.send_input(AaInputCmd::Touch {
+            down: true,
+            x: 1000,
+            y: 2000,
+            max_x: 32767,
+            max_y: 32767,
+        });
+        h.send_input(AaInputCmd::Touch {
+            down: false,
+            x: 1000,
+            y: 2000,
+            max_x: 32767,
+            max_y: 32767,
+        });
+        h.send_input(AaInputCmd::Touch {
+            down: true,
+            x: 5000,
+            y: 6000,
+            max_x: 32767,
+            max_y: 32767,
+        });
+        h.send_input(AaInputCmd::ClearTouch);
+
+        let mut deframer = EncryptedDeframer::new();
+        let mut cipher = PlainTestTls { done: true };
+        let mut apply_capture = |evs: Vec<AaEvent>| -> anyhow::Result<bool> {
+            for ev in evs {
+                if let AaEvent::Write(wire) = ev {
+                    deframer.push(&wire);
+                }
+            }
+            Ok(true)
+        };
+        assert!(drain_pending_inputs(
+            &mut session,
+            &input_rx,
+            &mut apply_capture
+        ));
+
+        let mut actions = Vec::new();
+        let mut timestamps = Vec::new();
+        while let Some(msg) = deframer.next_message(Some(&mut cipher)).unwrap() {
+            if msg.channel == CH_INPUT && msg.message_id() == Some(INPUT_REPORT) {
+                let rep = InputReport::decode(msg.body()).unwrap();
+                timestamps.push(rep.timestamp);
+                actions.push(rep.touch_event.unwrap().action.unwrap());
+            }
+        }
+        assert_eq!(
+            actions,
+            vec![
+                POINTER_ACTION_DOWN,
+                POINTER_ACTION_UP,
+                POINTER_ACTION_DOWN,
+                POINTER_ACTION_UP,
+            ]
+        );
+        assert!(timestamps.windows(2).all(|w| w[0] <= w[1]));
     }
 
     #[test]
