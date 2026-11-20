@@ -16,7 +16,9 @@ if [ -d /sys/class/bluetooth/hci0 ]; then
     if [ -d /sys/class/net/br-pan ] && [ -r /sys/class/bluetooth/hci0/address ]; then
         HCI_MAC=$(tr -d '\r\n[:space:]' < /sys/class/bluetooth/hci0/address 2>/dev/null || true)
         if [ -n "$HCI_MAC" ]; then
-            ip link set dev br-pan address "$HCI_MAC" 2>/dev/null || true
+            if ! err=$(ip link set dev br-pan address "$HCI_MAC" 2>&1); then
+                logger -t cp2aa-bt-init -p user.warning "failed to set br-pan MAC to '$HCI_MAC': $err" 2>/dev/null || true
+            fi
         fi
     fi
     btmgmt --index 0 class 4 32 2>/dev/null || true

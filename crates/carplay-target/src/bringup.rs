@@ -999,9 +999,19 @@ mod tests {
             urgent: false,
         })
         .unwrap();
-        std::thread::sleep(Duration::from_millis(120));
-        let mid = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(mid, "1.000 normal line 1\n1.001 normal line 2\n");
+        let expected_mid = "1.000 normal line 1\n1.001 normal line 2\n";
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut mid = String::new();
+        while Instant::now() < deadline {
+            if let Ok(contents) = std::fs::read_to_string(&path) {
+                mid = contents;
+                if mid == expected_mid {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(mid, expected_mid);
 
         tx.send(DeferredLogEntry {
             formatted: "1.002 WARN immediate\n".into(),

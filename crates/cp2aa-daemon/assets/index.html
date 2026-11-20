@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>OPi-CP2AA v0.8.3</title>
+<title>OPi-CP2AA v0.8.4</title>
 <style>
   :root {
     color-scheme: dark;
@@ -60,7 +60,7 @@
 <body>
 <header>
   <h1>OPi-CP2AA</h1>
-  <span class="pill" id="ver">v0.8.3</span>
+  <span class="pill" id="ver">v0.8.4</span>
   <span class="pill" id="conn">connecting…</span>
   <span class="pill" id="phase">—</span>
   <span class="pill" id="aapill">aa: —</span>
@@ -202,7 +202,7 @@
             <label><input id="cp_mic" type="checkbox"> Car Mic</label>
             <label><input id="cp_direct" type="checkbox"> Direct Dial</label>
           </div>
-          <div id="cp_profile_note" class="t mono" style="margin-top:10px;font-size:12px">v0.8.3 Auto-Step (schema 56, 4 profiles): P0 carlinkitFull (single-reset + NTB 12288/15224 + defer NCM post-auth + minimal quirks) · P1 singleReset+fastNcm · P2 stdReset+ncmDefer · P3 ntbIphoneOnly-control</div>
+          <div id="cp_profile_note" class="t mono" style="margin-top:10px;font-size:12px">v0.8.4 Auto-Step (schema 56, 4 profiles): P0 carlinkitFull (single-reset + NTB 12288/15224 + defer NCM post-auth + minimal quirks) · P1 singleReset+fastNcm · P2 stdReset+ncmDefer · P3 ntbIphoneOnly-control</div>
           <div class="row" style="margin-top:10px">
             <label>Invite wait ms <input id="cp_wait" type="number" style="width:72px"></label>
             <label>Power mA <input id="cp_pwr" type="number" style="width:72px"></label>
@@ -296,7 +296,7 @@ function renderYoutube(y){
 async function refresh(){
   try{
     const t = await (await fetch('/api/status')).json();
-    $('#ver').textContent = 'v' + (t.version || '0.8.3');
+    $('#ver').textContent = 'v' + (t.version || '0.8.4');
     $('#phase').textContent = t.phase;
     $('#mode').textContent = t.usb_mode;
     const aa = t.aa || {};
@@ -368,7 +368,7 @@ async function loadAutoStep(){
     const a = await (await fetch('/api/carplay/autostep')).json();
     const state = a.locked ? 'LOCKED' : (a.in_flight ? 'in-flight' : 'idle');
     const list = (a.profiles || []).map(p => `P${p.index} ${p.name}`).join(' · ');
-    $('#cp_profile_note').textContent = `v${a.version || '0.8.3'} schema=${a.schema} · active P${a.profile} (${a.profile_name}) [${state}]` + (list ? ` · ${list}` : '');
+    $('#cp_profile_note').textContent = `v${a.version || '0.8.4'} schema=${a.schema} · active P${a.profile} (${a.profile_name}) [${state}]` + (list ? ` · ${list}` : '');
   }catch(e){}
 }
 async function saveCpCfg(restart, resetAuto){

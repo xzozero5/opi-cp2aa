@@ -1,0 +1,13 @@
+[Unit]
+Description=Fix multicast/invalid sunxi_addr addr_bt before hciattach
+DefaultDependencies=no
+After=systemd-modules-load.service local-fs.target
+Before=aw859a-bluetooth.service bluetooth.service cp2aa-bt-init.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/cp2aa-bt-addr-fix
+
+[Install]
+WantedBy=sysinit.target multi-user.target

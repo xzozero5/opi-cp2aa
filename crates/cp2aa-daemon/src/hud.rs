@@ -159,26 +159,26 @@ const RECT_TOGGLE_WEB: Rect = Rect {
 const RECT_CARD_YOUTUBE: Rect = Rect {
     x: 284,
     y: 62,
-    w: 241,
-    h: 177,
+    w: 496,
+    h: 196,
 };
 const RECT_CARD_DISPLAY: Rect = Rect {
-    x: 539,
-    y: 62,
-    w: 241,
-    h: 177,
+    x: 284,
+    y: 272,
+    w: 156,
+    h: 158,
 };
 const RECT_CARD_HEALTH: Rect = Rect {
-    x: 284,
-    y: 253,
-    w: 241,
-    h: 177,
+    x: 454,
+    y: 272,
+    w: 156,
+    h: 158,
 };
 const RECT_CARD_RESTART: Rect = Rect {
-    x: 539,
-    y: 253,
-    w: 241,
-    h: 177,
+    x: 624,
+    y: 272,
+    w: 156,
+    h: 158,
 };
 const RECT_DIAG_SAVE: Rect = Rect {
     x: 516,
@@ -1394,6 +1394,202 @@ fn draw_left_qr_card(
     }
 }
 
+fn draw_youtube_hero_card(
+    fonts: &HudFonts,
+    canvas: &mut Canvas<'_>,
+    snap: &HudSnapshot,
+    ui: &HudUiState,
+    pal: &Palette,
+) {
+    let regular = fonts.regular();
+    let bold = fonts.bold();
+    let pressed = ui.pressed == Some(HitTarget::CardYoutube);
+
+    let (bg_top, bg_bot) = match (ui.night_mode, pressed) {
+        (true, false) => ([44, 17, 29], [22, 10, 18]),
+        (true, true) => ([62, 22, 38], [36, 13, 24]),
+        (false, false) => ([255, 244, 245], [255, 228, 232]),
+        (false, true) => ([255, 228, 230], [254, 205, 211]),
+    };
+    let border_color = match (ui.night_mode, snap.yt_online || snap.yt_active) {
+        (true, true) => [239, 68, 68],
+        (true, false) => [159, 43, 56],
+        (false, true) => [220, 38, 38],
+        (false, false) => [248, 113, 113],
+    };
+    canvas.fill_rounded_rect_grad(RECT_CARD_YOUTUBE, 16.0, bg_top, bg_bot);
+    canvas.stroke_rounded_rect(
+        RECT_CARD_YOUTUBE.x,
+        RECT_CARD_YOUTUBE.y,
+        RECT_CARD_YOUTUBE.w,
+        RECT_CARD_YOUTUBE.h,
+        16.0,
+        2.0,
+        border_color,
+    );
+
+    // Left Theater Stage Inset + Oversized Vector YouTube Emblem
+    let stage = Rect {
+        x: 298,
+        y: 76,
+        w: 152,
+        h: 168,
+    };
+    let stage_bg = if ui.night_mode {
+        [18, 7, 14]
+    } else {
+        [254, 226, 226]
+    };
+    canvas.fill_rounded_rect(stage.x, stage.y, stage.w, stage.h, 14.0, stage_bg);
+    canvas.stroke_rounded_rect_alpha(stage, 14.0, 1.0, border_color, 0.28);
+
+    let glow = Rect {
+        x: 316,
+        y: 105,
+        w: 116,
+        h: 82,
+    };
+    canvas.fill_rounded_rect_alpha(
+        glow,
+        22.0,
+        [239, 68, 68],
+        if ui.night_mode { 0.24 } else { 0.16 },
+    );
+
+    let squircle = Rect {
+        x: 323,
+        y: 111,
+        w: 102,
+        h: 70,
+    };
+    canvas.fill_rounded_rect_grad(squircle, 18.0, [255, 31, 45], [204, 16, 27]);
+    canvas.stroke_rounded_rect_alpha(squircle, 18.0, 1.2, [255, 255, 255], 0.30);
+    canvas.draw_play_triangle_aa(377, 146, 33.0, 25.0, [255, 255, 255]);
+
+    if snap.yt_active {
+        let lbl = "NOW PLAYING";
+        let lbl_w = measure_text(bold, 11.0, lbl).round() as i32;
+        let total_w = 8 + 6 + lbl_w;
+        let start_x = 374 - total_w / 2;
+        canvas.fill_rounded_rect(start_x, 210, 8, 8, 4.0, pal.ok);
+        canvas.draw_text(
+            bold,
+            11.0,
+            start_x + 14,
+            218,
+            if ui.night_mode {
+                [248, 250, 252]
+            } else {
+                [15, 23, 42]
+            },
+            lbl,
+        );
+    } else {
+        canvas.draw_text_centered(
+            bold,
+            11.0,
+            374,
+            218,
+            if ui.night_mode {
+                [248, 165, 175]
+            } else {
+                [153, 27, 27]
+            },
+            "CAR THEATRE",
+        );
+    }
+
+    // Right Column: Brand Header, Status Pill, Live Subtext & Red CTA Pill
+    canvas.draw_text(bold, 27.0, 468, 105, pal.text_primary, "YouTube");
+    let (tag_bg, tag_fg, tag_text) = if snap.yt_active {
+        (
+            if snap.yt_playing { pal.ok } else { pal.warn },
+            [255, 255, 255],
+            "NOW PLAYING",
+        )
+    } else if snap.yt_online && snap.bt_pan_connected {
+        (pal.accent_soft, pal.ok, "BT NET READY")
+    } else if snap.yt_online {
+        (pal.accent_soft, pal.accent, "HOTSPOT READY")
+    } else if snap.bt_pan_connected {
+        (
+            if ui.night_mode {
+                [66, 48, 14]
+            } else {
+                [254, 243, 199]
+            },
+            pal.warn,
+            "CHECKING NET",
+        )
+    } else {
+        (
+            if ui.night_mode {
+                [68, 28, 36]
+            } else {
+                [254, 226, 226]
+            },
+            if ui.night_mode {
+                [252, 165, 165]
+            } else {
+                pal.danger
+            },
+            "OFFLINE",
+        )
+    };
+    draw_pill_right(canvas, bold, 762, 82, 24, 12.0, tag_bg, tag_fg, tag_text);
+
+    let yt_sub1 = if snap.yt_active {
+        snap.yt_title
+            .as_deref()
+            .unwrap_or("YouTube Playing")
+            .to_string()
+    } else if snap.yt_online {
+        format!("Internet: {}", snap.yt_net_source)
+    } else if snap.bt_pan_connected {
+        "BT PAN linked — checking net".into()
+    } else if snap.bt_pan_last_error.is_some() {
+        "BT Tethering issue — tap for details".into()
+    } else {
+        "Built-in Video Browser (Zero App)".into()
+    };
+    let yt_sub2 = if snap.yt_active {
+        if snap.yt_playing {
+            "Playing now — tap for controls"
+        } else {
+            "Paused — tap to resume or browse"
+        }
+    } else if snap.yt_online {
+        "Search videos, Thai hits & autoplay"
+    } else {
+        "Enable phone BT Tethering or Hotspot"
+    };
+    canvas.draw_text(
+        regular,
+        14.5,
+        468,
+        136,
+        pal.text_secondary,
+        &truncate_chars(&yt_sub1, 31),
+    );
+    canvas.draw_text(regular, 13.0, 468, 159, pal.text_muted, yt_sub2);
+
+    let cta = Rect {
+        x: 468,
+        y: 184,
+        w: 228,
+        h: 42,
+    };
+    canvas.fill_rounded_rect_grad(cta, 11.0, [225, 29, 46], [200, 20, 35]);
+    canvas.stroke_rounded_rect_alpha(cta, 11.0, 1.0, [255, 255, 255], 0.22);
+    canvas.draw_play_triangle_aa(493, 205, 14.0, 11.0, [255, 255, 255]);
+    let cta_label = if snap.yt_active {
+        "Open Player & Queue"
+    } else {
+        "Browse & Watch"
+    };
+    canvas.draw_text(bold, 14.5, 510, 210, [255, 255, 255], cta_label);
+}
+
 fn draw_main_cards(
     fonts: &HudFonts,
     canvas: &mut Canvas<'_>,
@@ -1405,61 +1601,10 @@ fn draw_main_cards(
     let regular = fonts.regular();
     let bold = fonts.bold();
 
-    // Card 1: Built-in YouTube (Zero Phone App)
-    let yt_sub1 = if snap.yt_active {
-        snap.yt_title
-            .as_deref()
-            .unwrap_or("YouTube Playing")
-            .to_string()
-    } else if snap.yt_online {
-        format!("Internet: {}", snap.yt_net_source)
-    } else if snap.bt_pan_connected {
-        "BT PAN linked (checking net)".into()
-    } else {
-        "Built-in Video Browser".into()
-    };
-    let yt_sub2 = if snap.yt_active {
-        if snap.yt_playing {
-            "Tap to open player & queue"
-        } else {
-            "Paused — tap to resume or browse"
-        }
-    } else if snap.yt_online {
-        "Tap to watch & search YouTube"
-    } else {
-        "Pair BT Tethering or Wi-Fi Hotspot"
-    };
-    draw_card_chrome(
-        canvas,
-        RECT_CARD_YOUTUBE,
-        ui.pressed == Some(HitTarget::CardYoutube),
-        false,
-        pal,
-    );
-    draw_youtube_icon(canvas, 320, 102, pal.danger);
-    canvas.draw_text(bold, 18.0, 356, 108, pal.text_primary, "YouTube");
-    canvas.draw_text(
-        regular,
-        14.0,
-        304,
-        152,
-        pal.text_secondary,
-        &truncate_chars(&yt_sub1, 29),
-    );
-    canvas.draw_text(regular, 13.0, 304, 178, pal.text_muted, yt_sub2);
-    let (tag_bg, tag_fg, tag_text) = if snap.yt_active {
-        (pal.ok, [255, 255, 255], "YT PLAYING")
-    } else if snap.yt_online && snap.bt_pan_connected {
-        (pal.accent_soft, pal.ok, "BT NET READY")
-    } else if snap.yt_online {
-        (pal.accent_soft, pal.accent, "HOTSPOT READY")
-    } else {
-        (pal.pill_bg, pal.text_secondary, "BUILT-IN VIDEO")
-    };
-    draw_pill_tag(canvas, bold, 304, 200, tag_bg, tag_fg, tag_text);
+    // 1. Full-width Top Hero Banner: Built-in YouTube (Zero Phone App)
+    draw_youtube_hero_card(fonts, canvas, snap, ui, pal);
 
-    // Card 2: Display Preset
-    let disp_main = format!("{} x {}  @  {} fps", snap.screen_w, snap.screen_h, snap.fps);
+    // 2. Compact Bottom Row Tile 1: Display Preset (x=284..440, y=272..430)
     draw_card_chrome(
         canvas,
         RECT_CARD_DISPLAY,
@@ -1467,28 +1612,27 @@ fn draw_main_cards(
         false,
         pal,
     );
-    draw_display_icon(canvas, 575, 102, pal.ok);
-    canvas.draw_text(bold, 18.0, 611, 108, pal.text_primary, "Display Preset");
-    canvas.draw_text(bold, 15.0, 559, 152, pal.text_primary, &disp_main);
+    draw_display_icon(canvas, 308, 300, pal.ok);
+    canvas.draw_text(bold, 15.5, 330, 305, pal.text_primary, "Display");
+    canvas.draw_text(
+        bold,
+        15.0,
+        298,
+        342,
+        pal.text_primary,
+        &format!("{}x{}", snap.screen_w, snap.screen_h),
+    );
     canvas.draw_text(
         regular,
-        13.0,
-        559,
-        178,
+        12.5,
+        298,
+        366,
         pal.text_muted,
-        "Tap to cycle resolution & rate",
+        &format!("{} fps · {} dpi", snap.fps, snap.aa_dpi),
     );
-    draw_pill_tag(
-        canvas,
-        bold,
-        559,
-        200,
-        pal.pill_bg,
-        pal.ok,
-        &format!("{} DPI · ANDROID AUTO", snap.aa_dpi),
-    );
+    draw_pill_tag(canvas, bold, 298, 392, pal.pill_bg, pal.ok, "TAP PRESET");
 
-    // Card 3: System Health -> opens Diagnostics
+    // 3. Compact Bottom Row Tile 2: System Health -> Diagnostics (x=454..610, y=272..430)
     let temp_txt = snap
         .cpu_temp_c
         .map(|t| format!("{t:.1}°C"))
@@ -1498,8 +1642,8 @@ fn draw_main_cards(
     } else {
         "off"
     };
-    let health_line1 = format!("USB: {}  ·  Temp: {temp_txt}", snap.usb_role);
-    let health_line2 = format!("BT PAN: {pan_txt}  ·  AA: {}", snap.aa_state);
+    let health_line1 = format!("Temp: {temp_txt} · {}", snap.usb_role);
+    let health_line2 = format!("BT: {pan_txt} · {}", snap.aa_state);
     draw_card_chrome(
         canvas,
         RECT_CARD_HEALTH,
@@ -1507,35 +1651,35 @@ fn draw_main_cards(
         false,
         pal,
     );
-    draw_pulse_icon(canvas, 320, 293, pal.ok);
-    canvas.draw_text(bold, 18.0, 356, 299, pal.text_primary, "System Health");
-    canvas.draw_text(
-        regular,
-        14.0,
-        304,
-        343,
-        pal.text_secondary,
-        &truncate_chars(&health_line1, 30),
-    );
+    draw_pulse_icon(canvas, 478, 300, pal.ok);
+    canvas.draw_text(bold, 15.5, 500, 305, pal.text_primary, "Health");
     canvas.draw_text(
         regular,
         13.0,
-        304,
-        369,
+        468,
+        342,
+        pal.text_secondary,
+        &truncate_chars(&health_line1, 18),
+    );
+    canvas.draw_text(
+        regular,
+        12.5,
+        468,
+        366,
         pal.text_muted,
-        &truncate_chars(&health_line2, 30),
+        &truncate_chars(&health_line2, 18),
     );
     draw_pill_tag(
         canvas,
         bold,
-        304,
-        391,
+        468,
+        392,
         pal.pill_bg,
         pal.text_secondary,
-        "TAP FOR DIAGNOSTICS",
+        "DIAGNOSTICS",
     );
 
-    // Card 4: Restart Bridge (2-tap 5s safety confirm)
+    // 4. Compact Bottom Row Tile 3: Restart Bridge (2-tap 5s safety confirm, x=624..780)
     let countdown = ui.restart_countdown_secs(now);
     let armed = countdown.is_some();
     draw_card_chrome(
@@ -1545,53 +1689,31 @@ fn draw_main_cards(
         armed,
         pal,
     );
-    draw_restart_icon(canvas, 575, 293, if armed { pal.danger } else { pal.warn });
+    draw_restart_icon(canvas, 648, 300, if armed { pal.danger } else { pal.warn });
     if let Some(secs) = countdown {
-        canvas.draw_text(bold, 18.0, 611, 299, pal.danger, "Confirm Restart?");
+        canvas.draw_text(bold, 15.5, 670, 305, pal.danger, "Confirm?");
         canvas.draw_text(
             bold,
-            14.5,
-            559,
-            343,
+            13.5,
+            638,
+            342,
             pal.text_primary,
-            &format!("Tap again within {secs}s to reset"),
+            &format!("Tap in {secs}s"),
         );
         canvas.draw_text(
             regular,
-            13.0,
-            559,
-            369,
+            12.5,
+            638,
+            366,
             pal.text_secondary,
-            "Resets USB gadget & bridge services",
+            "Resets USB & link",
         );
-        draw_pill_tag(canvas, bold, 559, 391, pal.danger, [255, 255, 255], "ARMED");
+        draw_pill_tag(canvas, bold, 638, 392, pal.danger, [255, 255, 255], "ARMED");
     } else {
-        canvas.draw_text(bold, 18.0, 611, 299, pal.text_primary, "Restart Bridge");
-        canvas.draw_text(
-            regular,
-            14.0,
-            559,
-            343,
-            pal.text_secondary,
-            "Recover CarPlay or USB session",
-        );
-        canvas.draw_text(
-            regular,
-            13.0,
-            559,
-            369,
-            pal.text_muted,
-            "Tap once to arm 5s confirmation",
-        );
-        draw_pill_tag(
-            canvas,
-            bold,
-            559,
-            391,
-            pal.pill_bg,
-            pal.warn,
-            "USB & BRIDGE",
-        );
+        canvas.draw_text(bold, 15.5, 670, 305, pal.text_primary, "Restart");
+        canvas.draw_text(regular, 13.0, 638, 342, pal.text_secondary, "USB & Bridge");
+        canvas.draw_text(regular, 12.5, 638, 366, pal.text_muted, "2-tap confirm");
+        draw_pill_tag(canvas, bold, 638, 392, pal.pill_bg, pal.warn, "RECOVERY");
     }
 }
 
@@ -2726,9 +2848,22 @@ fn draw_pill_tag(
     canvas.draw_text(font, 11.0, x + 9, y + 14, fg, label);
 }
 
-fn draw_youtube_icon(canvas: &mut Canvas<'_>, cx: i32, cy: i32, color: [u8; 3]) {
-    canvas.fill_rounded_rect(cx - 16, cy - 11, 32, 22, 6.0, color);
-    draw_play_triangle(canvas, cx + 1, cy, 6, [255, 255, 255]);
+#[allow(clippy::too_many_arguments)]
+fn draw_pill_right(
+    canvas: &mut Canvas<'_>,
+    font: FontPair<'_>,
+    right_x: i32,
+    y: i32,
+    h: i32,
+    r: f32,
+    bg: [u8; 3],
+    fg: [u8; 3],
+    label: &str,
+) {
+    let w = (measure_text(font, 11.0, label) + 20.0).round() as i32;
+    let x = right_x - w;
+    canvas.fill_rounded_rect(x, y, w, h, r, bg);
+    canvas.draw_text_centered(font, 11.0, x + w / 2, y + h / 2 + 4, fg, label);
 }
 
 fn draw_play_triangle(canvas: &mut Canvas<'_>, cx: i32, cy: i32, half_h: i32, color: [u8; 3]) {
@@ -2831,22 +2966,57 @@ impl<'a> Canvas<'a> {
     }
 
     fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, color: [u8; 3]) {
-        let x0 = x.max(0);
-        let y0 = y.max(0);
-        let x1 = (x + w).min(self.w as i32);
-        let y1 = (y + h).min(self.h as i32);
-        let hw = w as f32 * 0.5;
-        let hh = h as f32 * 0.5;
-        let cx = x as f32 + hw;
-        let cy = y as f32 + hh;
-        let r = r.min(hw).min(hh);
-        let bx = hw - r;
-        let by = hh - r;
+        self.fill_rounded_rect_alpha(Rect { x, y, w, h }, r, color, 1.0);
+    }
+
+    fn fill_rounded_rect_alpha(&mut self, rect: Rect, r: f32, color: [u8; 3], alpha: f32) {
+        if alpha <= 0.002 || rect.w <= 0 || rect.h <= 0 {
+            return;
+        }
+        let x0 = rect.x.max(0);
+        let y0 = rect.y.max(0);
+        let x1 = (rect.x + rect.w).min(self.w as i32);
+        let y1 = (rect.y + rect.h).min(self.h as i32);
+        let (cx, cy, bx, by, r_clamped) = rounded_rect_params(rect, r);
         for py in y0..y1 {
             let dy = (py as f32 + 0.5 - cy).abs() - by;
             for px in x0..x1 {
                 let dx = (px as f32 + 0.5 - cx).abs() - bx;
-                let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
+                let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r_clamped;
+                if dist <= -0.5 && alpha >= 0.998 {
+                    let idx = (py as usize * self.w + px as usize) * 3;
+                    self.rgb[idx..idx + 3].copy_from_slice(&color);
+                } else if dist < 0.5 {
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    self.blend_px(px, py, color, cov * alpha);
+                }
+            }
+        }
+    }
+
+    fn fill_rounded_rect_grad(
+        &mut self,
+        rect: Rect,
+        r: f32,
+        top_color: [u8; 3],
+        bot_color: [u8; 3],
+    ) {
+        if rect.w <= 0 || rect.h <= 0 {
+            return;
+        }
+        let x0 = rect.x.max(0);
+        let y0 = rect.y.max(0);
+        let x1 = (rect.x + rect.w).min(self.w as i32);
+        let y1 = (rect.y + rect.h).min(self.h as i32);
+        let (cx, cy, bx, by, r_clamped) = rounded_rect_params(rect, r);
+        let span = (rect.h - 1).max(1) as f32;
+        for py in y0..y1 {
+            let t = ((py - rect.y) as f32 / span).clamp(0.0, 1.0);
+            let color = lerp_rgb(top_color, bot_color, t);
+            let dy = (py as f32 + 0.5 - cy).abs() - by;
+            for px in x0..x1 {
+                let dx = (px as f32 + 0.5 - cx).abs() - bx;
+                let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r_clamped;
                 if dist <= -0.5 {
                     let idx = (py as usize * self.w + px as usize) * 3;
                     self.rgb[idx..idx + 3].copy_from_slice(&color);
@@ -2868,27 +3038,78 @@ impl<'a> Canvas<'a> {
         thickness: f32,
         color: [u8; 3],
     ) {
+        self.stroke_rounded_rect_alpha(Rect { x, y, w, h }, r, thickness, color, 1.0);
+    }
+
+    fn stroke_rounded_rect_alpha(
+        &mut self,
+        rect: Rect,
+        r: f32,
+        thickness: f32,
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        if alpha <= 0.002 || rect.w <= 0 || rect.h <= 0 || thickness <= 0.0 {
+            return;
+        }
         let pad = thickness.ceil() as i32 + 1;
-        let x0 = (x - pad).max(0);
-        let y0 = (y - pad).max(0);
-        let x1 = (x + w + pad).min(self.w as i32);
-        let y1 = (y + h + pad).min(self.h as i32);
-        let hw = w as f32 * 0.5;
-        let hh = h as f32 * 0.5;
-        let cx = x as f32 + hw;
-        let cy = y as f32 + hh;
-        let r = r.min(hw).min(hh);
-        let bx = hw - r;
-        let by = hh - r;
+        let x0 = (rect.x - pad).max(0);
+        let y0 = (rect.y - pad).max(0);
+        let x1 = (rect.x + rect.w + pad).min(self.w as i32);
+        let y1 = (rect.y + rect.h + pad).min(self.h as i32);
+        let (cx, cy, bx, by, r_clamped) = rounded_rect_params(rect, r);
         let half_t = thickness * 0.5;
         for py in y0..y1 {
             let dy = (py as f32 + 0.5 - cy).abs() - by;
             for px in x0..x1 {
                 let dx = (px as f32 + 0.5 - cx).abs() - bx;
-                let sdf = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
+                let sdf = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r_clamped;
                 let edge_dist = sdf.abs() - half_t;
                 if edge_dist < 0.5 {
-                    self.blend_px(px, py, color, (0.5 - edge_dist).clamp(0.0, 1.0));
+                    self.blend_px(px, py, color, (0.5 - edge_dist).clamp(0.0, 1.0) * alpha);
+                }
+            }
+        }
+    }
+
+    fn draw_play_triangle_aa(&mut self, cx: i32, cy: i32, width: f32, height: f32, color: [u8; 3]) {
+        let hw = width * 0.5;
+        let hh = height * 0.5;
+        let cxf = cx as f32;
+        let cyf = cy as f32;
+        let verts = [(cxf - hw, cyf - hh), (cxf + hw, cyf), (cxf - hw, cyf + hh)];
+        let x0 = (cxf - hw).floor() as i32 - 1;
+        let x1 = (cxf + hw).ceil() as i32 + 1;
+        let y0 = (cyf - hh).floor() as i32 - 1;
+        let y1 = (cyf + hh).ceil() as i32 + 1;
+        for py in y0..=y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..=x1 {
+                let fx = px as f32 + 0.5;
+                let mut inside = true;
+                let mut min_dist = f32::MAX;
+                for i in 0..3 {
+                    let (ax, ay) = verts[i];
+                    let (bx, by) = verts[(i + 1) % 3];
+                    let ex = bx - ax;
+                    let ey = by - ay;
+                    let vx = fx - ax;
+                    let vy = fy - ay;
+                    if ex * vy - ey * vx < 0.0 {
+                        inside = false;
+                    }
+                    let len2 = (ex * ex + ey * ey).max(1e-6);
+                    let t = ((vx * ex + vy * ey) / len2).clamp(0.0, 1.0);
+                    let dist = (vx - ex * t).hypot(vy - ey * t);
+                    if dist < min_dist {
+                        min_dist = dist;
+                    }
+                }
+                let sdf = if inside { -min_dist } else { min_dist };
+                if sdf <= -0.5 {
+                    self.blend_px(px, py, color, 1.0);
+                } else if sdf < 0.5 {
+                    self.blend_px(px, py, color, 0.5 - sdf);
                 }
             }
         }
@@ -3118,6 +3339,30 @@ impl<'a> Canvas<'a> {
             text,
         );
     }
+}
+
+fn rounded_rect_params(rect: Rect, r: f32) -> (f32, f32, f32, f32, f32) {
+    let hw = rect.w as f32 * 0.5;
+    let hh = rect.h as f32 * 0.5;
+    let cx = rect.x as f32 + hw;
+    let cy = rect.y as f32 + hh;
+    let r = r.min(hw).min(hh);
+    (cx, cy, hw - r, hh - r, r)
+}
+
+#[inline]
+fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    [
+        (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    ]
 }
 
 fn measure_text(fonts: FontPair<'_>, px_size: f32, text: &str) -> f32 {
@@ -4157,7 +4402,7 @@ mod tests {
     fn embedded_roboto_covers_all_hud_characters() {
         let reg = FontRef::try_from_slice(ROBOTO_REGULAR).unwrap();
         let bold = FontRef::try_from_slice(ROBOTO_BOLD).unwrap();
-        let chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.:/-_°·?() ";
+        let chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.:/-_&—°·?() ";
         for ch in chars.chars() {
             assert_ne!(reg.glyph_id(ch).0, 0, "Regular missing glyph {ch:?}");
             assert_ne!(bold.glyph_id(ch).0, 0, "Bold missing glyph {ch:?}");
@@ -4191,15 +4436,15 @@ mod tests {
         let (_, act) = ui.on_touch(false, 650, 340, 800, 480, t0 + Duration::from_secs(2));
         assert_eq!(act, Some(HudAction::RestartBridge));
 
-        // Expiry disarm check + Diagnostics roundtrip
+        // Expiry disarm check + Diagnostics roundtrip (Health tile at x=454..610, y=272..430)
         let _ = ui.on_touch(true, 650, 340, 800, 480, t0 + Duration::from_secs(10));
         let (_, _) = ui.on_touch(false, 650, 340, 800, 480, t0 + Duration::from_secs(10));
         assert!(ui.restart_armed_until.is_some());
         assert!(ui.tick_timers(t0 + Duration::from_secs(16)));
         assert!(ui.restart_armed_until.is_none());
 
-        let _ = ui.on_touch(true, 400, 340, 800, 480, t0 + Duration::from_secs(17));
-        let (_, act) = ui.on_touch(false, 400, 340, 800, 480, t0 + Duration::from_secs(17));
+        let _ = ui.on_touch(true, 532, 350, 800, 480, t0 + Duration::from_secs(17));
+        let (_, act) = ui.on_touch(false, 532, 350, 800, 480, t0 + Duration::from_secs(17));
         assert_eq!(act, Some(HudAction::OpenDiagnostics));
         assert_eq!(ui.page, HudPage::Diagnostics);
 
@@ -4208,9 +4453,9 @@ mod tests {
         assert_eq!(act, Some(HudAction::CloseDiagnostics));
         assert_eq!(ui.page, HudPage::Main);
 
-        // Tap Display Preset -> emits CycleDisplayPreset; helper cycles 800x480@30 -> 1280x720@30 -> 1280x720@60
-        let _ = ui.on_touch(true, 650, 150, 800, 480, t0 + Duration::from_secs(19));
-        let (_, act) = ui.on_touch(false, 650, 150, 800, 480, t0 + Duration::from_secs(19));
+        // Tap Display Preset (x=284..440, y=272..430) -> emits CycleDisplayPreset
+        let _ = ui.on_touch(true, 362, 350, 800, 480, t0 + Duration::from_secs(19));
+        let (_, act) = ui.on_touch(false, 362, 350, 800, 480, t0 + Duration::from_secs(19));
         assert_eq!(act, Some(HudAction::CycleDisplayPreset));
         assert_eq!(cycle_display_preset(800, 480, 30), (1280, 720, 30));
         assert_eq!(cycle_display_preset(1280, 720, 30), (1280, 720, 60));
@@ -4229,11 +4474,23 @@ mod tests {
         let mut ui = HudUiState::default();
         let now = Instant::now();
 
-        // Day vs Night pixels differ cleanly
+        // Day vs Night pixels differ cleanly, and Hero YouTube emblem renders crimson + white Play
         ui.set_night_mode(true);
         let night_top_left = {
             let rgb = renderer.render(&snap, &ui, now);
             assert_eq!(rgb.len(), HUD_W * HUD_H * 3);
+            let crim_idx = (146 * HUD_W + 345) * 3;
+            assert!(
+                rgb[crim_idx] > 180 && rgb[crim_idx + 1] < 60 && rgb[crim_idx + 2] < 60,
+                "expected crimson emblem at (345,146), got {:?}",
+                &rgb[crim_idx..crim_idx + 3]
+            );
+            let play_idx = (146 * HUD_W + 377) * 3;
+            assert_eq!(
+                &rgb[play_idx..play_idx + 3],
+                &[255, 255, 255],
+                "expected crisp white Play triangle center at (377,146)"
+            );
             [
                 rgb[3 * 800 * 100 + 30],
                 rgb[3 * 800 * 100 + 31],
@@ -4243,6 +4500,14 @@ mod tests {
         ui.set_night_mode(false);
         let day_top_left = {
             let rgb = renderer.render(&snap, &ui, now);
+            let crim_idx = (146 * HUD_W + 345) * 3;
+            assert!(
+                rgb[crim_idx] > 180 && rgb[crim_idx + 1] < 60 && rgb[crim_idx + 2] < 60,
+                "expected crimson emblem in Day theme at (345,146), got {:?}",
+                &rgb[crim_idx..crim_idx + 3]
+            );
+            let play_idx = (146 * HUD_W + 377) * 3;
+            assert_eq!(&rgb[play_idx..play_idx + 3], &[255, 255, 255]);
             [
                 rgb[3 * 800 * 100 + 30],
                 rgb[3 * 800 * 100 + 31],
@@ -4291,9 +4556,9 @@ mod tests {
         let mut ui = HudUiState::default();
         let t0 = Instant::now();
 
-        // Enter Diagnostics page
-        let _ = ui.on_touch(true, 400, 340, 800, 480, t0);
-        let (_, act) = ui.on_touch(false, 400, 340, 800, 480, t0 + Duration::from_millis(30));
+        // Enter Diagnostics page (Health tile x=454..610, y=272..430)
+        let _ = ui.on_touch(true, 532, 350, 800, 480, t0);
+        let (_, act) = ui.on_touch(false, 532, 350, 800, 480, t0 + Duration::from_millis(30));
         assert_eq!(act, Some(HudAction::OpenDiagnostics));
         assert_eq!(ui.page, HudPage::Diagnostics);
 
@@ -4478,9 +4743,15 @@ mod tests {
         let (_, act) = ui.on_touch(false, 678, 452, 800, 480, t0 + Duration::from_millis(20));
         assert_eq!(act, None);
 
-        // Tap CardYoutube on Home -> opens HudPage::Youtube (Browse)
-        let _ = ui.on_touch(true, 400, 150, 800, 480, t0 + Duration::from_millis(50));
-        let (_, act) = ui.on_touch(false, 400, 150, 800, 480, t0 + Duration::from_millis(70));
+        // Tap CardYoutube CTA (580, 205) and emblem (374, 146) on Home -> both open HudPage::Youtube (Browse)
+        let _ = ui.on_touch(true, 580, 205, 800, 480, t0 + Duration::from_millis(35));
+        let (_, act) = ui.on_touch(false, 580, 205, 800, 480, t0 + Duration::from_millis(45));
+        assert_eq!(act, Some(HudAction::OpenYoutube));
+        assert_eq!(ui.page, HudPage::Youtube);
+        ui.page = HudPage::Main;
+
+        let _ = ui.on_touch(true, 374, 146, 800, 480, t0 + Duration::from_millis(50));
+        let (_, act) = ui.on_touch(false, 374, 146, 800, 480, t0 + Duration::from_millis(70));
         assert_eq!(act, Some(HudAction::OpenYoutube));
         assert_eq!(ui.page, HudPage::Youtube);
         assert_eq!(ui.youtube_view, YoutubeView::Browse);

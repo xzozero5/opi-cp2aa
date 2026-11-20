@@ -10,7 +10,8 @@ while IFS= read -r -d '' d; do
     chmod 0755 "${rel:-/}"
 done < <(find /tmp/overlay/rootfs -type d -print0)
 chmod 0755 /usr/local/sbin/* /usr/local/bin/*
-chmod 0755 /usr/local/sbin/cp2aa-wifi-mode
+chmod 0755 /usr/local/sbin/cp2aa-wifi-mode /usr/local/sbin/cp2aa-bt-addr-fix
+chmod 0755 /etc/systemd/system/aw859a-bluetooth.service.d
 
 # 2. Device tree overlay
 mkdir -p /boot/overlay-user
@@ -36,6 +37,7 @@ grep -q '^ *IPQoS' /etc/ssh/ssh_config || printf 'Host *\n    IPQoS 0x00\n' >> /
 mkdir -p /usr/share/doc/cp2aa
 chmod 0644 /etc/systemd/system/hostapd@wlan0.service.d/10-cp2aa.conf \
     /etc/systemd/system/bluetooth.service.d/10-cp2aa.conf \
+    /etc/systemd/system/aw859a-bluetooth.service.d/10-cp2aa-addr.conf \
     /etc/systemd/resolved.conf.d/10-cp2aa.conf \
     /etc/systemd/journald.conf.d/10-cp2aa.conf /etc/systemd/system/cp2aa-*.service \
     /etc/systemd/system/dnsmasq-cp2aa@.service /etc/systemd/network/* \
@@ -166,7 +168,7 @@ systemctl disable wpa_supplicant.service 2>/dev/null || true
 systemctl enable systemd-resolved.service 2>/dev/null || true
 systemctl enable cp2aa-wifi-ap.service hostapd@wlan0.service dnsmasq-cp2aa@wlan0.service \
                  cp2aa-usb-mode.service cp2aa-daemon.service cp2aa-data.service \
-                 cp2aa-bt-init.service bluetooth.service \
+                 cp2aa-bt-addr-fix.service cp2aa-bt-init.service bluetooth.service \
                  avahi-daemon.service ssh.service \
                  cp2aa-cpufreq.service systemd-networkd.service \
                  cp2aa-selftest.service

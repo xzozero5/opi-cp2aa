@@ -15,7 +15,7 @@ cleanup() {
     mountpoint -q "$verify_dir/root" && umount "$verify_dir/root" || true
     [ -z "$boot_loop" ] || losetup -d "$boot_loop"
     [ -z "$root_loop" ] || losetup -d "$root_loop"
-    rm -rf "$verify_dir/mock_net" 2>/dev/null || true
+    rm -rf "$verify_dir/mock_net" "$verify_dir/mock_addr_bt" 2>/dev/null || true
     rmdir "$verify_dir/yt_merged" "$verify_dir/yt_tmp" "$verify_dir/boot" "$verify_dir/root" "$verify_dir" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -176,14 +176,29 @@ case "$expected_version" in
         test "$(stat -c %a "$root/etc/systemd/network")" = 755
         test "$(stat -c %a "$root/etc/bluetooth")" = 555
         grep -q -- '--noplugin=sap,vcp,mcp,bap,hostname' "$root/etc/systemd/system/bluetooth.service.d/10-cp2aa.conf"
+        test -x "$root/usr/local/sbin/cp2aa-bt-addr-fix"
+        test "$(stat -c %a "$root/usr/local/sbin/cp2aa-bt-addr-fix")" = 755
+        test -f "$root/etc/systemd/system/cp2aa-bt-addr-fix.service"
+        test "$(stat -c %a "$root/etc/systemd/system/cp2aa-bt-addr-fix.service")" = 644
+        test -L "$root/etc/systemd/system/sysinit.target.wants/cp2aa-bt-addr-fix.service"
+        test -L "$root/etc/systemd/system/multi-user.target.wants/cp2aa-bt-addr-fix.service"
+        test -d "$root/etc/systemd/system/aw859a-bluetooth.service.d"
+        test "$(stat -c %a "$root/etc/systemd/system/aw859a-bluetooth.service.d")" = 755
+        test -f "$root/etc/systemd/system/aw859a-bluetooth.service.d/10-cp2aa-addr.conf"
+        test "$(stat -c %a "$root/etc/systemd/system/aw859a-bluetooth.service.d/10-cp2aa-addr.conf")" = 644
+        grep -q 'cp2aa-bt-addr-fix' "$root/etc/systemd/system/aw859a-bluetooth.service.d/10-cp2aa-addr.conf"
         grep -q 'modprobe bnep' "$root/usr/local/sbin/cp2aa-bt-init"
         grep -q 'sleep 1.5' "$root/usr/local/sbin/cp2aa-bt-init"
         grep -q 'br-pan' "$root/usr/local/sbin/cp2aa-bt-init"
+        grep -q 'logger -t cp2aa-bt-init' "$root/usr/local/sbin/cp2aa-bt-init"
         grep -q 'btmgmt --index 0 class 4 32' "$root/usr/local/sbin/cp2aa-bt-init"
         grep -q 'hciconfig hci0 class 0x260420' "$root/usr/local/sbin/cp2aa-bt-init"
         ! grep -q 'btmgmt --index 0 power off' "$root/usr/local/sbin/cp2aa-bt-init"
         ! grep -q 'btmgmt --index 0 power on' "$root/usr/local/sbin/cp2aa-bt-init"
         ! grep -q 'btmgmt --index 0 bredr on' "$root/usr/local/sbin/cp2aa-bt-init"
+        grep -q '/sys/class/addr_mgt/addr_bt' "$root/usr/local/sbin/cp2aa-selftest"
+        grep -q 'cp2aa-bt-addr-fix' "$root/usr/local/sbin/cp2aa-selftest"
+        grep -q 'aw859a-bluetooth' "$root/usr/local/sbin/cp2aa-selftest"
         grep -Fq 'bnep|rfcomm|bluetooth' "$root/usr/local/sbin/cp2aa-selftest"
         grep -q 'hciconfig -a' "$root/usr/local/sbin/cp2aa-selftest"
         grep -q 'bluetoothctl show' "$root/usr/local/sbin/cp2aa-selftest"
@@ -266,6 +281,20 @@ case "$expected_version" in
             "$root/usr/local/sbin/cp2aa-wifi-mode" status \
             | grep -Fx '{"mode":"ap","ssid":"OPi-CP2AA","ip":"","bnep_up":true,"bnep_ip":"192.168.44.50","online":false,"route_dev":""}'
         rm -rf "$verify_dir/mock_net"
+        mock_addr_file="$verify_dir/mock_addr_bt"
+        printf '35:DA:9A:F9:56:C0\n' > "$mock_addr_file"
+        CP2AA_MOCK=1 CP2AA_ADDR_BT_PATH="$mock_addr_file" "$root/usr/local/sbin/cp2aa-bt-addr-fix"
+        test "$(wc -c < "$mock_addr_file")" -eq 18
+        cmp -s "$mock_addr_file" <(printf '36:DA:9A:F9:56:C0\n')
+        printf '00:00:00:00:00:00\n' > "$mock_addr_file"
+        CP2AA_MOCK=1 CP2AA_ADDR_BT_PATH="$mock_addr_file" "$root/usr/local/sbin/cp2aa-bt-addr-fix"
+        test "$(wc -c < "$mock_addr_file")" -eq 18
+        cmp -s "$mock_addr_file" <(printf '02:00:00:00:00:00\n')
+        printf '34:DA:9A:F9:56:C0\n' > "$mock_addr_file"
+        CP2AA_MOCK=1 CP2AA_ADDR_BT_PATH="$mock_addr_file" "$root/usr/local/sbin/cp2aa-bt-addr-fix"
+        test "$(wc -c < "$mock_addr_file")" -eq 18
+        cmp -s "$mock_addr_file" <(printf '34:DA:9A:F9:56:C0\n')
+        rm -f "$mock_addr_file"
         qemu_bin=$(command -v qemu-aarch64-static || echo /usr/bin/qemu-aarch64-static)
         test -x "$qemu_bin"
         if [ -x "$root/usr/bin/qemu-aarch64-static" ]; then

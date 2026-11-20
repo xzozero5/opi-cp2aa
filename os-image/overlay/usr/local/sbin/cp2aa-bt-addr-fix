@@ -1,0 +1,55 @@
+#!/bin/sh
+# Ensure /sys/class/addr_mgt/addr_bt is a valid unicast BD_ADDR before hciattach_opi
+# programs UWE5622 via VSC 0xFCA0 (sunxi_addr leaves info[1].flag=0 unmasked).
+set -eu
+
+CP2AA_ADDR_BT_PATH="${CP2AA_ADDR_BT_PATH:-/sys/class/addr_mgt/addr_bt}"
+CP2AA_MOCK="${CP2AA_MOCK:-0}"
+
+if [ "$CP2AA_MOCK" != "1" ]; then
+    modprobe sunxi_addr 2>/dev/null || true
+    i=0
+    while [ ! -e "$CP2AA_ADDR_BT_PATH" ] && [ "$i" -lt 20 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+fi
+
+if [ ! -r "$CP2AA_ADDR_BT_PATH" ]; then
+    echo "cp2aa-bt-addr-fix: missing or unreadable $CP2AA_ADDR_BT_PATH" >&2
+    exit 1
+fi
+
+RAW_MAC=$(cat "$CP2AA_ADDR_BT_PATH")
+OLD_MAC=$(printf '%s' "$RAW_MAC" | tr -d '\r\n[:space:]' | tr '[:lower:]' '[:upper:]')
+
+case "$OLD_MAC" in
+    [0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]) ;;
+    *)
+        echo "cp2aa-bt-addr-fix: invalid MAC '$OLD_MAC' in $CP2AA_ADDR_BT_PATH" >&2
+        exit 1
+        ;;
+esac
+
+B0_HEX=${OLD_MAC%%:*}
+REST_UPPER=${OLD_MAC#*:}
+B0=$((0x$B0_HEX))
+
+if [ $((B0 & 1)) -ne 0 ] || [ "$OLD_MAC" = "00:00:00:00:00:00" ] || [ "$OLD_MAC" = "FF:FF:FF:FF:FF:FF" ]; then
+    NEW_B0=$(((B0 & 254) | 2))
+    NEW_MAC=$(printf '%02X:%s' "$NEW_B0" "$REST_UPPER")
+    # sunxi_addr addr_bt_store requires an exact 18-byte "XX:XX:XX:XX:XX:XX\n" write.
+    printf '%02X:%s\n' "$NEW_B0" "$REST_UPPER" > "$CP2AA_ADDR_BT_PATH"
+    READBACK=$(tr -d '\r\n[:space:]' < "$CP2AA_ADDR_BT_PATH" | tr '[:lower:]' '[:upper:]')
+    if [ "$READBACK" != "$NEW_MAC" ]; then
+        echo "cp2aa-bt-addr-fix: verification failed (expected $NEW_MAC, got $READBACK)" >&2
+        exit 1
+    fi
+    if [ "$CP2AA_MOCK" != "1" ]; then
+        logger -t cp2aa-bt-addr-fix "rewrote multicast/invalid addr_bt $OLD_MAC -> $NEW_MAC" 2>/dev/null || true
+    fi
+else
+    if [ "$CP2AA_MOCK" != "1" ]; then
+        logger -t cp2aa-bt-addr-fix "addr_bt already valid unicast ($OLD_MAC)" 2>/dev/null || true
+    fi
+fi

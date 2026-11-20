@@ -31,8 +31,11 @@ pub const DEFAULT_BOARD_IP: &str = "192.168.50.1";
 pub const AA_RFCOMM_CHANNEL: u16 = 8;
 pub const BT_CONNECT_BASE_INTERVAL: Duration = Duration::from_secs(30);
 pub const BT_CONNECT_MAX_BACKOFF: Duration = Duration::from_secs(300);
+pub const BT_NAP_SCHEDULE_SECS: &[u64] = &[5, 10, 15, 30];
 pub const BT_NAP_BASE_INTERVAL: Duration = Duration::from_secs(5);
-pub const BT_NAP_MAX_BACKOFF: Duration = Duration::from_secs(15);
+pub const BT_NAP_MAX_BACKOFF: Duration = Duration::from_secs(30);
+pub const BT_NAP_AUTO_MAX_ATTEMPTS_WHILE_STREAMING: u32 = 4;
+pub const BT_PAN_RETRY_DEBOUNCE: Duration = Duration::from_secs(1);
 pub const BT_HFP_CONNECTED_BASE_INTERVAL: Duration = Duration::from_secs(15);
 pub const BT_HFP_CONNECTED_MAX_BACKOFF: Duration = Duration::from_secs(60);
 pub const BT_HFP_OFFLINE_SCHEDULE_SECS: &[u64] = &[3, 3, 4, 5, 5, 8, 10, 15, 20, 30];
@@ -564,10 +567,25 @@ impl ConnectBackoffTracker {
     }
 
     pub fn next_due_after(&self, now: Instant) -> Option<Duration> {
+        self.next_due_after_filtered(now, |_, _| true)
+    }
+
+    pub fn next_due_after_filtered(
+        &self,
+        now: Instant,
+        mut predicate: impl FnMut(&str, u32) -> bool,
+    ) -> Option<Duration> {
         self.per_device
-            .values()
-            .filter_map(|e| e.next_try_at.checked_duration_since(now))
+            .iter()
+            .filter(|(dev, e)| predicate(dev.as_str(), e.failures))
+            .filter_map(|(_, e)| e.next_try_at.checked_duration_since(now))
             .min()
+    }
+
+    pub fn reset_at_least_failures(&mut self, min_failures: u32) -> bool {
+        let before = self.per_device.len();
+        self.per_device.retain(|_, e| e.failures < min_failures);
+        self.per_device.len() != before
     }
 
     pub fn failure_count(&self, device_path: &str) -> u32 {
@@ -631,31 +649,54 @@ pub fn should_try_connected_hfp(
         && connected_for.is_some_and(|d| d >= BT_HFP_CONNECTED_SETTLE)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn should_try_connected_nap(
     pan_iface_present: bool,
     dev_connected: bool,
     has_nap_service: bool,
-    aa_active: bool,
+    aa_handover_active: bool,
+    aa_streaming: bool,
+    nap_failures: u32,
     force_retry: bool,
     connected_for: Option<Duration>,
 ) -> bool {
     !pan_iface_present
         && dev_connected
-        && !aa_active
+        && !aa_handover_active
         && has_nap_service
-        && (force_retry || connected_for.is_some_and(|d| d >= BT_NAP_CONNECTED_SETTLE))
+        && (force_retry
+            || (connected_for.is_some_and(|d| d >= BT_NAP_CONNECTED_SETTLE)
+                && (!aa_streaming || nap_failures < BT_NAP_AUTO_MAX_ATTEMPTS_WHILE_STREAMING)))
+}
+
+pub fn sync_nap_backoff_on_aa_streaming(
+    was_streaming: bool,
+    aa_streaming: bool,
+    nap_backoff: &mut ConnectBackoffTracker,
+) -> bool {
+    was_streaming
+        && !aa_streaming
+        && nap_backoff.reset_at_least_failures(BT_NAP_AUTO_MAX_ATTEMPTS_WHILE_STREAMING)
 }
 
 pub fn consume_pan_retry_request(
     flag: &AtomicBool,
     nap_backoff: &mut ConnectBackoffTracker,
+    last_manual_pan_retry_at: &mut Option<Instant>,
+    now: Instant,
 ) -> bool {
-    if flag.swap(false, Ordering::AcqRel) {
-        nap_backoff.clear();
-        true
-    } else {
-        false
+    if !flag.swap(false, Ordering::AcqRel) {
+        return false;
     }
+    if last_manual_pan_retry_at
+        .is_some_and(|prev| now.saturating_duration_since(prev) < BT_PAN_RETRY_DEBOUNCE)
+    {
+        tracing::debug!("bt: ignoring duplicate manual BT PAN retry within 1s debounce");
+        return false;
+    }
+    *last_manual_pan_retry_at = Some(now);
+    nap_backoff.clear();
+    true
 }
 
 pub fn is_invalid_args_dbus_error(err: &str) -> bool {
@@ -674,13 +715,27 @@ pub fn should_fallback_to_hfp_hf_uuid(err: &str) -> bool {
         || is_invalid_args_dbus_error(err)
 }
 
-pub fn format_bt_pan_last_error(err_str: &str) -> String {
-    if err_str.contains("Input/output error") {
+fn contains_addr_not_avail(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("cannot assign requested address")
+        || low.contains("eaddrnotavail")
+        || low.contains("(99)")
+}
+
+pub fn format_bt_pan_last_error_with_journal(err_str: &str, bt_journal: Option<&str>) -> String {
+    if contains_addr_not_avail(err_str) || bt_journal.is_some_and(contains_addr_not_avail) {
+        "Local BT BNEP MAC invalid (Cannot assign requested address / EADDRNOTAVAIL 99; check unicast hci0 BD_ADDR)"
+            .to_string()
+    } else if err_str.contains("Input/output error") {
         "Input/output error (enable Bluetooth Tethering + OPi-CP2AA Internet access on phone)"
             .to_string()
     } else {
         err_str.to_string()
     }
+}
+
+pub fn format_bt_pan_last_error(err_str: &str) -> String {
+    format_bt_pan_last_error_with_journal(err_str, None)
 }
 
 pub fn extract_bluetooth_pan_journal_lines(raw: &str) -> String {
@@ -1183,9 +1238,12 @@ mod linux {
         configured_adapters: std::collections::HashSet<String>,
         hfp_conn_backoff: ConnectBackoffTracker,
         pub(super) hfp_offline_backoff: ConnectBackoffTracker,
-        nap_backoff: ConnectBackoffTracker,
+        pub(super) nap_backoff: ConnectBackoffTracker,
         last_nap_error: HashMap<String, String>,
+        last_nap_formatted_error: HashMap<String, String>,
         last_hfp_offline_error: HashMap<String, String>,
+        last_manual_pan_retry_at: Option<Instant>,
+        was_aa_streaming: bool,
         startup_ticks: u8,
         any_adapter_powered: bool,
         has_paired_devices: bool,
@@ -1205,12 +1263,12 @@ mod linux {
                 hfp_offline_backoff: ConnectBackoffTracker::with_schedule(
                     BT_HFP_OFFLINE_SCHEDULE_SECS,
                 ),
-                nap_backoff: ConnectBackoffTracker::with_limits(
-                    BT_NAP_BASE_INTERVAL,
-                    BT_NAP_MAX_BACKOFF,
-                ),
+                nap_backoff: ConnectBackoffTracker::with_schedule(BT_NAP_SCHEDULE_SECS),
                 last_nap_error: HashMap::new(),
+                last_nap_formatted_error: HashMap::new(),
                 last_hfp_offline_error: HashMap::new(),
+                last_manual_pan_retry_at: None,
+                was_aa_streaming: false,
                 startup_ticks: 0,
                 any_adapter_powered: false,
                 has_paired_devices: false,
@@ -1220,11 +1278,21 @@ mod linux {
     }
 
     impl BluezPollState {
-        pub(super) fn next_wakeup_delay(&self, now: Instant, default_poll: Duration) -> Duration {
+        pub(super) fn next_wakeup_delay(
+            &self,
+            now: Instant,
+            default_poll: Duration,
+            aa_streaming: bool,
+        ) -> Duration {
+            let nap_due = self
+                .nap_backoff
+                .next_due_after_filtered(now, |_, failures| {
+                    !aa_streaming || failures < BT_NAP_AUTO_MAX_ATTEMPTS_WHILE_STREAMING
+                });
             let min_due = [
                 self.hfp_offline_backoff.next_due_after(now),
                 self.hfp_conn_backoff.next_due_after(now),
-                self.nap_backoff.next_due_after(now),
+                nap_due,
             ]
             .into_iter()
             .flatten()
@@ -1295,20 +1363,34 @@ mod linux {
 
         let mut was_paused_no_cert = false;
         while !stop.load(Ordering::Relaxed) {
-            let force_pan_retry =
-                consume_pan_retry_request(&shared.pan_retry_requested, &mut poll_state.nap_backoff);
+            let aa_streaming = streaming.load(Ordering::Relaxed);
+            let force_pan_retry = consume_pan_retry_request(
+                &shared.pan_retry_requested,
+                &mut poll_state.nap_backoff,
+                &mut poll_state.last_manual_pan_retry_at,
+                Instant::now(),
+            );
             if force_pan_retry {
                 poll_state.last_nap_error.clear();
+                poll_state.last_nap_formatted_error.clear();
             }
+            if sync_nap_backoff_on_aa_streaming(
+                poll_state.was_aa_streaming,
+                aa_streaming,
+                &mut poll_state.nap_backoff,
+            ) {
+                tracing::info!("bt: AA streaming exited; resuming background Network1 NAP retries");
+            }
+            poll_state.was_aa_streaming = aa_streaming;
 
-            let aa_busy = streaming.load(Ordering::Relaxed)
+            let aa_busy = aa_streaming
                 || session_connected.load(Ordering::Relaxed)
                 || shared.aa_active.load(Ordering::Relaxed);
             // Block unsolicited NAP attempts only while BT AA RFCOMM Wi-Fi handover is in flight;
             // once TCP `:5288` projection streams (`VideoStarted`), allow NAP immediately even if
             // the phone keeps the RFCOMM fd open.
             let aa_handover_active = shared.aa_active.load(Ordering::Relaxed)
-                && !streaming.load(Ordering::Relaxed)
+                && !aa_streaming
                 && !session_connected.load(Ordering::Relaxed);
             let certs_ready = aa_wireless_certs_ready(&status.lock().unwrap());
             if !certs_ready {
@@ -1324,6 +1406,7 @@ mod linux {
                 certs_ready,
                 aa_busy,
                 aa_handover_active,
+                aa_streaming,
                 force_pan_retry,
                 &mut poll_state,
             )
@@ -1332,7 +1415,11 @@ mod linux {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            if shared.pan_retry_requested.load(Ordering::Acquire) {
+            if shared.pan_retry_requested.load(Ordering::Acquire)
+                && poll_state
+                    .last_manual_pan_retry_at
+                    .is_none_or(|prev| prev.elapsed() >= BT_PAN_RETRY_DEBOUNCE)
+            {
                 continue;
             }
             poll_state.startup_ticks = poll_state.startup_ticks.saturating_add(1);
@@ -1345,7 +1432,7 @@ mod linux {
             } else {
                 Duration::from_secs(5)
             };
-            let wait_for = poll_state.next_wakeup_delay(Instant::now(), default_poll);
+            let wait_for = poll_state.next_wakeup_delay(Instant::now(), default_poll, aa_streaming);
             tokio::select! {
                 _ = tokio::time::sleep(wait_for) => {}
                 _ = shared.bt_notify.notified() => {}
@@ -1493,7 +1580,33 @@ mod linux {
         let mut cmd = tokio::process::Command::new("ip");
         cmd.args(["link", "set", "dev", "br-pan", "address", &hci_mac])
             .kill_on_drop(true);
-        let _ = tokio::time::timeout(Duration::from_secs(1), cmd.output()).await;
+        match tokio::time::timeout(Duration::from_secs(1), cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => {}
+            Ok(Ok(out)) => {
+                tracing::warn!(
+                    adapter = %adapter_path,
+                    mac = %hci_mac,
+                    status = %out.status,
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "bt: failed to sync br-pan MAC to adapter address"
+                );
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    adapter = %adapter_path,
+                    mac = %hci_mac,
+                    error = %err,
+                    "bt: failed to execute ip link set dev br-pan address"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    adapter = %adapter_path,
+                    mac = %hci_mac,
+                    "bt: timed out syncing br-pan MAC to adapter address"
+                );
+            }
+        }
     }
 
     async fn configure_adapter(conn: &zbus::Connection, path: &str) {
@@ -1725,12 +1838,14 @@ mod linux {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn poll_devices_and_connect(
         conn: &zbus::Connection,
         shared: &BluezShared,
         certs_ready: bool,
         aa_busy: bool,
         aa_handover_active: bool,
+        aa_streaming: bool,
         force_pan_retry: bool,
         state: &mut BluezPollState,
     ) -> Result<()> {
@@ -1798,6 +1913,7 @@ mod linux {
                 if !prev_connected {
                     state.nap_backoff.reset_device(&path_str);
                     state.last_nap_error.remove(&path_str);
+                    state.last_nap_formatted_error.remove(&path_str);
                     state.hfp_conn_backoff.reset_device(&path_str);
                 }
             } else {
@@ -1844,6 +1960,8 @@ mod linux {
             st.bt_pan_iface = pan_iface.clone();
             if pan_iface.is_some() {
                 st.bt_pan_last_error = None;
+                state.last_nap_error.clear();
+                state.last_nap_formatted_error.clear();
             }
         }
 
@@ -1895,11 +2013,14 @@ mod linux {
             }
 
             let has_nap_service = dev.has_nap || dev.has_hfp_ag;
+            let nap_failures = state.nap_backoff.failure_count(&dev.path);
             if should_try_connected_nap(
                 pan_up,
                 dev.connected,
                 has_nap_service,
                 aa_handover_active,
+                aa_streaming,
+                nap_failures,
                 force_pan_retry,
                 conn_for,
             ) && (force_pan_retry || state.nap_backoff.should_try(&dev.path, Instant::now()))
@@ -1908,6 +2029,7 @@ mod linux {
                     Ok(iface) => {
                         state.nap_backoff.record_success(&dev.path, Instant::now());
                         state.last_nap_error.remove(&dev.path);
+                        state.last_nap_formatted_error.remove(&dev.path);
                         pan_up = true;
                         {
                             let mut st = shared.status.lock().unwrap();
@@ -1927,18 +2049,35 @@ mod linux {
                             .insert(dev.path.clone(), err_str.clone())
                             .as_deref()
                             != Some(err_str.as_str());
-                        let formatted_err = format_bt_pan_last_error(&err_str);
+                        let bt_journal = if attempt == 1 || err_changed || attempt % 6 == 0 {
+                            Some(capture_bt_pan_journal_summary().await)
+                        } else {
+                            None
+                        };
+                        let formatted_err = if let Some(journal) = bt_journal.as_deref() {
+                            let formatted =
+                                format_bt_pan_last_error_with_journal(&err_str, Some(journal));
+                            state
+                                .last_nap_formatted_error
+                                .insert(dev.path.clone(), formatted.clone());
+                            formatted
+                        } else {
+                            state
+                                .last_nap_formatted_error
+                                .get(&dev.path)
+                                .cloned()
+                                .unwrap_or_else(|| format_bt_pan_last_error(&err_str))
+                        };
                         shared.status.lock().unwrap().bt_pan_last_error =
                             Some(formatted_err.clone());
                         if attempt == 1 || err_changed {
-                            let bt_journal = capture_bt_pan_journal_summary().await;
                             tracing::warn!(
                                 device = ?dev.label,
                                 attempt,
                                 error = %formatted_err,
                                 retry_in_s = next_wait.as_secs(),
-                                bt_journal = %bt_journal,
-                                "bt: Network1 NAP failed (enable Bluetooth tethering + Allow internet access on phone)"
+                                bt_journal = %bt_journal.as_deref().unwrap_or("<skipped>"),
+                                "bt: Network1 NAP failed"
                             );
                         } else if attempt % 6 == 0 {
                             tracing::info!(
@@ -1955,6 +2094,13 @@ mod linux {
                                 error = %formatted_err,
                                 retry_in_s = next_wait.as_secs(),
                                 "bt: Network1 NAP deferred by backoff"
+                            );
+                        }
+                        if aa_streaming && attempt == BT_NAP_AUTO_MAX_ATTEMPTS_WHILE_STREAMING {
+                            tracing::info!(
+                                device = ?dev.label,
+                                attempt,
+                                "bt: pausing unsolicited Network1 NAP retries while AA streams (resumes on AA exit, reconnect, or Retry BT Net)"
                             );
                         }
                     }
@@ -2285,12 +2431,15 @@ mod tests {
             Some(Duration::from_secs(2))
         ));
 
-        // Connected NAP needs dev.connected, !pan_up, !aa_active, has_nap||has_hfp_ag, >=2s settle (unless force_retry)
+        // Connected NAP needs dev.connected, !pan_up, !aa_handover_active, has_nap||has_hfp_ag, >=2s settle (unless force_retry),
+        // and pauses unsolicited attempts at >=4 failures while AA is actively streaming.
         assert!(!should_try_connected_nap(
             false,
             false,
             true,
             false,
+            false,
+            0,
             false,
             Some(Duration::from_secs(10))
         ));
@@ -2299,6 +2448,8 @@ mod tests {
             true,
             true,
             false,
+            false,
+            0,
             true,
             Some(Duration::from_secs(10))
         ));
@@ -2307,6 +2458,8 @@ mod tests {
             true,
             false,
             false,
+            false,
+            0,
             true,
             Some(Duration::from_secs(10))
         ));
@@ -2315,6 +2468,8 @@ mod tests {
             true,
             true,
             true,
+            false,
+            0,
             true,
             Some(Duration::from_secs(10))
         ));
@@ -2323,6 +2478,8 @@ mod tests {
             true,
             true,
             false,
+            false,
+            0,
             false,
             Some(Duration::from_secs(1))
         ));
@@ -2331,6 +2488,8 @@ mod tests {
             true,
             true,
             false,
+            false,
+            0,
             true,
             Some(Duration::from_secs(1))
         ));
@@ -2339,8 +2498,51 @@ mod tests {
             true,
             true,
             false,
+            false,
+            0,
             false,
             Some(Duration::from_secs(2))
+        ));
+        // While streaming, attempts 1..=4 (failures 0..=3) are allowed; failure_count >= 4 pauses auto retries unless forced or streaming stops.
+        assert!(should_try_connected_nap(
+            false,
+            true,
+            true,
+            false,
+            true,
+            BT_NAP_AUTO_MAX_ATTEMPTS_WHILE_STREAMING - 1,
+            false,
+            Some(Duration::from_secs(10))
+        ));
+        assert!(!should_try_connected_nap(
+            false,
+            true,
+            true,
+            false,
+            true,
+            BT_NAP_AUTO_MAX_ATTEMPTS_WHILE_STREAMING,
+            false,
+            Some(Duration::from_secs(10))
+        ));
+        assert!(should_try_connected_nap(
+            false,
+            true,
+            true,
+            false,
+            true,
+            BT_NAP_AUTO_MAX_ATTEMPTS_WHILE_STREAMING,
+            true,
+            Some(Duration::from_secs(10))
+        ));
+        assert!(should_try_connected_nap(
+            false,
+            true,
+            true,
+            false,
+            false,
+            BT_NAP_AUTO_MAX_ATTEMPTS_WHILE_STREAMING,
+            false,
+            Some(Duration::from_secs(10))
         ));
 
         // Offline HFP pocket reconnect only when certs ready, !aa_busy, !hfp_active, !any_connected, !dev_connected
@@ -2487,47 +2689,90 @@ mod tests {
 
     #[test]
     fn bt_pan_nap_backoff_progression_and_reset() {
-        let mut tracker = super::ConnectBackoffTracker::with_limits(
-            super::BT_NAP_BASE_INTERVAL,
-            super::BT_NAP_MAX_BACKOFF,
-        );
+        let mut tracker = super::ConnectBackoffTracker::with_schedule(super::BT_NAP_SCHEDULE_SECS);
         let dev = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF";
         let t0 = std::time::Instant::now();
 
-        // 5s -> 10s -> 15s max backoff progression
+        // [5, 10, 15, 30]s backoff progression + steady 30s ceiling
         assert!(tracker.should_try(dev, t0));
-        assert_eq!(tracker.record_failure(dev, t0), Duration::from_secs(5));
-        assert!(!tracker.should_try(dev, t0 + Duration::from_secs(4)));
-        assert!(tracker.should_try(dev, t0 + Duration::from_secs(5)));
+        let mut cursor = t0;
+        for &expected_s in &[5u64, 10, 15, 30, 30] {
+            assert_eq!(
+                tracker.record_failure(dev, cursor),
+                Duration::from_secs(expected_s)
+            );
+            assert!(!tracker.should_try(
+                dev,
+                cursor + Duration::from_secs(expected_s.saturating_sub(1))
+            ));
+            cursor += Duration::from_secs(expected_s);
+            assert!(tracker.should_try(dev, cursor));
+        }
+        assert_eq!(tracker.failure_count(dev), 5);
 
-        let t1 = t0 + Duration::from_secs(5);
-        assert_eq!(tracker.record_failure(dev, t1), Duration::from_secs(10));
-        assert!(!tracker.should_try(dev, t1 + Duration::from_secs(9)));
-        assert!(tracker.should_try(dev, t1 + Duration::from_secs(10)));
+        // Exiting AA streaming (true -> false) resets paused (>= 4 failures) tracker immediately.
+        assert!(!super::sync_nap_backoff_on_aa_streaming(
+            true,
+            true,
+            &mut tracker
+        ));
+        assert_eq!(tracker.failure_count(dev), 5);
+        assert!(super::sync_nap_backoff_on_aa_streaming(
+            true,
+            false,
+            &mut tracker
+        ));
+        assert_eq!(tracker.failure_count(dev), 0);
 
-        assert_eq!(
-            tracker.record_failure(dev, t1 + Duration::from_secs(10)),
-            Duration::from_secs(15)
-        );
-        assert_eq!(
-            tracker.record_failure(dev, t1 + Duration::from_secs(25)),
-            Duration::from_secs(15)
-        );
-
-        // `pan_retry_requested` clears backoff immediately and resets failure count.
+        // Rebuild failures to verify 1s debounce on `consume_pan_retry_request`.
+        let t_retry = cursor + Duration::from_secs(5);
+        assert_eq!(tracker.record_failure(dev, t_retry), Duration::from_secs(5));
         let retry_flag = AtomicBool::new(false);
-        assert!(!super::consume_pan_retry_request(&retry_flag, &mut tracker));
-        assert!(!tracker.should_try(dev, t1 + Duration::from_secs(26)));
+        let mut last_manual = None;
+        assert!(!super::consume_pan_retry_request(
+            &retry_flag,
+            &mut tracker,
+            &mut last_manual,
+            t_retry,
+        ));
+        assert_eq!(tracker.failure_count(dev), 1);
 
+        // First manual tap executes immediately and clears backoff.
         retry_flag.store(true, Ordering::Release);
-        assert!(super::consume_pan_retry_request(&retry_flag, &mut tracker));
+        assert!(super::consume_pan_retry_request(
+            &retry_flag,
+            &mut tracker,
+            &mut last_manual,
+            t_retry + Duration::from_millis(100),
+        ));
         assert!(!retry_flag.load(Ordering::Acquire));
         assert_eq!(tracker.failure_count(dev), 0);
-        assert!(tracker.should_try(dev, t1 + Duration::from_secs(26)));
+        assert!(tracker.should_try(dev, t_retry + Duration::from_millis(100)));
         assert_eq!(
-            tracker.record_failure(dev, t1 + Duration::from_secs(26)),
+            tracker.record_failure(dev, t_retry + Duration::from_millis(100)),
             Duration::from_secs(5)
         );
+
+        // Duplicate tap within 1s is debounced without clearing backoff or resetting attempts.
+        retry_flag.store(true, Ordering::Release);
+        assert!(!super::consume_pan_retry_request(
+            &retry_flag,
+            &mut tracker,
+            &mut last_manual,
+            t_retry + Duration::from_millis(900),
+        ));
+        assert!(!retry_flag.load(Ordering::Acquire));
+        assert_eq!(tracker.failure_count(dev), 1);
+
+        // Once >=1s has elapsed since last accepted manual tap, retry fires and resets backoff.
+        retry_flag.store(true, Ordering::Release);
+        assert!(super::consume_pan_retry_request(
+            &retry_flag,
+            &mut tracker,
+            &mut last_manual,
+            t_retry + Duration::from_millis(1100),
+        ));
+        assert_eq!(tracker.failure_count(dev), 0);
 
         assert!(super::is_invalid_args_dbus_error(
             "org.bluez.Error.InvalidArguments: Invalid arguments in method call"
@@ -2541,6 +2786,26 @@ mod tests {
     fn bt_pan_error_formatting_journal_filter_and_hfp_fallback() {
         assert_eq!(
             super::format_bt_pan_last_error("org.bluez.Error.Failed: Input/output error"),
+            "Input/output error (enable Bluetooth Tethering + OPi-CP2AA Internet access on phone)"
+        );
+        assert_eq!(
+            super::format_bt_pan_last_error(
+                "bnep: Could not bring up bnep0: Cannot assign requested address(99)"
+            ),
+            "Local BT BNEP MAC invalid (Cannot assign requested address / EADDRNOTAVAIL 99; check unicast hci0 BD_ADDR)"
+        );
+        assert_eq!(
+            super::format_bt_pan_last_error_with_journal(
+                "org.bluez.Error.Failed: Input/output error",
+                Some("Nov 20 11:46:03 opi-cp2aa bluetoothd[365]: profiles/network/bnep.c:bnep_if_up() bnep: Could not bring up bnep0: Cannot assign requested address(99)")
+            ),
+            "Local BT BNEP MAC invalid (Cannot assign requested address / EADDRNOTAVAIL 99; check unicast hci0 BD_ADDR)"
+        );
+        assert_eq!(
+            super::format_bt_pan_last_error_with_journal(
+                "org.bluez.Error.Failed: Input/output error",
+                Some("Nov 20 11:46:03 opi-cp2aa bluetoothd[365]: profiles/network/connection.c:bnep_conn_cb() connect failed Input/output error")
+            ),
             "Input/output error (enable Bluetooth Tethering + OPi-CP2AA Internet access on phone)"
         );
         assert_eq!(
@@ -2643,15 +2908,15 @@ bluetoothd: bnep0 final 7
 
         // With no active timers, default_poll is clamped inside 250ms..=5s.
         assert_eq!(
-            state.next_wakeup_delay(t0, Duration::from_secs(5)),
+            state.next_wakeup_delay(t0, Duration::from_secs(5), false),
             Duration::from_secs(5)
         );
         assert_eq!(
-            state.next_wakeup_delay(t0, Duration::from_millis(500)),
+            state.next_wakeup_delay(t0, Duration::from_millis(500), false),
             Duration::from_millis(500)
         );
         assert_eq!(
-            state.next_wakeup_delay(t0, Duration::from_millis(100)),
+            state.next_wakeup_delay(t0, Duration::from_millis(100), false),
             Duration::from_millis(250)
         );
 
@@ -2661,12 +2926,61 @@ bluetoothd: bnep0 final 7
             Duration::from_secs(3)
         );
         assert_eq!(
-            state.next_wakeup_delay(t0, Duration::from_secs(5)),
+            state.next_wakeup_delay(t0, Duration::from_secs(5), false),
             Duration::from_secs(3)
         );
         assert_eq!(
-            state.next_wakeup_delay(t0 + Duration::from_millis(2950), Duration::from_secs(5)),
+            state.next_wakeup_delay(
+                t0 + Duration::from_millis(2950),
+                Duration::from_secs(5),
+                false
+            ),
             Duration::from_millis(250)
+        );
+
+        // Reset HFP offline timer to isolate NAP streaming cap wakeup suppression.
+        state.hfp_offline_backoff.clear();
+        let mut cursor = t0;
+        for &step_s in &[5u64, 10, 15] {
+            assert_eq!(
+                state.nap_backoff.record_failure(dev, cursor),
+                Duration::from_secs(step_s)
+            );
+            cursor += Duration::from_secs(step_s);
+        }
+        // Failure 3 (< 4) still wakes early while streaming when 2s remain before the 4th attempt.
+        assert_eq!(state.nap_backoff.failure_count(dev), 3);
+        assert_eq!(
+            state.next_wakeup_delay(
+                cursor - Duration::from_secs(2),
+                Duration::from_secs(5),
+                true
+            ),
+            Duration::from_secs(2)
+        );
+
+        // Failure 4 (>= BT_NAP_AUTO_MAX_ATTEMPTS_WHILE_STREAMING) suppresses early NAP wakeups while streaming.
+        assert_eq!(
+            state.nap_backoff.record_failure(dev, cursor),
+            Duration::from_secs(30)
+        );
+        assert_eq!(state.nap_backoff.failure_count(dev), 4);
+        assert_eq!(
+            state.next_wakeup_delay(
+                cursor + Duration::from_secs(28),
+                Duration::from_secs(5),
+                true
+            ),
+            Duration::from_secs(5)
+        );
+        // Once AA stops streaming, remaining NAP timer wakes promptly at 2s.
+        assert_eq!(
+            state.next_wakeup_delay(
+                cursor + Duration::from_secs(28),
+                Duration::from_secs(5),
+                false
+            ),
+            Duration::from_secs(2)
         );
     }
 }

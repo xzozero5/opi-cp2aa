@@ -21,6 +21,12 @@ echo;  echo "## net addrs"; ip -br addr 2>/dev/null
 echo;  echo "## ip route"; ip route show 2>/dev/null; ip -6 route show default 2>/dev/null
 echo;  echo "## resolv.conf & resolved"; ls -la /etc/resolv.conf 2>/dev/null; cat /etc/resolv.conf 2>/dev/null; resolvectl status 2>/dev/null
 echo;  echo "## bnep / bluetooth PAN"
+for f in /sys/class/addr_mgt/addr_bt /sys/class/addr_mgt/addr_wifi /sys/class/addr_mgt/addr_eth /sys/class/addr_mgt/summary; do
+    if [ -r "$f" ]; then
+        echo "-- $f --"
+        cat "$f" 2>/dev/null
+    fi
+done
 for d in /sys/class/net/br-pan /sys/class/net/bnep*; do
     [ -e "$d" ] || continue
     b=$(basename "$d")
@@ -47,7 +53,7 @@ echo; echo "## dmesg: wifi / sdio / firmware / regulatory"
 dmesg 2>/dev/null | grep -iE 'uwe5622|sprd|unisoc|wlan|wcn|cfg80211|regulatory|firmware|sdio|mmc[0-9]|nl80211' | tail -n 150
 
 echo; echo "## systemctl --failed"; systemctl --failed --no-pager 2>/dev/null
-for u in cp2aa-data cp2aa-wifi-ap hostapd@wlan0 dnsmasq-cp2aa@wlan0 cp2aa-usb-mode cp2aa-daemon systemd-networkd systemd-resolved bluetooth cp2aa-bt-init; do
+for u in cp2aa-data cp2aa-wifi-ap hostapd@wlan0 dnsmasq-cp2aa@wlan0 cp2aa-usb-mode cp2aa-daemon systemd-networkd systemd-resolved cp2aa-bt-addr-fix aw859a-bluetooth bluetooth cp2aa-bt-init; do
     echo; echo "## status: $u"; systemctl status "$u" --no-pager -l -n 25 2>/dev/null
 done
 
