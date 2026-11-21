@@ -7,7 +7,28 @@
 > - [`handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md`](./handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md) — Complete 53-boot matrix (`v0.3.2`–`v0.5.2`) & 8 hypotheses definitively refuted by hardware logs
 > - [`handoff/03-NEXT-ROOT-CAUSE-LEADS.md`](./handoff/03-NEXT-ROOT-CAUSE-LEADS.md) — Ranked next leads (ungated iAP2 `0x4E0E` `usbTransportIdentifier` matching `05ac:12a8` USB serial; isolated 5V power + `usbmon` on `bus 1`)
 
-## Active continuation: OPi-CP2AA v0.8.5 — 3-Tier Native InnerTube/HLS YouTube Playback, Instant Fullscreen, `#0F0F0F` Dark HUD & Thai Kedmanee Keyboard (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-21)
+## Active continuation: OPi-CP2AA v0.8.6 — Smooth YouTube `AvPacer` + Constrained Baseline, 108 DPI Right-Dock AA Presets (`ByeBye` Restart), Thai Preset Chips & USB0 Recovery Dwell (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-22)
+
+- **Branches:** `main` (`v0.8.6`; prior `v0.8.5` `b6ea0ab`, `v0.8.4` `6c847c1`, `v0.8.3` `1d773d8`), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).
+- **Rust Verification Gates (WSL2 Ubuntu 24.04 x86_64 toolchain matching `docker/Dockerfile.cross`: `rustc 1.85.0`, `zig 0.13.0`, `cargo-zigbuild 0.19.8`):**
+  - `cargo fmt --all -- --check`: passed (`0` diffs).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: passed (`0` warnings).
+  - **`cargo test --workspace`: `230 passed; 0 failed`** (`aa_sink` `36`, `bridge_core` `12`, `carplay_target` `121`, `cp2aa_daemon` lib `59` + bin `2`).
+- **ARM64 ELFs & `v0.8.6` ROM (`dist/`):**
+  - `dist/cp2aa-daemon` & `dist/cp2aa-daemon-v0.8.6`: `7,519,920` B, SHA-256 `9f31fa93b9dfec6a3fccafd27373c0e031d7e34bebf8dcf33437b8d4125c27da` (QEMU `cp2aa-daemon 0.8.6`).
+  - `dist/cp2aa-ctl` & `dist/cp2aa-ctl-v0.8.6`: `707,568` B, SHA-256 `aa0b88154d466e69ed7848a3b8a66eacd3bf044d30ab865267fd5729797b5cb2`.
+  - `dist/OPi-CP2AA-v0.8.6-orangepizero2.img` (raw uncompressed image kept for flashing): `3,221,225,472` B, SHA-256 `ae984f40582fefadec23d3e85157cc9f93bc5599938f2dcd29ecf3af001efe2f`.
+  - `dist/OPi-CP2AA-v0.8.6-orangepizero2.img.xz`: `514,021,656` B, SHA-256 `de69a8b56fc209bbb09436091398c92c95f8090fb259fa62b0fe5a8581aae2ca` (`xz -t` OK, `sha256sum -c` OK).
+  - `scripts/verify-rom.sh /mnt/d/Works/carplay/dist/OPi-CP2AA-v0.8.6-orangepizero2.img /mnt/d/Works/carplay 0.8.6`: **`PASS: image partitions, binaries, test profile, persistent-log startup, Wi-Fi/UAC1 modules and boot files`** (`deno 2.9.8`, `yt-dlp 2026.10.26`).
+- **`v0.8.5` Real-Car Forensics (`dist/MG3-logs/20261121-sd-v085/` — [`FORENSIC_FACTS.md`](./dist/MG3-logs/20261121-sd-v085/FORENSIC_FACTS.md)) & `v0.8.6` Fixes:**
+  - Verified across 6 physical boots: CarPlay `1024×600` in `4.23–4.46 s` (`6/6`), BT HFP reconnect `2.11–3.24 s` (`5/5`), Wireless AA `9.47–10.98 s` (`30.00 fps` peak), BT PAN `bnep0` `9.55–11.02 s` (`6/6`), `CH_INPUT` `0.723 ms` avg (`n=202`), SoC `44.1–68.0°C` (mean `55.0°C`).
+  1. **Smooth YouTube A/V Playback (`crates/carplay-target/src/audio.rs`, `crates/cp2aa-daemon/src/youtube.rs`):** Raised `AudioRing` media buffer to `1,000 ms` (`48_000` stereo frames) so `487 ms` `itag 18` bursts never truncate (`38.5%` silence dropouts fixed); removed `ffmpeg -re` stalls and forced Constrained Baseline transcoding (`-level 3.0 -bf 0 -x264-params ref=1:cabac=0:bframes=0:scenecut=0`, `420k`/`1200k`) across `itag 18` & HLS because live `avcC` inspection proved `itag 18` carries `Main 0x4D` CABAC / B-frames disguised as `avc1.42001E`; added `AvPacer` (`1.5 s` preroll/rebuffer, `3.5 s` soft / `12 s` hard high-water, `80 ms` / `3,840 B` audio pacing, `150 ms` underrun guard) + FLV `i24` CTS offset handling.
+  2. **`108 DPI` RHD Right-Side Taskbar & Live `RestartSession` (`config.rs`, `session.rs`, `runner.rs`, `hud.rs`, `web.rs`, `index.html`):** Changed default `aa_dpi` to `108` (`80..=400` validated) so Android Auto `800×480` docks the taskbar on the right (`driver_position: Some(1)`); expanded HUD/Web display presets to `(800x480@30/108dpi Right, 800x480@30/140dpi Bottom, 1280x720@30/160dpi, 1280x720@60/160dpi)` triggering live `ByeByeRequest` AA reconnect without dropping CarPlay USB0.
+  3. **Thai YouTube Preset Chips, `Restart Bridge` USB0 Fix & WSL2 mDNS Guard (`hud.rs`, `index.html`, `bringup.rs`, `airplay/mdns.rs`):** Set `YT_INITIAL_QUERY = "โหนกระแส"` and 4 wide preset chips (`โหนกระแส`, `ข่าวสด`, `การ์ตูน`, `หนัง`); removed premature `reenable_usb1_port()` + raised FlexConnect Hi-Z dwell to `2,000 ms` in `recover_lingering_host()`; guarded `IFF_LOOPBACK` in `iface_ipv4()`.
+
+---
+
+## Previous continuation: OPi-CP2AA v0.8.5 — 3-Tier Native InnerTube/HLS YouTube Playback, Instant Fullscreen, `#0F0F0F` Dark HUD & Thai Kedmanee Keyboard (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-21)
 
 - **Branches:** `main` (`v0.8.5`, pending final commit; prior `v0.8.4` `6c847c1`, `v0.8.3` `1d773d8`, `v0.8.2` `4092b79`), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).
 - **Rust & Syntax Verification Gates (`opi-cp2aa-cross:latest`, `task-2394`):**

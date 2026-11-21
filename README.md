@@ -1,12 +1,12 @@
-# OPi-CP2AA (`v0.8.5`)
+# OPi-CP2AA (`v0.8.6`)
 
 Open-source, **zero-phone-app CarPlay-in to Wired & Wireless Android Auto + Built-in YouTube bridge** (`MIT OR Apache-2.0`) for **Orange Pi Zero 2 (Allwinner H616)** and wired-CarPlay head units (CarPlay/AA pipeline hardware-proven on **2019 MG3 Desay SV `AS22`** + **OPPO Find N6**).
 
-Running on a power-cut-safe **Armbian `6.12.58` read-only rootfs** (`overlayroot=tmpfs` with BusyBox initramfs, read-only `/boot`, and `256 MiB` journaled `/data`), `OPi-CP2AA` (`v0.8.5`) pairs with your phone over standard **Classic BR/EDR Bluetooth (`Class = 0x260420` Car Audio + Networking + `HFP` + Unicast-fixed BT PAN `br-pan`/`bnep0` + Wireless AA over `5 GHz ch 149`)** with **zero companion Android app**, projects a bilingual **Thai + English `800×480` Standby HUD** featuring a **`1 + 3` YouTube Hero Bento** home screen, switches seamlessly to **Wired or Wireless Android Auto**, and runs a **board-native YouTube player** right on the car screen and phone browser (`http://192.168.50.1/`).
+Running on a power-cut-safe **Armbian `6.12.58` read-only rootfs** (`overlayroot=tmpfs` with BusyBox initramfs, read-only `/boot`, and `256 MiB` journaled `/data`), `OPi-CP2AA` (`v0.8.6`) pairs with your phone over standard **Classic BR/EDR Bluetooth (`Class = 0x260420` Car Audio + Networking + `HFP` + Unicast-fixed BT PAN `br-pan`/`bnep0` + Wireless AA over `5 GHz ch 149`)** with **zero companion Android app**, projects Android Auto at **`800×480` `108 DPI` (Right-Side Taskbar for RHD)** or preset resolutions with live session reload, serves a bilingual **Thai + English `800×480` Standby HUD** featuring a **`1 + 3` YouTube Hero Bento** home screen, and runs a **board-native YouTube player** (`AvPacer` + Constrained Baseline) right on the car screen and phone browser (`http://192.168.50.1/`).
 
 ---
 
-## Hardware & Features (`v0.8.5`)
+## Hardware & Features (`v0.8.6`)
 
 - **SBC:** Orange Pi Zero 2 (`Allwinner H616` Quad-A53, `1 GB` DDR3, `UWE5622` / `AW859A` Wi-Fi + Bluetooth)
 - **Head-Unit Side (`carplay-target`):**
@@ -19,9 +19,9 @@ Running on a power-cut-safe **Armbian `6.12.58` read-only rootfs** (`overlayroot
   - **Native Car-Icon -> Main Home (`VIDEO_FOCUS_NATIVE` <-> `VIDEO_FOCUS_PROJECTED`):** Zero invisible corner/edge gesture interception inside AA (`100%` of AA touches pass straight to Android Auto); tapping Android Auto's native **Car / Exit icon** pauses AA projection (keeping TLS alive) and lands on **OPi's Main Home screen (`HudPage::Main`)** (`1 + 3` YouTube Hero Bento + `Display`, `Health`, `Restart` utility tiles, QR, plus passive PAN nudge), where a floating translucent **`[ ◀ Android Auto ]`** pill resumes live AA on tap
 - **Built-in Board-Native YouTube Engine (`cp2aa-daemon::youtube`, Zero Companion App):**
   - Auto-triggers BT PAN with smart PAN-aware timing (`1.2 s` fast exit if no `bnep*`/carrier-up `br-pan`, up to `5.5 s` when awaiting PAN DHCP); one-shot HTTP `Date:` wall-clock sync on online transition; non-blocking incremental search publishes InnerTube `youtubei/v1/search` text in `< 0.5 s` while `144×81` JPEG thumbnails (`zune-jpeg`) fill asynchronously (`--js-runtimes deno` + `30 s` bounded `yt-dlp` fallback + IPv4 `-4`/`--force-ipv4` on IPv4-only `bnep*`/`br-pan` + bounded `ExtractedMedia` LRU cache); extracts/plays via `/data/bin/yt-dlp` + `ffmpeg` (`-rw_timeout 15000000`) + static **Deno** (`/usr/local/bin/deno`)
-  - Streams **`format_id == "18"` (`360p` Baseline `-c:v copy` zero-transcode)** on BT Tethering / `Auto` / `360p` (and `520k` PAN-capped `libx264 -preset ultrafast` for `480p`), demuxed by a pure-Rust FLV/AVCC parser feeding `VideoSource::Youtube` + `48 kHz` stereo PCM (`AudioRing` flushed on pause/stop/seek), atomic IDR handoff between the `5 s` Player Overlay and Fullscreen (`0` black flash), AA audio muting, and MG3 `MediaKey` transport controls
+  - Streams **`format_id == "18"` + HLS normalized via Constrained Baseline `libx264` (`level 3.0 -bf 0 ref=1:cabac=0`, `420k` BNEP / `1200k` Wi-Fi) without `-re`**, buffered by Rust **`AvPacer`** (`1.5 s` preroll/rebuffer, `3.5 s` soft / `12 s` hard high-water, `80 ms` audio lead) into a **`1,000 ms` `AudioRing`** and pure-Rust FLV/AVCC CTS demuxer feeding `VideoSource::Youtube` + `48 kHz` stereo PCM (`AudioRing` flushed on pause/stop/seek), atomic IDR handoff between the `5 s` Player Overlay and Fullscreen (`0` black flash), AA audio muting, and MG3 `MediaKey` transport controls
 - **Thai + English `800×480` Standby HUD & Web Remote (`http://192.168.50.1`):**
-  - Embedded `Roboto` + `NotoSansThai` (`OFL-1.1`) glyph fallback with Thai tone-mark stacking across the **`1 + 3 Asymmetric Hero Bento`** Main Home screen (`496×196` Crimson YouTube Hero Banner + `102×70` emblem + `CAR THEATRE` stage + CTA above `Display` / `Health` / `Restart` tiles), **YouTube `#0F0F0F` Dark Browse** (`2×2` rounded `184×104` cards, circular channel avatars, Thai/EN filter chips, instant **Theater `Loading`** -> fullscreen launch on card tap or `[ ▶ เต็มจอ ]`), **4-layer Thai (`Kedmanee` Normal/Shift) + English (`QWERTY` Normal/Shift) `4×12` Keyboard**, `5 s` translucent Cinema Player Overlay, **System Diagnostics** (`BT PAN`, `Retry BT Net`, `[ Update YouTube ]`, snapshot trigger), non-blocking **Display Preset** save, cached QR rendering, and 2-tap **Restart Bridge**
+  - Embedded `Roboto` + `NotoSansThai` (`OFL-1.1`) glyph fallback with Thai tone-mark stacking across the **`1 + 3 Asymmetric Hero Bento`** Main Home screen (`496×196` Crimson YouTube Hero Banner + `102×70` emblem + `CAR THEATRE` stage + CTA above `Display` / `Health` / `Restart` tiles), **YouTube `#0F0F0F` Dark Browse** (`2×2` rounded `184×104` cards, circular channel avatars, 4 wide Thai preset chips `โหนกระแส` · `ข่าวสด` · `การ์ตูน` · `หนัง`, instant **Theater `Loading`** -> fullscreen launch on card tap or `[ ▶ เต็มจอ ]`), **4-layer Thai (`Kedmanee` Normal/Shift) + English (`QWERTY` Normal/Shift) `4×12` Keyboard**, `5 s` translucent Cinema Player Overlay, **System Diagnostics** (`BT PAN`, `Retry BT Net`, `[ Update YouTube ]`, snapshot trigger), non-blocking **Display Preset** (`800×480` Right `108 DPI` / Bottom `140 DPI` / `1280×720@30/60`) with live AA `ByeBye` reload, cached QR rendering, and 2-tap **Restart Bridge**
   - Sleek Web Remote (`http://192.168.50.1/`) usable from any phone/passenger browser without installing an app: YouTube search/URL paste/playback controls, `bnep0` live status + **`Retry Bluetooth Tethering`** (`POST /api/bt/pan-retry`, showing `bt_pan_last_error`), `5G / 2.4G` Wi-Fi Band controls, optional **Wi-Fi Hotspot Client Mode** (`cp2aa-wifi-mode`), AA TLS cert status/upload, bounded wear-safe logs (`<= 16.2 MiB`), and 1-click ELF OTA upload
 
 > **Phone Setup / Upgrade Tip (`OPPO` / `ColorOS` & Prior Pairings):** On Android, enable **both** *Hotspot & Tethering -> Bluetooth tethering* **and** *Bluetooth -> `OPi-CP2AA` -> **Allow internet access*** (`Internet access` toggle) so BT PAN `bnep0` connects cleanly. If upgrading from `v0.8.0`/`v0.8.1` (stale Class) or an H616 board whose `v0.8.2`/`v0.8.3` `addr_bt` began with an odd multicast byte (`v0.8.4+` normalizes bit `[1:0]` to locally-administered unicast), **Forget / Unpair `OPi-CP2AA`** once so Android bonds to the corrected unicast `BD_ADDR`, **`Class = 0x260420` (Car + Networking)**, and **`HFP_HF` (`0x111E`)**.
@@ -38,7 +38,7 @@ make lint
 make test
 make build-daemon
 
-# Build complete v0.8.5 Armbian SD card image (3072 MiB with yt-dlp, deno, ffmpeg, wpa_supplicant)
+# Build complete v0.8.6 Armbian SD card image (3072 MiB with yt-dlp, deno, ffmpeg, wpa_supplicant)
 make build-image
 
 # Push daemon OTA over Wi-Fi AP (192.168.50.1, Wi-Fi password default: 88888888)
@@ -63,7 +63,7 @@ On Windows PowerShell (no `make` required for Rust/OTA/certs):
 
 | Branch | Release | Target Use Case |
 |---|---|---|
-| **`main`** | **`v0.8.5`** | **Zero-App `5 GHz ch 149` Wireless AA (`0x260420` Car+Net, Unicast `addr_bt` Fix, HFP Fast-Reconnect) + Dual BT PAN (`br-pan`/`bnep0`) + YouTube Dark Theater & 4-Layer Thai/EN HUD (`Deno`)** |
+| **`main`** | **`v0.8.6`** | **Zero-App `5 GHz ch 149` Wireless AA (`108 DPI` Right-Dock RHD + Live `ByeBye` Presets) + Smooth `AvPacer` Constrained-Baseline YouTube (`โหนกระแส`/`ข่าวสด`/`การ์ตูน`/`หนัง`) & Dual BT PAN** |
 | `release/v0.7` | `v0.7.0` | Companion APK (`0xC2AA` `:5290` Direct Cast + Screen Mirror Blackout) + Wireless AA |
 | `release/v0.6` | `v0.6.1` | Lean Phase 1 CarPlay <-> Wired/TCP AA + Standby HUD (`overlayroot` + `/boot ro` + `SoftUsbReset` fixed) |
 

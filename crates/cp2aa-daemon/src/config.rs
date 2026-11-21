@@ -19,7 +19,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             fps: 30,
-            aa_dpi: 140,
+            aa_dpi: 108,
             margin_px: 0,
             screen_w: 800,
             screen_h: 480,
@@ -36,6 +36,8 @@ pub enum ConfigError {
     Json(#[from] serde_json::Error),
     #[error("fps must be 30 or 60 (got {0})")]
     Fps(u32),
+    #[error("aa_dpi must be 80..=400 (got {0})")]
+    AaDpi(u32),
     #[error("wifi passphrase must be 8..=63 chars (got {0})")]
     Passphrase(usize),
 }
@@ -44,6 +46,9 @@ impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.fps != 30 && self.fps != 60 {
             return Err(ConfigError::Fps(self.fps));
+        }
+        if !(80..=400).contains(&self.aa_dpi) {
+            return Err(ConfigError::AaDpi(self.aa_dpi));
         }
         if let Some(p) = &self.wifi_passphrase {
             if !(8..=63).contains(&p.len()) {
@@ -99,7 +104,10 @@ mod tests {
     #[test]
     fn defaults_are_valid_mg3() {
         let c = Config::default();
-        assert_eq!((c.screen_w, c.screen_h, c.fps), (800, 480, 30));
+        assert_eq!(
+            (c.screen_w, c.screen_h, c.fps, c.aa_dpi),
+            (800, 480, 30, 108)
+        );
         c.validate().unwrap();
     }
 
@@ -127,7 +135,10 @@ mod tests {
         assert_eq!(c.aa_dpi, 160);
         assert_eq!(c.screen_w, 800); // untouched
         assert!(c.apply_patch(&serde_json::json!({"fps": 45})).is_err());
+        assert!(c.apply_patch(&serde_json::json!({"aa_dpi": 79})).is_err());
+        assert!(c.apply_patch(&serde_json::json!({"aa_dpi": 401})).is_err());
         assert_eq!(c.fps, 60); // rejected patch leaves config unchanged
+        assert_eq!(c.aa_dpi, 160);
     }
 
     #[test]

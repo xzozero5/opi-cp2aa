@@ -39,7 +39,7 @@ impl Default for AaConfig {
             width: 800,
             height: 480,
             fps: 30,
-            density: 140,
+            density: 108,
             margin_w: 0,
             margin_h: 0,
         }
@@ -69,6 +69,10 @@ fn scale_panel_coord(val: u32, max_val: u32, dim: u32) -> u16 {
     let clamped = u64::from(val.min(max_val));
     ((clamped * span + max_v / 2) / max_v).min(u64::from(u16::MAX)) as u16
 }
+
+/// Closed reason emitted when a live AA session tears down via `ByeByeRequest` to apply
+/// updated display resolution, FPS, or DPI settings without disconnecting USB0/CarPlay.
+pub const RESTART_SESSION_REASON: &str = "restarting AA session for display config";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AaEvent {
@@ -453,6 +457,23 @@ impl AaSession {
                 },
             )?;
         }
+        Ok(out)
+    }
+
+    /// Initiate a clean session teardown via `MSG_BYEBYE_REQUEST` on `CH_CONTROL` so the
+    /// phone disconnects cleanly and reconnects with updated `AaConfig` discovery values.
+    pub fn request_byebye(&mut self) -> Result<Vec<AaEvent>> {
+        let mut out = Vec::new();
+        if self.tls_ready && self.phase != AaPhase::Closed {
+            self.emit_proto(
+                &mut out,
+                CH_CONTROL,
+                false,
+                MSG_BYEBYE_REQUEST,
+                &ByeByeRequest { reason: 1 },
+            )?;
+        }
+        self.finish(&mut out, RESTART_SESSION_REASON.into());
         Ok(out)
     }
 
@@ -1600,5 +1621,24 @@ mod tests {
         let a4 = AudioFocusNotification::decode(m4.body()).unwrap();
         assert_eq!(a4.focus_state, AUDIO_FOCUS_STATE_LOSS);
         assert_eq!(a4.unsolicited, Some(true));
+
+        // request_byebye emits encrypted ByeByeRequest(reason=1) and closes session cleanly.
+        assert_eq!(AaConfig::default().density, 108);
+        let evs5 = s.request_byebye().unwrap();
+        assert_eq!(s.phase(), AaPhase::Closed);
+        assert!(evs5
+            .iter()
+            .any(|e| matches!(e, AaEvent::Closed(r) if r == RESTART_SESSION_REASON)));
+        let mut def5 = EncryptedDeframer::new();
+        for e in &evs5 {
+            if let AaEvent::Write(w) = e {
+                def5.push(w);
+            }
+        }
+        let m5 = def5.next_message(Some(&mut cipher)).unwrap().unwrap();
+        assert_eq!(m5.channel, CH_CONTROL);
+        assert_eq!(m5.message_id(), Some(MSG_BYEBYE_REQUEST));
+        let req5 = ByeByeRequest::decode(m5.body()).unwrap();
+        assert_eq!(req5.reason, 1);
     }
 }

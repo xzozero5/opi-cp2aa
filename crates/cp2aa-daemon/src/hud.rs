@@ -38,7 +38,7 @@ const IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(1000);
 const ACTIVE_UI_WINDOW: Duration = Duration::from_millis(1500);
 const PERIODIC_IDR_INTERVAL: Duration = Duration::from_secs(5);
 const YT_PAGE_SIZE: usize = 4;
-const YT_INITIAL_QUERY: &str = "เพลงฮิต ไทย";
+const YT_INITIAL_QUERY: &str = "โหนกระแส";
 
 // YouTube Dark Theme (#0F0F0F) palette
 const YT_BG: [u8; 3] = [15, 15, 15];
@@ -50,8 +50,12 @@ const YT_TEXT_PRIMARY: [u8; 3] = [241, 241, 241];
 const YT_TEXT_SECONDARY: [u8; 3] = [170, 170, 170];
 const YT_RED: [u8; 3] = [255, 0, 0];
 const YT_RED_PRESSED: [u8; 3] = [204, 0, 0];
-pub const DISPLAY_PRESETS: [(u32, u32, u32); 3] =
-    [(800, 480, 30), (1280, 720, 30), (1280, 720, 60)];
+pub const DISPLAY_PRESETS: [(u32, u32, u32, u32); 4] = [
+    (800, 480, 30, 108),
+    (800, 480, 30, 140),
+    (1280, 720, 30, 160),
+    (1280, 720, 60, 160),
+];
 
 static ROBOTO_REGULAR: &[u8] = include_bytes!("../assets/Roboto-Regular.ttf");
 static ROBOTO_BOLD: &[u8] = include_bytes!("../assets/Roboto-Bold.ttf");
@@ -276,42 +280,35 @@ const RECT_YT_RETRY_NET: Rect = Rect {
     w: 240,
     h: 44,
 };
-const YT_CHIPS: [(&str, &str); 5] = [
-    ("ทั้งหมด", "เพลงฮิต ไทย"),
-    ("เพลงไทย", "เพลงไทยฮิต"),
-    ("ข่าวสด", "ข่าวสด วันนี้"),
-    ("การ์ตูน", "การ์ตูน ไทย"),
-    ("Lofi", "lofi chill beats"),
+const YT_CHIPS: [(&str, &str); 4] = [
+    ("โหนกระแส", "โหนกระแส"),
+    ("ข่าวสด", "ข่าวสด"),
+    ("การ์ตูน", "การ์ตูน"),
+    ("หนัง", "หนัง"),
 ];
-const RECT_YT_CHIPS: [Rect; 5] = [
+const RECT_YT_CHIPS: [Rect; 4] = [
     Rect {
         x: 18,
         y: 58,
-        w: 145,
+        w: 182,
         h: 34,
     },
     Rect {
-        x: 173,
+        x: 212,
         y: 58,
-        w: 145,
+        w: 182,
         h: 34,
     },
     Rect {
-        x: 328,
+        x: 406,
         y: 58,
-        w: 145,
+        w: 182,
         h: 34,
     },
     Rect {
-        x: 483,
+        x: 600,
         y: 58,
-        w: 145,
-        h: 34,
-    },
-    Rect {
-        x: 638,
-        y: 58,
-        w: 144,
+        w: 182,
         h: 34,
     },
 ];
@@ -581,7 +578,7 @@ impl Default for HudSnapshot {
             load_avg_1m: None,
             screen_w: 800,
             screen_h: 480,
-            aa_dpi: 140,
+            aa_dpi: 108,
             fps: 30,
             ring_depth: 0,
             ring_dropped: 0,
@@ -1147,10 +1144,10 @@ pub fn read_loadavg_1m() -> Option<f32> {
     raw.split_whitespace().next()?.parse::<f32>().ok()
 }
 
-pub fn cycle_display_preset(w: u32, h: u32, fps: u32) -> (u32, u32, u32) {
+pub fn cycle_display_preset(w: u32, h: u32, fps: u32, dpi: u32) -> (u32, u32, u32, u32) {
     let idx = DISPLAY_PRESETS
         .iter()
-        .position(|&(pw, ph, pf)| pw == w && ph == h && pf == fps)
+        .position(|&(pw, ph, pf, pd)| pw == w && ph == h && pf == fps && pd == dpi)
         .map(|i| (i + 1) % DISPLAY_PRESETS.len())
         .unwrap_or(0);
     DISPLAY_PRESETS[idx]
@@ -1758,14 +1755,17 @@ fn draw_main_cards(
         pal.text_primary,
         &format!("{}x{}", snap.screen_w, snap.screen_h),
     );
-    canvas.draw_text(
-        regular,
-        12.5,
-        298,
-        366,
-        pal.text_muted,
-        &format!("{} fps · {} dpi", snap.fps, snap.aa_dpi),
-    );
+    let aa_sub = if snap.screen_w < 1024 {
+        let dock = if snap.aa_dpi <= 120 {
+            "Right"
+        } else {
+            "Bottom"
+        };
+        format!("{}fps·{}dpi {dock}", snap.fps, snap.aa_dpi)
+    } else {
+        format!("{} fps · {} dpi", snap.fps, snap.aa_dpi)
+    };
+    canvas.draw_text(regular, 11.5, 298, 366, pal.text_muted, &aa_sub);
     draw_pill_tag(canvas, bold, 298, 392, pal.pill_bg, pal.ok, "TAP PRESET");
 
     // 3. Compact Bottom Row Tile 2: System Health -> Diagnostics (x=454..610, y=272..430)
@@ -4344,16 +4344,19 @@ impl HudHandle {
                 }
             }
             HudAction::CycleDisplayPreset => {
-                let (nw, nh, nfps, cfg_snapshot, cfg_path) = {
+                let (nw, nh, nfps, ndpi, cfg_snapshot, cfg_path) = {
                     let mut cfg = deps.config.blocking_lock();
-                    let next = cycle_display_preset(cfg.screen_w, cfg.screen_h, cfg.fps);
+                    let next =
+                        cycle_display_preset(cfg.screen_w, cfg.screen_h, cfg.fps, cfg.aa_dpi);
                     cfg.screen_w = next.0;
                     cfg.screen_h = next.1;
                     cfg.fps = next.2;
+                    cfg.aa_dpi = next.3;
                     (
                         next.0,
                         next.1,
                         next.2,
+                        next.3,
                         cfg.clone(),
                         deps.config_path.clone(),
                     )
@@ -4374,14 +4377,30 @@ impl HudHandle {
                     aac.width = nw;
                     aac.height = nh;
                     aac.fps = nfps;
+                    aac.density = ndpi;
+                }
+                let mut reconnecting = false;
+                if let Some(ref aa) = deps.aa {
+                    if aa.is_session_connected() {
+                        aa.send_input(AaInputCmd::RestartSession);
+                        reconnecting = true;
+                    }
                 }
                 tracing::info!(
                     width = nw,
                     height = nh,
                     fps = nfps,
+                    aa_dpi = ndpi,
+                    reconnecting,
                     "hud: cycled AA display preset"
                 );
-                self.set_feedback(format!("Display: {nw}x{nh} @ {nfps}fps"));
+                if reconnecting {
+                    self.set_feedback(format!(
+                        "Display: {nw}x{nh} @ {nfps}fps ({ndpi}dpi) — reconnecting AA"
+                    ));
+                } else {
+                    self.set_feedback(format!("Display: {nw}x{nh} @ {nfps}fps ({ndpi}dpi)"));
+                }
             }
             HudAction::SaveSnapshot => {
                 let logs = deps.logs.clone();
@@ -5060,7 +5079,7 @@ fn collect_snapshot(deps: &HudActionDeps, hostapd_path: &Path) -> HudSnapshot {
     let (ssid, password) = read_hostapd_wifi(hostapd_path);
     let zones = read_thermal_zones();
     let max_temp = zones.into_iter().map(|(_, c)| c).reduce(f32::max);
-    let dpi = deps.aa_cfg.lock().map(|c| c.density).unwrap_or(140);
+    let dpi = deps.aa_cfg.lock().map(|c| c.density).unwrap_or(108);
     let (sw, sh) = deps
         .aa_cfg
         .lock()
@@ -5244,9 +5263,19 @@ mod tests {
         let _ = ui.on_touch(true, 362, 350, 800, 480, t0 + Duration::from_secs(19));
         let (_, act) = ui.on_touch(false, 362, 350, 800, 480, t0 + Duration::from_secs(19));
         assert_eq!(act, Some(HudAction::CycleDisplayPreset));
-        assert_eq!(cycle_display_preset(800, 480, 30), (1280, 720, 30));
-        assert_eq!(cycle_display_preset(1280, 720, 30), (1280, 720, 60));
-        assert_eq!(cycle_display_preset(1280, 720, 60), (800, 480, 30));
+        assert_eq!(cycle_display_preset(800, 480, 30, 108), (800, 480, 30, 140));
+        assert_eq!(
+            cycle_display_preset(800, 480, 30, 140),
+            (1280, 720, 30, 160)
+        );
+        assert_eq!(
+            cycle_display_preset(1280, 720, 30, 160),
+            (1280, 720, 60, 160)
+        );
+        assert_eq!(
+            cycle_display_preset(1280, 720, 60, 160),
+            (800, 480, 30, 108)
+        );
     }
 
     #[test]
@@ -5579,10 +5608,10 @@ mod tests {
         assert_eq!(ui.page, HudPage::Youtube);
         assert_eq!(ui.youtube_view, YoutubeView::Browse);
 
-        // Tap chip 1 ("เพลงไทย" at x=245, y=75) -> YoutubeSearch("เพลงไทยฮิต")
-        let _ = ui.on_touch(true, 245, 75, 800, 480, t0 + Duration::from_millis(100));
-        let (_, act) = ui.on_touch(false, 245, 75, 800, 480, t0 + Duration::from_millis(120));
-        assert_eq!(act, Some(HudAction::YoutubeSearch("เพลงไทยฮิต".into())));
+        // Tap chip 1 ("ข่าวสด" at x=303, y=75) -> YoutubeSearch("ข่าวสด")
+        let _ = ui.on_touch(true, 303, 75, 800, 480, t0 + Duration::from_millis(100));
+        let (_, act) = ui.on_touch(false, 303, 75, 800, 480, t0 + Duration::from_millis(120));
+        assert_eq!(act, Some(HudAction::YoutubeSearch("ข่าวสด".into())));
 
         // Tap Search Bar (340, 30) -> switches to Keyboard (defaults to Thai)
         let _ = ui.on_touch(true, 340, 30, 800, 480, t0 + Duration::from_millis(150));

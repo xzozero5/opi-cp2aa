@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>OPi-CP2AA v0.8.5</title>
+<title>OPi-CP2AA v0.8.6</title>
 <style>
   :root {
     color-scheme: dark;
@@ -60,7 +60,7 @@
 <body>
 <header>
   <h1>OPi-CP2AA</h1>
-  <span class="pill" id="ver">v0.8.5</span>
+  <span class="pill" id="ver">v0.8.6</span>
   <span class="pill" id="conn">connecting…</span>
   <span class="pill" id="phase">—</span>
   <span class="pill" id="aapill">aa: —</span>
@@ -87,7 +87,12 @@
     <div class="row">
       <label>Resolution <select id="res" onchange="patchRes(this.value)"><option value="800x480">800x480 (MG3)</option><option value="1280x720">1280x720</option></select></label>
       <label>FPS <select id="fps" onchange="patch({fps:+this.value})"><option>30</option><option>60</option></select></label>
-      <label>AA DPI <input id="dpi" type="number" style="width:70px" onchange="patch({aa_dpi:+this.value})"></label>
+      <label>AA DPI <input id="dpi" type="number" min="80" max="400" style="width:70px" onchange="patch({aa_dpi:+this.value})"></label>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button class="acc" onclick="applyDisplayPreset(800,480,30,108)">800x480 Right bar (108 DPI)</button>
+      <button onclick="applyDisplayPreset(800,480,30,140)">800x480 Bottom bar (140 DPI)</button>
+      <button onclick="applyDisplayPreset(1280,720,30,160)">1280x720 HD (160 DPI)</button>
     </div>
     <div class="row" style="margin-top:10px">
       <input id="aaaddr" placeholder="192.168.50.x:5277 (optional)" style="flex:1;min-width:180px">
@@ -140,9 +145,10 @@
       <input id="yt_input" placeholder="Search YouTube (Thai/English) or paste URL…" style="flex:1;min-width:220px" onkeydown="if(event.key==='Enter')ytSubmit()">
       <button class="acc" onclick="ytSearch()">Search</button>
       <button class="go" onclick="ytPlayUrl()">Play URL</button>
-      <button onclick="ytQuick('Trending Thailand')">Trending TH</button>
-      <button onclick="ytQuick('เพลงไทย')">เพลงไทย</button>
-      <button onclick="ytQuick('ข่าววันนี้')">ข่าววันนี้</button>
+      <button onclick="ytQuick('โหนกระแส')">โหนกระแส</button>
+      <button onclick="ytQuick('ข่าวสด')">ข่าวสด</button>
+      <button onclick="ytQuick('การ์ตูน')">การ์ตูน</button>
+      <button onclick="ytQuick('หนัง')">หนัง</button>
     </div>
     <div class="row" style="margin-top:8px">
       <button onclick="ytCmd({cmd:'seek_rel',delta_ms:-15000})">-15s</button>
@@ -153,7 +159,7 @@
       <button class="warn" onclick="ytCmd({cmd:'stop'})">Stop</button>
       <label>Quality
         <select id="yt_quality" onchange="ytCmd({cmd:'set_quality',quality:this.value})">
-          <option value="auto">Auto (Zero-Copy 360p on PAN)</option>
+          <option value="auto">Auto (360p Baseline on PAN)</option>
           <option value="360p">360p Smooth</option>
           <option value="480p">480p Sharp</option>
         </select>
@@ -202,7 +208,7 @@
             <label><input id="cp_mic" type="checkbox"> Car Mic</label>
             <label><input id="cp_direct" type="checkbox"> Direct Dial</label>
           </div>
-          <div id="cp_profile_note" class="t mono" style="margin-top:10px;font-size:12px">v0.8.5 Auto-Step (schema 56, 4 profiles): P0 carlinkitFull (single-reset + NTB 12288/15224 + defer NCM post-auth + minimal quirks) · P1 singleReset+fastNcm · P2 stdReset+ncmDefer · P3 ntbIphoneOnly-control</div>
+          <div id="cp_profile_note" class="t mono" style="margin-top:10px;font-size:12px">v0.8.6 Auto-Step (schema 56, 4 profiles): P0 carlinkitFull (single-reset + NTB 12288/15224 + defer NCM post-auth + minimal quirks) · P1 singleReset+fastNcm · P2 stdReset+ncmDefer · P3 ntbIphoneOnly-control</div>
           <div class="row" style="margin-top:10px">
             <label>Invite wait ms <input id="cp_wait" type="number" style="width:72px"></label>
             <label>Power mA <input id="cp_pwr" type="number" style="width:72px"></label>
@@ -296,7 +302,7 @@ function renderYoutube(y){
 async function refresh(){
   try{
     const t = await (await fetch('/api/status')).json();
-    $('#ver').textContent = 'v' + (t.version || '0.8.5');
+    $('#ver').textContent = 'v' + (t.version || '0.8.6');
     $('#phase').textContent = t.phase;
     $('#mode').textContent = t.usb_mode;
     const aa = t.aa || {};
@@ -368,7 +374,7 @@ async function loadAutoStep(){
     const a = await (await fetch('/api/carplay/autostep')).json();
     const state = a.locked ? 'LOCKED' : (a.in_flight ? 'in-flight' : 'idle');
     const list = (a.profiles || []).map(p => `P${p.index} ${p.name}`).join(' · ');
-    $('#cp_profile_note').textContent = `v${a.version || '0.8.5'} schema=${a.schema} · active P${a.profile} (${a.profile_name}) [${state}]` + (list ? ` · ${list}` : '');
+    $('#cp_profile_note').textContent = `v${a.version || '0.8.6'} schema=${a.schema} · active P${a.profile} (${a.profile_name}) [${state}]` + (list ? ` · ${list}` : '');
   }catch(e){}
 }
 async function saveCpCfg(restart, resetAuto){
@@ -410,8 +416,14 @@ async function toggleAuxLog(url){
   try { el.textContent = await (await fetch(url)).text(); el.scrollTop = el.scrollHeight; } catch(e){ el.textContent = String(e); }
 }
 async function patch(obj){ const r = await fetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(obj)});
-  msg(r.ok?'saved':('config error: '+await r.text())); }
+  msg(r.ok?'saved (reconnecting AA if active)':('config error: '+await r.text())); }
 function patchRes(v){ const [w,h]=v.split('x').map(Number); patch({screen_w:w,screen_h:h}); }
+function applyDisplayPreset(w,h,fps,dpi){
+  $('#res').value = (w>=1280)?'1280x720':'800x480';
+  $('#fps').value = String(fps);
+  $('#dpi').value = String(dpi);
+  patch({screen_w:w,screen_h:h,fps:fps,aa_dpi:dpi});
+}
 async function uploadAaCert(){
   const c=$('#aacrt').files[0], k=$('#aakey').files[0];
   if(!c||!k){msg('pick both headunit.crt and headunit.key');return;}

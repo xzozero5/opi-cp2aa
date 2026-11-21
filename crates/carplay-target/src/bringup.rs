@@ -453,9 +453,10 @@ impl BringUp {
         let _ = g.unbind();
         drop(ep0);
         let _ = g.remove();
-        role::reenable_usb1_port();
 
-        if !sleep_cancellable(Duration::from_millis(1500), stop) {
+        // Hold USB1 VBUS Hi-Z without re-enabling the host port early so the MG3
+        // FlexConnect hub (`0424:4501`) drops cleanly before the next host attach.
+        if !sleep_cancellable(Duration::from_millis(2000), stop) {
             return Err(BringUpError::Cancelled);
         }
         Ok(())

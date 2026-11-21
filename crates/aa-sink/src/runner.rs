@@ -66,6 +66,7 @@ pub enum AaInputCmd {
     PauseMediaAudio,
     SetYoutubeAudioActive(bool),
     ConnectTcp(SocketAddr),
+    RestartSession,
 }
 
 #[derive(Clone, Default)]
@@ -598,8 +599,14 @@ fn run_tcp_session(
         input_rx,
         |wire| stream.write_all(wire).map_err(anyhow::Error::from),
     );
+    let _ = stream.flush();
+    std::thread::sleep(Duration::from_millis(40));
     let _ = stream.shutdown(std::net::Shutdown::Both);
     reader_stop.store(true, Ordering::Relaxed);
+    #[cfg(target_os = "linux")]
+    if let Some(notify) = bt_notify {
+        notify.notify_one();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -774,7 +781,13 @@ fn drive_session(
                     audio_ring.set_mic_requested(open);
                 }
                 AaEvent::Closed(reason) => {
-                    status.lock().unwrap().last_error = Some(reason);
+                    if reason == crate::session::RESTART_SESSION_REASON {
+                        tracing::info!(
+                            "aa: closing session cleanly to reload updated display config"
+                        );
+                    } else {
+                        status.lock().unwrap().last_error = Some(reason);
+                    }
                     return Ok(false);
                 }
             }
@@ -927,6 +940,7 @@ fn dispatch_stamped_input(
         AaInputCmd::RequestKeyframe => session.request_keyframe(),
         AaInputCmd::SetVideoFocus { projected } => session.set_video_focus(projected),
         AaInputCmd::PauseMediaAudio => session.release_media_audio_focus(),
+        AaInputCmd::RestartSession => session.request_byebye(),
         AaInputCmd::SetYoutubeAudioActive(_) | AaInputCmd::ConnectTcp(_) => Ok(Vec::new()),
     }
 }
@@ -1417,5 +1431,110 @@ mod tests {
         assert_eq!(get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL), 2);
         assert_eq!(get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPCNT), 3);
         assert!(get_opt(libc::SOL_SOCKET, libc::SO_RCVBUF) > 0);
+    }
+
+    #[test]
+    fn restart_session_input_emits_byebye_and_closes_cleanly() {
+        use crate::frame::{encode_message, EncryptedDeframer, RecordCipher};
+        use crate::proto::{
+            ByeByeRequest, ServiceDiscoveryRequest, MSG_BYEBYE_REQUEST, MSG_ENCAPSULATED_SSL,
+            MSG_SERVICE_DISCOVERY_REQUEST, MSG_VERSION_RESPONSE,
+        };
+        use crate::tls::TlsEngine;
+        use prost::Message as _;
+
+        struct DummyTls {
+            done: bool,
+        }
+        impl RecordCipher for DummyTls {
+            fn encrypt_record(&mut self, p: &[u8]) -> anyhow::Result<Vec<u8>> {
+                Ok(p.to_vec())
+            }
+            fn decrypt_record(&mut self, c: &[u8]) -> anyhow::Result<Vec<u8>> {
+                Ok(c.to_vec())
+            }
+        }
+        impl TlsEngine for DummyTls {
+            fn client_hello(&mut self) -> anyhow::Result<Vec<u8>> {
+                Ok(b"CHLO".to_vec())
+            }
+            fn feed_handshake(&mut self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+                self.done = true;
+                Ok(b"FIN".to_vec())
+            }
+            fn is_handshaking(&self) -> bool {
+                !self.done
+            }
+        }
+        fn pkt(id: u16, enc: bool, body: &[u8]) -> Vec<u8> {
+            let mut p = id.to_be_bytes().to_vec();
+            p.extend_from_slice(body);
+            let mut c = DummyTls { done: true };
+            encode_message(0, false, enc, &p, enc.then_some(&mut c)).unwrap()
+        }
+
+        let mut session = AaSession::new(AaConfig::default(), Box::new(DummyTls { done: false }));
+        let _ = session.start().unwrap();
+        let _ = session
+            .on_bytes(&pkt(MSG_VERSION_RESPONSE, false, &[0, 1, 0, 7, 0, 0]))
+            .unwrap();
+        let _ = session
+            .on_bytes(&pkt(MSG_ENCAPSULATED_SSL, false, b"SHLO"))
+            .unwrap();
+        let _ = session
+            .on_bytes(&pkt(
+                MSG_SERVICE_DISCOVERY_REQUEST,
+                true,
+                &ServiceDiscoveryRequest::default().encode_to_vec(),
+            ))
+            .unwrap();
+
+        let (wake_tx, _) = mpsc::sync_channel::<ConnMsg>(4);
+        let (input_tx, input_rx) = mpsc::channel::<StampedInput>();
+        let (dial_tx, _) = mpsc::channel();
+        let h = AaBridgeHandle {
+            status: Arc::new(Mutex::new(AaStatus::default())),
+            streaming: Arc::new(AtomicBool::new(false)),
+            session_connected: Arc::new(AtomicBool::new(true)),
+            exited_to_native: Arc::new(AtomicBool::new(false)),
+            youtube_audio_active: Arc::new(AtomicBool::new(false)),
+            active_tx: Arc::new(Mutex::new(Some(ActiveSessionTx { wake_tx, input_tx }))),
+            dial_tx,
+            dial_wake: AaCoordinatorWake::default(),
+            pan_retry_requested: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            bt_notify: Arc::new(tokio::sync::Notify::new()),
+            cert_dir: PathBuf::from("/nonexistent"),
+        };
+        h.send_input(AaInputCmd::RestartSession);
+
+        let mut deframer = EncryptedDeframer::new();
+        let mut cipher = DummyTls { done: true };
+        let mut closed_reason = None;
+        let mut apply_capture = |evs: Vec<AaEvent>| -> anyhow::Result<bool> {
+            for ev in evs {
+                match ev {
+                    AaEvent::Write(wire) => deframer.push(&wire),
+                    AaEvent::Closed(reason) => {
+                        closed_reason = Some(reason);
+                        return Ok(false);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(true)
+        };
+        assert!(!drain_pending_inputs(
+            &mut session,
+            &input_rx,
+            &mut apply_capture
+        ));
+        assert_eq!(
+            closed_reason.as_deref(),
+            Some(crate::session::RESTART_SESSION_REASON)
+        );
+        let msg = deframer.next_message(Some(&mut cipher)).unwrap().unwrap();
+        assert_eq!(msg.message_id(), Some(MSG_BYEBYE_REQUEST));
+        assert_eq!(ByeByeRequest::decode(msg.body()).unwrap().reason, 1);
     }
 }

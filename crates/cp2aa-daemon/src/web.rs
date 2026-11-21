@@ -98,12 +98,17 @@ async fn get_config(State(s): State<AppState>) -> Json<Config> {
 
 async fn post_config(State(s): State<AppState>, Json(patch): Json<serde_json::Value>) -> Response {
     let mut cfg = s.config.lock().await;
-    let mut next = cfg.clone();
+    let prev = cfg.clone();
+    let mut next = prev.clone();
     match next
         .apply_patch(&patch)
         .and_then(|_| next.save(&s.config_path))
     {
         Ok(()) => {
+            let aa_display_changed = prev.screen_w != next.screen_w
+                || prev.screen_h != next.screen_h
+                || prev.fps != next.fps
+                || prev.aa_dpi != next.aa_dpi;
             *cfg = next.clone();
             s.shared.set_fps(next.fps);
             {
@@ -113,6 +118,20 @@ async fn post_config(State(s): State<AppState>, Json(patch): Json<serde_json::Va
                 ac.fps = next.fps;
                 ac.density = next.aa_dpi;
                 ac.margin_h = next.margin_px;
+            }
+            if aa_display_changed {
+                if let Some(ref aa) = s.aa {
+                    if aa.is_session_connected() {
+                        aa.send_input(aa_sink::AaInputCmd::RestartSession);
+                        tracing::info!(
+                            width = next.screen_w,
+                            height = next.screen_h,
+                            fps = next.fps,
+                            aa_dpi = next.aa_dpi,
+                            "aa: restarting session to apply updated display config"
+                        );
+                    }
+                }
             }
             tracing::info!("config updated via web ui");
             Json(next).into_response()
@@ -711,9 +730,9 @@ mod tests {
 
     #[test]
     fn index_html_is_embedded() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.5");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.6");
         assert!(INDEX_HTML.contains("OPi-CP2AA"));
-        assert!(INDEX_HTML.contains("v0.8.5"));
+        assert!(INDEX_HTML.contains("v0.8.6"));
         assert!(INDEX_HTML.contains("Auto-Step 4 Profiles"));
         assert!(INDEX_HTML.contains("/api/logs/ws"));
         assert!(INDEX_HTML.contains("/api/aa/cert"));

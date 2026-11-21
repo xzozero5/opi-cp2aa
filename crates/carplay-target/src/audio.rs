@@ -11,8 +11,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Cap per playback queue at 250 ms of 48 kHz stereo (`12_000` frames = `24_000` `i16` samples).
-const MAX_SAMPLES_48K_STEREO: usize = 12_000 * 2;
+/// Cap per playback queue at 1,000 ms of 48 kHz stereo (`48_000` frames = `96_000` `i16` samples).
+/// Sized above ~500 ms YouTube `itag 18` interleaved audio bursts so bursty media never truncates.
+const MAX_SAMPLES_48K_STEREO: usize = 48_000 * 2;
 /// Cap mic queue at 250 ms of 16 kHz mono (`4_000` `i16` samples = 8 KiB).
 const MAX_MIC_SAMPLES_16K: usize = 4_000;
 
@@ -447,5 +448,30 @@ mod tests {
         let out_res = ring.pull_mic_16k_mono_s16le(500).unwrap();
         assert_eq!(out_res.len(), 200 * 2);
         assert_eq!(i16::from_le_bytes([out_res[20], out_res[21]]), 1500);
+    }
+
+    #[test]
+    fn retains_500ms_media_burst_without_truncation() {
+        let ring = AudioRing::new();
+        // 500 ms at 48 kHz stereo = 24,000 frames (exceeds the old 250 ms cap that dropped YouTube itag 18 bursts).
+        let frames = 24_000usize;
+        let mut burst = Vec::with_capacity(frames * 4);
+        for i in 0..frames {
+            let sample = ((i % 200) as i16).wrapping_mul(100);
+            burst.extend_from_slice(&sample.to_le_bytes());
+            burst.extend_from_slice(&(-sample).to_le_bytes());
+        }
+        ring.push_media_48k_stereo_s16le(&burst);
+        assert_eq!(ring.stats().media_frames_buffered, frames);
+
+        let mut out = Vec::new();
+        for chunk in 0..25 {
+            assert!(
+                ring.pull_s16be(960, 48_000, &mut out),
+                "chunk {chunk} truncated before 500 ms drained"
+            );
+            assert_eq!(out.len(), 960 * 4);
+        }
+        assert_eq!(ring.stats().media_frames_buffered, 0);
     }
 }

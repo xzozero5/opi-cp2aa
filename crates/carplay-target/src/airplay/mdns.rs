@@ -721,7 +721,9 @@ pub fn iface_ipv4(iface: &str) -> Option<Ipv4Addr> {
         if ifa.ifa_name.is_null() || ifa.ifa_addr.is_null() {
             continue;
         }
-        if (ifa.ifa_flags & (libc::IFF_UP as u32)) == 0 {
+        if (ifa.ifa_flags & (libc::IFF_UP as u32)) == 0
+            || (ifa.ifa_flags & (libc::IFF_LOOPBACK as u32)) != 0
+        {
             continue;
         }
         // SAFETY: `ifa.ifa_name` is a non-null NUL-terminated C string from `getifaddrs`.
