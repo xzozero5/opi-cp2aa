@@ -19,7 +19,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             fps: 30,
-            aa_dpi: 108,
+            aa_dpi: 140,
             margin_px: 0,
             screen_w: 800,
             screen_h: 480,
@@ -106,7 +106,7 @@ mod tests {
         let c = Config::default();
         assert_eq!(
             (c.screen_w, c.screen_h, c.fps, c.aa_dpi),
-            (800, 480, 30, 108)
+            (800, 480, 30, 140)
         );
         c.validate().unwrap();
     }

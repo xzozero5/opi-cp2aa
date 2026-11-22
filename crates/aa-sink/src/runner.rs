@@ -247,6 +247,7 @@ pub fn spawn_aa_bridge(
     let (tcp_conn_tx, tcp_conn_rx) = mpsc::sync_channel::<(TcpStream, String)>(2);
     let coord_wake = AaCoordinatorWake::default();
     let pan_retry_requested = Arc::new(AtomicBool::new(false));
+    let aa_rfcomm_reset_requested = Arc::new(AtomicBool::new(false));
     #[cfg(target_os = "linux")]
     let bt_notify = Arc::new(tokio::sync::Notify::new());
 
@@ -255,6 +256,7 @@ pub fn spawn_aa_bridge(
         streaming.clone(),
         session_connected.clone(),
         pan_retry_requested.clone(),
+        aa_rfcomm_reset_requested.clone(),
         #[cfg(target_os = "linux")]
         bt_notify.clone(),
         stop.clone(),
@@ -373,6 +375,7 @@ pub fn spawn_aa_bridge(
                                     &exited_to_native,
                                     &youtube_audio_active,
                                     &active_tx,
+                                    &aa_rfcomm_reset_requested,
                                     #[cfg(target_os = "linux")]
                                     Some(&loop_bt_notify),
                                     &stop,
@@ -402,6 +405,7 @@ pub fn spawn_aa_bridge(
                             &exited_to_native,
                             &youtube_audio_active,
                             &active_tx,
+                            &aa_rfcomm_reset_requested,
                             #[cfg(target_os = "linux")]
                             Some(&loop_bt_notify),
                             &stop,
@@ -542,6 +546,7 @@ fn run_tcp_session(
     exited_to_native: &Arc<AtomicBool>,
     youtube_audio_active: &Arc<AtomicBool>,
     active_tx: &Arc<Mutex<Option<ActiveSessionTx>>>,
+    aa_rfcomm_reset_requested: &Arc<AtomicBool>,
     #[cfg(target_os = "linux")] bt_notify: Option<&Arc<tokio::sync::Notify>>,
     stop: &Arc<AtomicBool>,
 ) {
@@ -578,7 +583,7 @@ fn run_tcp_session(
             }
         });
 
-    drive_session(
+    let restart_requested = drive_session(
         label,
         identity,
         cfg,
@@ -600,9 +605,12 @@ fn run_tcp_session(
         |wire| stream.write_all(wire).map_err(anyhow::Error::from),
     );
     let _ = stream.flush();
-    std::thread::sleep(Duration::from_millis(40));
+    std::thread::sleep(Duration::from_millis(80));
     let _ = stream.shutdown(std::net::Shutdown::Both);
     reader_stop.store(true, Ordering::Relaxed);
+    if restart_requested {
+        aa_rfcomm_reset_requested.store(true, Ordering::Release);
+    }
     #[cfg(target_os = "linux")]
     if let Some(notify) = bt_notify {
         notify.notify_one();
@@ -629,7 +637,7 @@ fn drive_session(
     input_tx: mpsc::Sender<StampedInput>,
     input_rx: mpsc::Receiver<StampedInput>,
     mut write_fn: impl FnMut(&[u8]) -> anyhow::Result<()>,
-) {
+) -> bool {
     if !youtube_audio_active.load(Ordering::Relaxed) {
         audio_ring.clear();
     }
@@ -637,11 +645,12 @@ fn drive_session(
         Ok(t) => t,
         Err(e) => {
             status.lock().unwrap().last_error = Some(format!("TLS init: {e}"));
-            return;
+            return false;
         }
     };
     let mut session = AaSession::new(cfg, Box::new(tls));
     let mut converter = AaVideoConverter::default();
+    let mut restart_requested = false;
     session_connected.store(false, Ordering::Relaxed);
     exited_to_native.store(false, Ordering::Relaxed);
     {
@@ -782,6 +791,7 @@ fn drive_session(
                 }
                 AaEvent::Closed(reason) => {
                     if reason == crate::session::RESTART_SESSION_REASON {
+                        restart_requested = true;
                         tracing::info!(
                             "aa: closing session cleanly to reload updated display config"
                         );
@@ -805,7 +815,7 @@ fn drive_session(
         let mut st = status.lock().unwrap();
         st.session_connected = false;
         st.native_paused = false;
-        return;
+        return restart_requested;
     }
 
     let mut last_mic_tx = Instant::now();
@@ -895,6 +905,7 @@ fn drive_session(
     st.wireless_stage = None;
     st.session_connected = false;
     st.native_paused = false;
+    restart_requested
 }
 
 fn drain_pending_without_cert(
@@ -1535,6 +1546,6 @@ mod tests {
         );
         let msg = deframer.next_message(Some(&mut cipher)).unwrap().unwrap();
         assert_eq!(msg.message_id(), Some(MSG_BYEBYE_REQUEST));
-        assert_eq!(ByeByeRequest::decode(msg.body()).unwrap().reason, 1);
+        assert_eq!(ByeByeRequest::decode(msg.body()).unwrap().reason, 2);
     }
 }

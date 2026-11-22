@@ -36,6 +36,7 @@ pub const BT_NAP_BASE_INTERVAL: Duration = Duration::from_secs(5);
 pub const BT_NAP_MAX_BACKOFF: Duration = Duration::from_secs(30);
 pub const BT_NAP_AUTO_MAX_ATTEMPTS_WHILE_STREAMING: u32 = 4;
 pub const BT_PAN_RETRY_DEBOUNCE: Duration = Duration::from_secs(1);
+pub const BT_NAP_FLAP_WINDOW: Duration = Duration::from_secs(15);
 pub const BT_HFP_CONNECTED_BASE_INTERVAL: Duration = Duration::from_secs(15);
 pub const BT_HFP_CONNECTED_MAX_BACKOFF: Duration = Duration::from_secs(60);
 pub const BT_HFP_OFFLINE_SCHEDULE_SECS: &[u64] = &[3, 3, 4, 5, 5, 8, 10, 15, 20, 30];
@@ -699,6 +700,53 @@ pub fn consume_pan_retry_request(
     true
 }
 
+pub fn consume_aa_rfcomm_reset_request(flag: &AtomicBool) -> bool {
+    flag.swap(false, Ordering::AcqRel)
+}
+
+pub fn trigger_aa_rfcomm_disconnects(disconnects: &HashMap<String, Arc<AtomicBool>>) -> usize {
+    let mut count = 0;
+    for (key, flag) in disconnects {
+        if key.starts_with("aa:") {
+            flag.store(true, Ordering::Relaxed);
+            count += 1;
+        }
+    }
+    count
+}
+
+pub fn reconcile_nap_stability(
+    pan_iface_present: bool,
+    nap_pending_verify: &mut HashMap<String, Instant>,
+    nap_backoff: &mut ConnectBackoffTracker,
+    now: Instant,
+) -> Vec<(String, Duration, u32)> {
+    if pan_iface_present {
+        let matured: Vec<String> = nap_pending_verify
+            .iter()
+            .filter(|(_, connected_at)| {
+                now.saturating_duration_since(**connected_at) >= BT_NAP_FLAP_WINDOW
+            })
+            .map(|(dev_path, _)| dev_path.clone())
+            .collect();
+        for dev_path in matured {
+            nap_backoff.record_success(&dev_path, now);
+            nap_pending_verify.remove(&dev_path);
+        }
+        return Vec::new();
+    }
+    let dropped: Vec<(String, Instant)> = nap_pending_verify.drain().collect();
+    let mut flapped = Vec::new();
+    for (dev_path, connected_at) in dropped {
+        if now.saturating_duration_since(connected_at) < BT_NAP_FLAP_WINDOW {
+            let wait = nap_backoff.record_failure(&dev_path, now);
+            let attempt = nap_backoff.failure_count(&dev_path);
+            flapped.push((dev_path, wait, attempt));
+        }
+    }
+    flapped
+}
+
 pub fn is_invalid_args_dbus_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("invalidarguments")
@@ -823,6 +871,7 @@ pub fn spawn_bt_wireless(
     streaming: Arc<AtomicBool>,
     session_connected: Arc<AtomicBool>,
     pan_retry_requested: Arc<AtomicBool>,
+    aa_rfcomm_reset_requested: Arc<AtomicBool>,
     #[cfg(target_os = "linux")] bt_notify: Arc<tokio::sync::Notify>,
     stop: Arc<AtomicBool>,
 ) {
@@ -833,6 +882,7 @@ pub fn spawn_bt_wireless(
             streaming,
             session_connected,
             pan_retry_requested,
+            aa_rfcomm_reset_requested,
             bt_notify,
             stop,
         );
@@ -844,6 +894,7 @@ pub fn spawn_bt_wireless(
             streaming,
             session_connected,
             pan_retry_requested,
+            aa_rfcomm_reset_requested,
             stop,
         );
     }
@@ -871,6 +922,7 @@ mod linux {
         hfp_active: Arc<AtomicBool>,
         hfp_gen: Arc<AtomicU64>,
         pan_retry_requested: Arc<AtomicBool>,
+        aa_rfcomm_reset_requested: Arc<AtomicBool>,
         bt_notify: Arc<tokio::sync::Notify>,
         disconnects: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     }
@@ -1188,6 +1240,7 @@ mod linux {
         streaming: Arc<AtomicBool>,
         session_connected: Arc<AtomicBool>,
         pan_retry_requested: Arc<AtomicBool>,
+        aa_rfcomm_reset_requested: Arc<AtomicBool>,
         bt_notify: Arc<tokio::sync::Notify>,
         stop: Arc<AtomicBool>,
     ) {
@@ -1208,6 +1261,7 @@ mod linux {
                             streaming.clone(),
                             session_connected.clone(),
                             pan_retry_requested.clone(),
+                            aa_rfcomm_reset_requested.clone(),
                             bt_notify.clone(),
                             stop.clone(),
                         )
@@ -1239,6 +1293,7 @@ mod linux {
         hfp_conn_backoff: ConnectBackoffTracker,
         pub(super) hfp_offline_backoff: ConnectBackoffTracker,
         pub(super) nap_backoff: ConnectBackoffTracker,
+        pub(super) nap_pending_verify: HashMap<String, Instant>,
         last_nap_error: HashMap<String, String>,
         last_nap_formatted_error: HashMap<String, String>,
         last_hfp_offline_error: HashMap<String, String>,
@@ -1264,6 +1319,7 @@ mod linux {
                     BT_HFP_OFFLINE_SCHEDULE_SECS,
                 ),
                 nap_backoff: ConnectBackoffTracker::with_schedule(BT_NAP_SCHEDULE_SECS),
+                nap_pending_verify: HashMap::new(),
                 last_nap_error: HashMap::new(),
                 last_nap_formatted_error: HashMap::new(),
                 last_hfp_offline_error: HashMap::new(),
@@ -1310,6 +1366,7 @@ mod linux {
         streaming: Arc<AtomicBool>,
         session_connected: Arc<AtomicBool>,
         pan_retry_requested: Arc<AtomicBool>,
+        aa_rfcomm_reset_requested: Arc<AtomicBool>,
         bt_notify: Arc<tokio::sync::Notify>,
         stop: Arc<AtomicBool>,
     ) -> Result<()> {
@@ -1322,6 +1379,7 @@ mod linux {
             hfp_active: Arc::new(AtomicBool::new(false)),
             hfp_gen: Arc::new(AtomicU64::new(0)),
             pan_retry_requested,
+            aa_rfcomm_reset_requested,
             bt_notify,
             disconnects: Arc::new(Mutex::new(HashMap::new())),
         };
@@ -1363,6 +1421,16 @@ mod linux {
 
         let mut was_paused_no_cert = false;
         while !stop.load(Ordering::Relaxed) {
+            if consume_aa_rfcomm_reset_request(&shared.aa_rfcomm_reset_requested) {
+                let dropped = {
+                    let map = shared.disconnects.lock().unwrap();
+                    trigger_aa_rfcomm_disconnects(&map)
+                };
+                tracing::info!(
+                    dropped,
+                    "bt: dropped stale AA Wireless RFCOMM socket(s) for fast display-config reconnect"
+                );
+            }
             let aa_streaming = streaming.load(Ordering::Relaxed);
             let force_pan_retry = consume_pan_retry_request(
                 &shared.pan_retry_requested,
@@ -1371,6 +1439,7 @@ mod linux {
                 Instant::now(),
             );
             if force_pan_retry {
+                poll_state.nap_pending_verify.clear();
                 poll_state.last_nap_error.clear();
                 poll_state.last_nap_formatted_error.clear();
             }
@@ -1912,12 +1981,14 @@ mod linux {
                 connected_name = label.clone().or(connected_name);
                 if !prev_connected {
                     state.nap_backoff.reset_device(&path_str);
+                    state.nap_pending_verify.remove(&path_str);
                     state.last_nap_error.remove(&path_str);
                     state.last_nap_formatted_error.remove(&path_str);
                     state.hfp_conn_backoff.reset_device(&path_str);
                 }
             } else {
                 state.connected_since.remove(&path_str);
+                state.nap_pending_verify.remove(&path_str);
             }
 
             if paired {
@@ -1949,6 +2020,9 @@ mod linux {
         }
         state.connected_since.retain(|k, _| seen_paths.contains(k));
         state.was_connected.retain(|k, _| seen_paths.contains(k));
+        state
+            .nap_pending_verify
+            .retain(|k, _| seen_paths.contains(k));
         candidates.sort_by_key(|c| !c.connected);
         state.has_paired_devices = !candidates.is_empty();
         state.any_connected = any_connected;
@@ -1967,6 +2041,35 @@ mod linux {
 
         let mut hfp_up = shared.hfp_active.load(Ordering::Relaxed);
         let mut pan_up = pan_iface.is_some();
+        for (_dev_path, next_wait, attempt) in reconcile_nap_stability(
+            pan_up,
+            &mut state.nap_pending_verify,
+            &mut state.nap_backoff,
+            now,
+        ) {
+            let msg = "BT Tethering dropped by phone (enable Bluetooth Tethering + OPi-CP2AA Internet access on phone)".to_string();
+            shared.status.lock().unwrap().bt_pan_last_error = Some(msg.clone());
+            if attempt == 1 {
+                tracing::warn!(
+                    attempt,
+                    retry_in_s = next_wait.as_secs(),
+                    error = %msg,
+                    "bt: Network1 NAP dropped immediately after connect"
+                );
+            } else {
+                tracing::debug!(
+                    attempt,
+                    retry_in_s = next_wait.as_secs(),
+                    "bt: Network1 NAP short-lived drop backed off"
+                );
+            }
+            if aa_streaming && attempt == BT_NAP_AUTO_MAX_ATTEMPTS_WHILE_STREAMING {
+                tracing::info!(
+                    attempt,
+                    "bt: pausing unsolicited Network1 NAP retries while AA streams (resumes on AA exit, reconnect, or Retry BT Net)"
+                );
+            }
+        }
 
         for dev in candidates.iter().filter(|c| c.connected) {
             let conn_for = state
@@ -2027,7 +2130,9 @@ mod linux {
             {
                 match connect_bt_nap(conn, &dev.path).await {
                     Ok(iface) => {
-                        state.nap_backoff.record_success(&dev.path, Instant::now());
+                        state
+                            .nap_pending_verify
+                            .insert(dev.path.clone(), Instant::now());
                         state.last_nap_error.remove(&dev.path);
                         state.last_nap_formatted_error.remove(&dev.path);
                         pan_up = true;
@@ -2982,5 +3087,90 @@ bluetoothd: bnep0 final 7
             ),
             Duration::from_secs(2)
         );
+    }
+
+    #[test]
+    fn aa_rfcomm_reset_drops_only_aa_channels_and_preserves_hfp() {
+        let aa_flag = Arc::new(AtomicBool::new(false));
+        let hfp_flag = Arc::new(AtomicBool::new(false));
+        let mut map = HashMap::new();
+        map.insert(
+            "aa:/org/bluez/hci0/dev_10_16_B1_CA_F4_BA".to_string(),
+            aa_flag.clone(),
+        );
+        map.insert(
+            "hfp:/org/bluez/hci0/dev_10_16_B1_CA_F4_BA".to_string(),
+            hfp_flag.clone(),
+        );
+
+        let reset_req = AtomicBool::new(false);
+        assert!(!super::consume_aa_rfcomm_reset_request(&reset_req));
+        reset_req.store(true, Ordering::Release);
+        assert!(super::consume_aa_rfcomm_reset_request(&reset_req));
+        assert!(!super::consume_aa_rfcomm_reset_request(&reset_req));
+
+        assert_eq!(super::trigger_aa_rfcomm_disconnects(&map), 1);
+        assert!(aa_flag.load(Ordering::Relaxed));
+        assert!(!hfp_flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn bt_pan_nap_flap_escalates_backoff_while_stable_link_resets_it() {
+        let mut nap_backoff =
+            super::ConnectBackoffTracker::with_schedule(super::BT_NAP_SCHEDULE_SECS);
+        let mut pending = HashMap::new();
+        let dev = "/org/bluez/hci0/dev_10_16_B1_CA_F4_BA".to_string();
+        let t0 = Instant::now();
+
+        // Connect succeeded synchronously, then phone dropped BNEP 2s later (< BT_NAP_FLAP_WINDOW)
+        pending.insert(dev.clone(), t0);
+        assert!(super::reconcile_nap_stability(
+            true,
+            &mut pending,
+            &mut nap_backoff,
+            t0 + Duration::from_secs(2)
+        )
+        .is_empty());
+        assert!(pending.contains_key(&dev));
+
+        let flapped = super::reconcile_nap_stability(
+            false,
+            &mut pending,
+            &mut nap_backoff,
+            t0 + Duration::from_secs(3),
+        );
+        assert_eq!(flapped, vec![(dev.clone(), Duration::from_secs(5), 1)]);
+        assert!(pending.is_empty());
+        assert_eq!(nap_backoff.failure_count(&dev), 1);
+
+        // Repeat flaps escalate through 10s -> 15s -> 30s -> auto-pause at 4 attempts
+        for (idx, exp_wait) in [(2, 10u64), (3, 15), (4, 30)] {
+            let ti = t0 + Duration::from_secs(idx * 20);
+            pending.insert(dev.clone(), ti);
+            let res = super::reconcile_nap_stability(
+                false,
+                &mut pending,
+                &mut nap_backoff,
+                ti + Duration::from_secs(1),
+            );
+            assert_eq!(
+                res,
+                vec![(dev.clone(), Duration::from_secs(exp_wait), idx as u32)]
+            );
+        }
+        assert_eq!(nap_backoff.failure_count(&dev), 4);
+
+        // Once interface stays up >= 15s, backoff resets to 0
+        let t_ok = t0 + Duration::from_secs(100);
+        pending.insert(dev.clone(), t_ok);
+        assert!(super::reconcile_nap_stability(
+            true,
+            &mut pending,
+            &mut nap_backoff,
+            t_ok + super::BT_NAP_FLAP_WINDOW
+        )
+        .is_empty());
+        assert!(pending.is_empty());
+        assert_eq!(nap_backoff.failure_count(&dev), 0);
     }
 }

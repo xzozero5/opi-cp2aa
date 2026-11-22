@@ -34,6 +34,7 @@ const RESTART_CONFIRM_WINDOW: Duration = Duration::from_secs(5);
 const FEEDBACK_DURATION: Duration = Duration::from_secs(4);
 const YT_OVERLAY_DURATION: Duration = Duration::from_secs(5);
 const YT_LAUNCH_GRACE: Duration = Duration::from_secs(2);
+const DISPLAY_APPLY_DEBOUNCE: Duration = Duration::from_millis(2500);
 const IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(1000);
 const ACTIVE_UI_WINDOW: Duration = Duration::from_millis(1500);
 const PERIODIC_IDR_INTERVAL: Duration = Duration::from_secs(5);
@@ -51,10 +52,10 @@ const YT_TEXT_SECONDARY: [u8; 3] = [170, 170, 170];
 const YT_RED: [u8; 3] = [255, 0, 0];
 const YT_RED_PRESSED: [u8; 3] = [204, 0, 0];
 pub const DISPLAY_PRESETS: [(u32, u32, u32, u32); 4] = [
-    (800, 480, 30, 108),
     (800, 480, 30, 140),
-    (1280, 720, 30, 160),
-    (1280, 720, 60, 160),
+    (800, 480, 30, 160),
+    (1280, 720, 30, 220),
+    (1280, 720, 30, 200),
 ];
 
 static ROBOTO_REGULAR: &[u8] = include_bytes!("../assets/Roboto-Regular.ttf");
@@ -168,6 +169,13 @@ impl Rect {
     const fn contains(self, px: i32, py: i32) -> bool {
         px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
     }
+
+    const fn contains_padded(self, px: i32, py: i32, pad: i32) -> bool {
+        px >= self.x - pad
+            && px < self.x + self.w + pad
+            && py >= self.y - pad
+            && py < self.y + self.h + pad
+    }
 }
 
 const RECT_TOGGLE_WIFI: Rect = Rect {
@@ -207,16 +215,16 @@ const RECT_CARD_RESTART: Rect = Rect {
     h: 158,
 };
 const RECT_DIAG_SAVE: Rect = Rect {
-    x: 516,
-    y: 62,
+    x: 504,
+    y: 58,
     w: 152,
-    h: 38,
+    h: 46,
 };
 const RECT_DIAG_DONE: Rect = Rect {
-    x: 680,
-    y: 62,
-    w: 100,
-    h: 38,
+    x: 668,
+    y: 58,
+    w: 112,
+    h: 46,
 };
 const RECT_DIAG_WIFI_BAND: Rect = Rect {
     x: 284,
@@ -578,7 +586,7 @@ impl Default for HudSnapshot {
             load_avg_1m: None,
             screen_w: 800,
             screen_h: 480,
-            aa_dpi: 108,
+            aa_dpi: 140,
             fps: 30,
             ring_depth: 0,
             ring_dropped: 0,
@@ -630,6 +638,7 @@ pub struct HudUiState {
     pub yt_total_results: usize,
     pub pressed: Option<HitTarget>,
     pub restart_armed_until: Option<Instant>,
+    pub display_apply_at: Option<Instant>,
     pub feedback: Option<(String, Instant)>,
 }
 
@@ -655,6 +664,7 @@ impl Default for HudUiState {
             yt_total_results: 0,
             pressed: None,
             restart_armed_until: None,
+            display_apply_at: None,
             feedback: None,
         }
     }
@@ -705,6 +715,21 @@ impl HudUiState {
         }
     }
 
+    pub fn display_apply_countdown_secs(&self, now: Instant) -> Option<u64> {
+        self.display_apply_at
+            .filter(|&u| now < u)
+            .map(|u| (u - now).as_secs().saturating_add(1).min(3))
+    }
+
+    pub fn take_due_display_apply(&mut self, now: Instant) -> bool {
+        if self.display_apply_at.is_some_and(|u| now >= u) {
+            self.display_apply_at = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn hit_test(&self, px: i32, py: i32) -> Option<HitTarget> {
         if self.aa_session_connected && RECT_AA_RETURN_BUBBLE.contains(px, py) {
             return Some(HitTarget::AaReturnBubble);
@@ -732,9 +757,9 @@ impl HudUiState {
                     Some(HitTarget::ToggleWifi)
                 } else if RECT_TOGGLE_WEB.contains(px, py) {
                     Some(HitTarget::ToggleWebUi)
-                } else if RECT_DIAG_SAVE.contains(px, py) {
+                } else if RECT_DIAG_SAVE.contains_padded(px, py, 6) {
                     Some(HitTarget::DiagSaveSnapshot)
-                } else if RECT_DIAG_DONE.contains(px, py) {
+                } else if RECT_DIAG_DONE.contains_padded(px, py, 6) {
                     Some(HitTarget::DiagDone)
                 } else if RECT_DIAG_WIFI_BAND.contains(px, py) {
                     Some(HitTarget::DiagToggleWifiBand)
@@ -748,7 +773,7 @@ impl HudUiState {
             }
             HudPage::Youtube => match self.youtube_view {
                 YoutubeView::Browse => {
-                    if RECT_YT_BACK.contains(px, py) {
+                    if RECT_YT_BACK.contains_padded(px, py, 6) {
                         return Some(HitTarget::YtBackHome);
                     }
                     if RECT_YT_SEARCH_BAR.contains(px, py) {
@@ -1755,18 +1780,26 @@ fn draw_main_cards(
         pal.text_primary,
         &format!("{}x{}", snap.screen_w, snap.screen_h),
     );
-    let aa_sub = if snap.screen_w < 1024 {
-        let dock = if snap.aa_dpi <= 120 {
-            "Right"
-        } else {
-            "Bottom"
-        };
-        format!("{}fps·{}dpi {dock}", snap.fps, snap.aa_dpi)
-    } else {
-        format!("{} fps · {} dpi", snap.fps, snap.aa_dpi)
-    };
+    let aa_sub = format!("{}fps · {}dpi", snap.fps, snap.aa_dpi);
     canvas.draw_text(regular, 11.5, 298, 366, pal.text_muted, &aa_sub);
-    draw_pill_tag(canvas, bold, 298, 392, pal.pill_bg, pal.ok, "TAP PRESET");
+    if let Some(secs) = ui.display_apply_countdown_secs(now) {
+        let amber_bg = if ui.night_mode {
+            [66, 48, 14]
+        } else {
+            [254, 243, 199]
+        };
+        draw_pill_tag(
+            canvas,
+            bold,
+            298,
+            392,
+            amber_bg,
+            pal.warn,
+            &format!("APPLY {secs}s"),
+        );
+    } else {
+        draw_pill_tag(canvas, bold, 298, 392, pal.pill_bg, pal.ok, "TAP PRESET");
+    }
 
     // 3. Compact Bottom Row Tile 2: System Health -> Diagnostics (x=454..610, y=272..430)
     let temp_txt = snap
@@ -1890,7 +1923,7 @@ fn draw_diagnostics_page(
         bold,
         13.5,
         RECT_DIAG_SAVE.x + RECT_DIAG_SAVE.w / 2,
-        RECT_DIAG_SAVE.y + 24,
+        RECT_DIAG_SAVE.y + 28,
         pal.text_primary,
         "Save Snapshot",
     );
@@ -1913,7 +1946,7 @@ fn draw_diagnostics_page(
         bold,
         14.0,
         RECT_DIAG_DONE.x + RECT_DIAG_DONE.w / 2,
-        RECT_DIAG_DONE.y + 24,
+        RECT_DIAG_DONE.y + 28,
         [255, 255, 255],
         "Done",
     );
@@ -4311,7 +4344,7 @@ impl HudHandle {
                 if !yt_online {
                     if let Some(ref bridge) = deps.aa {
                         if !bridge.status().bt_pan_connected {
-                            bridge.nudge_bt_pan();
+                            bridge.trigger_bt_pan_connect();
                         }
                     }
                 }
@@ -4379,24 +4412,30 @@ impl HudHandle {
                     aac.fps = nfps;
                     aac.density = ndpi;
                 }
-                let mut reconnecting = false;
-                if let Some(ref aa) = deps.aa {
-                    if aa.is_session_connected() {
-                        aa.send_input(AaInputCmd::RestartSession);
-                        reconnecting = true;
-                    }
+                let is_connected = deps.aa.as_ref().is_some_and(|aa| aa.is_session_connected());
+                let now = Instant::now();
+                {
+                    let (m, cv) = &*self.state;
+                    let mut ui = m.lock().unwrap();
+                    ui.display_apply_at = if is_connected {
+                        Some(now + DISPLAY_APPLY_DEBOUNCE)
+                    } else {
+                        None
+                    };
+                    cv.notify_all();
                 }
+                self.render_dirty.store(true, Ordering::Relaxed);
                 tracing::info!(
                     width = nw,
                     height = nh,
                     fps = nfps,
                     aa_dpi = ndpi,
-                    reconnecting,
+                    debounce_apply = is_connected,
                     "hud: cycled AA display preset"
                 );
-                if reconnecting {
+                if is_connected {
                     self.set_feedback(format!(
-                        "Display: {nw}x{nh} @ {nfps}fps ({ndpi}dpi) — reconnecting AA"
+                        "Display: {nw}x{nh} @ {nfps}fps ({ndpi}dpi) — applying in 2.5s"
                     ));
                 } else {
                     self.set_feedback(format!("Display: {nw}x{nh} @ {nfps}fps ({ndpi}dpi)"));
@@ -4490,10 +4529,19 @@ impl HudHandle {
                 if let Some(ref yt) = deps.youtube {
                     let _ = yt.send_cmd(YoutubeCmd::Stop);
                 }
+                let pending_apply = {
+                    let (m, _) = &*self.state;
+                    m.lock().unwrap().display_apply_at.take().is_some()
+                };
                 if let Some(ref bridge) = deps.aa {
                     bridge.send_input(AaInputCmd::SetYoutubeAudioActive(false));
-                    bridge.send_input(AaInputCmd::SetVideoFocus { projected: true });
-                    self.set_feedback("Returning to Android Auto");
+                    if pending_apply && bridge.is_session_connected() {
+                        bridge.send_input(AaInputCmd::RestartSession);
+                        self.set_feedback("Applying display preset & returning to AA");
+                    } else {
+                        bridge.send_input(AaInputCmd::SetVideoFocus { projected: true });
+                        self.set_feedback("Returning to Android Auto");
+                    }
                 }
             }
             HudAction::YoutubeSearch(query) => {
@@ -4666,6 +4714,7 @@ struct HudRenderSig {
     yt_results_sig: Vec<(String, bool)>,
     pressed: Option<HitTarget>,
     restart_secs: Option<u64>,
+    display_apply_secs: Option<u64>,
     feedback: Option<String>,
 }
 
@@ -4763,6 +4812,7 @@ impl HudRenderSig {
             yt_results_sig,
             pressed: ui.pressed,
             restart_secs: ui.restart_countdown_secs(now),
+            display_apply_secs: ui.display_apply_countdown_secs(now),
             feedback,
         }
     }
@@ -4830,11 +4880,7 @@ fn hud_browse_auto_search(
         return None;
     }
     let just_came_online = !prev_yt_online;
-    if just_came_online && !snap.yt_query.trim().is_empty() {
-        ui.yt_initial_search_done = true;
-        return Some(snap.yt_query.clone());
-    }
-    if !ui.yt_initial_search_done {
+    if just_came_online || !ui.yt_initial_search_done {
         ui.yt_initial_search_done = true;
         let q = if snap.yt_query.trim().is_empty() {
             YT_INITIAL_QUERY.to_string()
@@ -4967,6 +5013,7 @@ pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) ->
                 let mut trigger_hold_overlay = false;
                 let auto_search_query;
                 let trigger_enter_fullscreen;
+                let trigger_display_apply;
                 let ui_copy = {
                     let (m, _) = &*hud_worker.state;
                     let mut ui = m.lock().unwrap();
@@ -4975,6 +5022,7 @@ pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) ->
                         ui.yt_hold_pending = false;
                         trigger_hold_overlay = true;
                     }
+                    trigger_display_apply = ui.take_due_display_apply(now);
                     ui.aa_session_connected = snap.aa_session_connected;
                     ui.yt_total_results = snap.yt_results.len();
                     ui.yt_active_or_loading = snap.yt_active || snap.yt_loading;
@@ -4987,6 +5035,7 @@ pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) ->
                     trigger_enter_fullscreen = hud_sync_youtube_view(&mut ui, &snap, now);
 
                     ui_interactive |= ui.restart_armed_until.is_some();
+                    ui_interactive |= ui.display_apply_at.is_some();
                     ui_interactive |= ui.page == HudPage::Youtube
                         && ui.youtube_view == YoutubeView::Overlay
                         && ui.overlay_until.is_some()
@@ -5011,6 +5060,14 @@ pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) ->
                 if trigger_enter_fullscreen {
                     if let Some(ref yt) = deps.youtube {
                         let _ = yt.send_cmd(YoutubeCmd::EnterFullscreen);
+                    }
+                }
+                if trigger_display_apply {
+                    if let Some(ref aa) = deps.aa {
+                        if aa.is_session_connected() {
+                            aa.send_input(AaInputCmd::RestartSession);
+                            hud_worker.set_feedback("Reconnecting AA with new display...");
+                        }
                     }
                 }
 
@@ -5079,7 +5136,7 @@ fn collect_snapshot(deps: &HudActionDeps, hostapd_path: &Path) -> HudSnapshot {
     let (ssid, password) = read_hostapd_wifi(hostapd_path);
     let zones = read_thermal_zones();
     let max_temp = zones.into_iter().map(|(_, c)| c).reduce(f32::max);
-    let dpi = deps.aa_cfg.lock().map(|c| c.density).unwrap_or(108);
+    let dpi = deps.aa_cfg.lock().map(|c| c.density).unwrap_or(140);
     let (sw, sh) = deps
         .aa_cfg
         .lock()
@@ -5254,8 +5311,10 @@ mod tests {
         assert_eq!(act, Some(HudAction::OpenDiagnostics));
         assert_eq!(ui.page, HudPage::Diagnostics);
 
-        let _ = ui.on_touch(true, 730, 80, 800, 480, t0 + Duration::from_secs(18));
-        let (_, act) = ui.on_touch(false, 730, 80, 800, 480, t0 + Duration::from_secs(18));
+        // Near-miss tap observed in v0.8.6 car log (736, 105) must still hit DiagDone
+        assert_eq!(ui.hit_test(730, 80), Some(HitTarget::DiagDone));
+        let _ = ui.on_touch(true, 736, 105, 800, 480, t0 + Duration::from_secs(18));
+        let (_, act) = ui.on_touch(false, 736, 105, 800, 480, t0 + Duration::from_secs(18));
         assert_eq!(act, Some(HudAction::CloseDiagnostics));
         assert_eq!(ui.page, HudPage::Main);
 
@@ -5263,19 +5322,31 @@ mod tests {
         let _ = ui.on_touch(true, 362, 350, 800, 480, t0 + Duration::from_secs(19));
         let (_, act) = ui.on_touch(false, 362, 350, 800, 480, t0 + Duration::from_secs(19));
         assert_eq!(act, Some(HudAction::CycleDisplayPreset));
-        assert_eq!(cycle_display_preset(800, 480, 30, 108), (800, 480, 30, 140));
+        assert_eq!(cycle_display_preset(800, 480, 30, 140), (800, 480, 30, 160));
         assert_eq!(
-            cycle_display_preset(800, 480, 30, 140),
-            (1280, 720, 30, 160)
+            cycle_display_preset(800, 480, 30, 160),
+            (1280, 720, 30, 220)
         );
         assert_eq!(
-            cycle_display_preset(1280, 720, 30, 160),
-            (1280, 720, 60, 160)
+            cycle_display_preset(1280, 720, 30, 220),
+            (1280, 720, 30, 200)
         );
         assert_eq!(
-            cycle_display_preset(1280, 720, 60, 160),
-            (800, 480, 30, 108)
+            cycle_display_preset(1280, 720, 30, 200),
+            (800, 480, 30, 140)
         );
+
+        // Display apply debounce countdown + expiry
+        let t_arm = t0 + Duration::from_secs(20);
+        ui.display_apply_at = Some(t_arm + DISPLAY_APPLY_DEBOUNCE);
+        assert_eq!(ui.display_apply_countdown_secs(t_arm), Some(3));
+        assert!(!ui.take_due_display_apply(t_arm + Duration::from_secs(1)));
+        assert_eq!(
+            ui.display_apply_countdown_secs(t_arm + Duration::from_secs(2)),
+            Some(1)
+        );
+        assert!(ui.take_due_display_apply(t_arm + DISPLAY_APPLY_DEBOUNCE));
+        assert!(ui.display_apply_at.is_none());
     }
 
     #[test]
@@ -5847,6 +5918,18 @@ mod tests {
         assert_eq!(
             hud_browse_auto_search(&mut ui, &retry_snap, false).as_deref(),
             Some("jazz chill")
+        );
+
+        // When yt_online flips false -> true with empty query after initial attempt, run YT_INITIAL_QUERY
+        ui.yt_initial_search_done = true;
+        let empty_retry_snap = HudSnapshot {
+            yt_online: true,
+            yt_query: String::new(),
+            ..HudSnapshot::default()
+        };
+        assert_eq!(
+            hud_browse_auto_search(&mut ui, &empty_retry_snap, false).as_deref(),
+            Some(YT_INITIAL_QUERY)
         );
 
         // Standby encode gating: 1 initial IDR on TestPattern, pause steady-state until CarPlayActive

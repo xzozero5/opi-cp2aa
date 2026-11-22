@@ -7,7 +7,29 @@
 > - [`handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md`](./handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md) — Complete 53-boot matrix (`v0.3.2`–`v0.5.2`) & 8 hypotheses definitively refuted by hardware logs
 > - [`handoff/03-NEXT-ROOT-CAUSE-LEADS.md`](./handoff/03-NEXT-ROOT-CAUSE-LEADS.md) — Ranked next leads (ungated iAP2 `0x4E0E` `usbTransportIdentifier` matching `05ac:12a8` USB serial; isolated 5V power + `usbmon` on `bus 1`)
 
-## Active continuation: OPi-CP2AA v0.8.6 — Smooth YouTube `AvPacer` + Constrained Baseline, 108 DPI Right-Dock AA Presets (`ByeBye` Restart), Thai Preset Chips & USB0 Recovery Dwell (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-22)
+## Active continuation: OPi-CP2AA v0.8.7 — `< 600 dp` Landscape AA Presets, `2.5 s` Debounced `DEVICE_SWITCH` + BT RFCOMM Reload, 15 s BT PAN Flap Guard & Offline->Online YouTube Retry (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-22)
+
+- **Branches:** `main` (`v0.8.7`; prior `v0.8.6` `13ddd37`, `v0.8.5` `b6ea0ab`, `v0.8.4` `6c847c1`, `v0.8.3` `1d773d8`), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).
+- **Rust Verification Gates (`opi-cp2aa-cross:v087-gcc`, `debian:bookworm-slim` + native `gcc-aarch64-linux-gnu` / `g++-aarch64-linux-gnu` Bookworm glibc 2.36 + `rustc 1.85.1`):**
+  - `cargo fmt --all -- --check`: passed (`0` diffs).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: passed (`0` warnings).
+  - **`cargo test --workspace`: `232 passed; 0 failed`** (`aa_sink` `38`, `bridge_core` `12`, `carplay_target` `121`, `cp2aa_daemon` lib `59` + bin `2`).
+- **ARM64 ELFs & `v0.8.7` ROM (`dist/`):**
+  - `dist/cp2aa-daemon` & `dist/cp2aa-daemon-v0.8.7`: `7,415,968` B, SHA-256 `169b052ed6d11fab3f0755d28ffcdf0be1d6016afd87ff5b5cbdff9dfa982a88` (QEMU `cp2aa-daemon 0.8.7`; highest dynamic symbol `GLIBC_2.35`).
+  - `dist/cp2aa-ctl` & `dist/cp2aa-ctl-v0.8.7`: `723,408` B, SHA-256 `70dd7c466f1e71bdc7b9afca0953f6afec3f1f4275505ea7d5ffddb840b922e2` (highest dynamic symbol `GLIBC_2.34`).
+  - `dist/OPi-CP2AA-v0.8.7-orangepizero2.img` (patched from `v0.8.6`): `3,221,225,472` B, SHA-256 `54353c18300e6e984075c98aea0775e0f378a33aa3c2dad357a87b4ed1a91080`.
+  - `dist/OPi-CP2AA-v0.8.7-orangepizero2.img.xz`: `514,887,612` B, SHA-256 `aea5f8a189ab6227ac3139ff284f752d7b040bed3486fbef4621d13904e877c0` (`OPi-CP2AA-v0.8.7-orangepizero2.img.xz.sha256` written).
+  - `scripts/verify-rom.sh /mnt/d/Works/carplay/dist/OPi-CP2AA-v0.8.7-orangepizero2.img /mnt/d/Works/carplay 0.8.7`: **`PASS: image partitions, binaries, test profile, persistent-log startup, Wi-Fi/UAC1 modules and boot files`** (`deno 2.9.8`, `yt-dlp 2026.10.26`).
+- **`v0.8.6` Real-Car Forensics (`dist/MG3-logs/20261122-sd-v086/` — [`FORENSIC_FACTS.md`](./dist/MG3-logs/20261122-sd-v086/FORENSIC_FACTS.md)) & 5 Verified `v0.8.7` Fixes:**
+  1. **`< 600 dp` Landscape AA Presets (`config.rs`, `session.rs`, `hud.rs`, `index.html`):** Replaced `800×480 @ 108 DPI` (`711 dp` logical height -> forced AA stacked tall-tablet mode) with `800×480 @ 140 DPI` default (`549 dp`) and 4 presets (`800×480 @ 140/160 DPI`, `1280×720 @ 220/200 DPI` @ `30 fps`), plus Web UI note to disable phone AA *Taskbar widgets* if a right-side rail is desired.
+  2. **`2.5 s` Display Debounce + Clean Wireless AA Reload (`hud.rs`, `session.rs`, `runner.rs`, `bt_wireless.rs`):** Cycling Display on HUD now arms a `2.5 s` debounce (`APPLY Xs` pill, flushed early on tapping `[ ◀ Android Auto ]`), sends `ByeByeRequest { reason: 2 }` (`DEVICE_SWITCH`) with `80 ms` TCP flush settle, and closes stale BT `aa:*` RFCOMM channels while preserving `hfp:*` so Wireless AA auto-reconnects cleanly instead of hanging 23–45 s.
+  3. **15 s BT PAN Flap Stability Window (`bt_wireless.rs`):** Added `BT_NAP_FLAP_WINDOW` (`15 s`) verification in `reconcile_nap_stability` + `poll_devices_and_connect` so transient `bnep0` links dropped by the phone `< 1 s` after `Network1.Connect("nap")` escalate backoff instead of resetting backoff and hammering BT every `5 s` while AA streams.
+  4. **YouTube Offline->Online BT PAN & Auto-Search Retry (`hud.rs`):** Tapping YouTube offline now triggers `trigger_bt_pan_connect()` (instead of passive `nudge_bt_pan()`), and `hud_browse_auto_search()` fires a fresh search (`YT_INITIAL_QUERY` fallback if `yt_query` empty) on `yt_online` `false -> true` transitions even after `yt_initial_search_done` was already set.
+  5. **Enlarged Diagnostics Top Hitboxes (`hud.rs`):** Expanded `RECT_DIAG_SAVE` / `RECT_DIAG_DONE` (`h=46`, `y=58..104`) with `contains_padded(..., 6)` on Diagnostics buttons and `RECT_YT_BACK` so edge taps observed in car logs (`736, 105`) register reliably.
+
+---
+
+## Previous continuation: OPi-CP2AA v0.8.6 — Smooth YouTube `AvPacer` + Constrained Baseline, 108 DPI Right-Dock AA Presets (`ByeBye` Restart), Thai Preset Chips & USB0 Recovery Dwell (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-22)
 
 - **Branches:** `main` (`v0.8.6`; prior `v0.8.5` `b6ea0ab`, `v0.8.4` `6c847c1`, `v0.8.3` `1d773d8`), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).
 - **Rust Verification Gates (WSL2 Ubuntu 24.04 x86_64 toolchain matching `docker/Dockerfile.cross`: `rustc 1.85.0`, `zig 0.13.0`, `cargo-zigbuild 0.19.8`):**

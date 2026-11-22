@@ -39,7 +39,7 @@ impl Default for AaConfig {
             width: 800,
             height: 480,
             fps: 30,
-            density: 108,
+            density: 140,
             margin_w: 0,
             margin_h: 0,
         }
@@ -460,8 +460,9 @@ impl AaSession {
         Ok(out)
     }
 
-    /// Initiate a clean session teardown via `MSG_BYEBYE_REQUEST` on `CH_CONTROL` so the
-    /// phone disconnects cleanly and reconnects with updated `AaConfig` discovery values.
+    /// Initiate a clean session teardown via `MSG_BYEBYE_REQUEST` (`reason=2`, `DEVICE_SWITCH`) on
+    /// `CH_CONTROL` so the phone does not interpret a display reload as an intentional user exit and
+    /// reconnects with updated `AaConfig` discovery values.
     pub fn request_byebye(&mut self) -> Result<Vec<AaEvent>> {
         let mut out = Vec::new();
         if self.tls_ready && self.phase != AaPhase::Closed {
@@ -470,7 +471,7 @@ impl AaSession {
                 CH_CONTROL,
                 false,
                 MSG_BYEBYE_REQUEST,
-                &ByeByeRequest { reason: 1 },
+                &ByeByeRequest { reason: 2 },
             )?;
         }
         self.finish(&mut out, RESTART_SESSION_REASON.into());
@@ -1622,8 +1623,8 @@ mod tests {
         assert_eq!(a4.focus_state, AUDIO_FOCUS_STATE_LOSS);
         assert_eq!(a4.unsolicited, Some(true));
 
-        // request_byebye emits encrypted ByeByeRequest(reason=1) and closes session cleanly.
-        assert_eq!(AaConfig::default().density, 108);
+        // request_byebye emits encrypted ByeByeRequest(reason=2) and closes session cleanly.
+        assert_eq!(AaConfig::default().density, 140);
         let evs5 = s.request_byebye().unwrap();
         assert_eq!(s.phase(), AaPhase::Closed);
         assert!(evs5
@@ -1639,6 +1640,6 @@ mod tests {
         assert_eq!(m5.channel, CH_CONTROL);
         assert_eq!(m5.message_id(), Some(MSG_BYEBYE_REQUEST));
         let req5 = ByeByeRequest::decode(m5.body()).unwrap();
-        assert_eq!(req5.reason, 1);
+        assert_eq!(req5.reason, 2);
     }
 }

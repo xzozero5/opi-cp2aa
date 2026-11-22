@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>OPi-CP2AA v0.8.6</title>
+<title>OPi-CP2AA v0.8.7</title>
 <style>
   :root {
     color-scheme: dark;
@@ -60,7 +60,7 @@
 <body>
 <header>
   <h1>OPi-CP2AA</h1>
-  <span class="pill" id="ver">v0.8.6</span>
+  <span class="pill" id="ver">v0.8.7</span>
   <span class="pill" id="conn">connecting…</span>
   <span class="pill" id="phase">—</span>
   <span class="pill" id="aapill">aa: —</span>
@@ -90,10 +90,12 @@
       <label>AA DPI <input id="dpi" type="number" min="80" max="400" style="width:70px" onchange="patch({aa_dpi:+this.value})"></label>
     </div>
     <div class="row" style="margin-top:8px">
-      <button class="acc" onclick="applyDisplayPreset(800,480,30,108)">800x480 Right bar (108 DPI)</button>
-      <button onclick="applyDisplayPreset(800,480,30,140)">800x480 Bottom bar (140 DPI)</button>
-      <button onclick="applyDisplayPreset(1280,720,30,160)">1280x720 HD (160 DPI)</button>
+      <button class="acc" onclick="applyDisplayPreset(800,480,30,140)">800x480 Landscape (140 DPI · Default)</button>
+      <button onclick="applyDisplayPreset(800,480,30,160)">800x480 Large UI (160 DPI)</button>
+      <button onclick="applyDisplayPreset(1280,720,30,220)">1280x720 HD 16:9 (220 DPI)</button>
+      <button onclick="applyDisplayPreset(1280,720,30,200)">1280x720 HD Wide (200 DPI)</button>
     </div>
+    <div class="t" style="margin-top:6px">Right-side AA taskbar: turn OFF <b>Taskbar widgets</b> in Android Auto settings on phone (RHD enabled).</div>
     <div class="row" style="margin-top:10px">
       <input id="aaaddr" placeholder="192.168.50.x:5277 (optional)" style="flex:1;min-width:180px">
       <button class="acc" onclick="dialAa()">Wi-Fi Dial AA</button>
@@ -208,7 +210,7 @@
             <label><input id="cp_mic" type="checkbox"> Car Mic</label>
             <label><input id="cp_direct" type="checkbox"> Direct Dial</label>
           </div>
-          <div id="cp_profile_note" class="t mono" style="margin-top:10px;font-size:12px">v0.8.6 Auto-Step (schema 56, 4 profiles): P0 carlinkitFull (single-reset + NTB 12288/15224 + defer NCM post-auth + minimal quirks) · P1 singleReset+fastNcm · P2 stdReset+ncmDefer · P3 ntbIphoneOnly-control</div>
+          <div id="cp_profile_note" class="t mono" style="margin-top:10px;font-size:12px">v0.8.7 Auto-Step (schema 56, 4 profiles): P0 carlinkitFull (single-reset + NTB 12288/15224 + defer NCM post-auth + minimal quirks) · P1 singleReset+fastNcm · P2 stdReset+ncmDefer · P3 ntbIphoneOnly-control</div>
           <div class="row" style="margin-top:10px">
             <label>Invite wait ms <input id="cp_wait" type="number" style="width:72px"></label>
             <label>Power mA <input id="cp_pwr" type="number" style="width:72px"></label>
@@ -302,7 +304,7 @@ function renderYoutube(y){
 async function refresh(){
   try{
     const t = await (await fetch('/api/status')).json();
-    $('#ver').textContent = 'v' + (t.version || '0.8.6');
+    $('#ver').textContent = 'v' + (t.version || '0.8.7');
     $('#phase').textContent = t.phase;
     $('#mode').textContent = t.usb_mode;
     const aa = t.aa || {};
@@ -374,7 +376,7 @@ async function loadAutoStep(){
     const a = await (await fetch('/api/carplay/autostep')).json();
     const state = a.locked ? 'LOCKED' : (a.in_flight ? 'in-flight' : 'idle');
     const list = (a.profiles || []).map(p => `P${p.index} ${p.name}`).join(' · ');
-    $('#cp_profile_note').textContent = `v${a.version || '0.8.6'} schema=${a.schema} · active P${a.profile} (${a.profile_name}) [${state}]` + (list ? ` · ${list}` : '');
+    $('#cp_profile_note').textContent = `v${a.version || '0.8.7'} schema=${a.schema} · active P${a.profile} (${a.profile_name}) [${state}]` + (list ? ` · ${list}` : '');
   }catch(e){}
 }
 async function saveCpCfg(restart, resetAuto){
