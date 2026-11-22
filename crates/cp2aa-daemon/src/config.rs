@@ -20,7 +20,7 @@ impl Default for Config {
         Config {
             fps: 30,
             aa_dpi: 140,
-            margin_px: 0,
+            margin_px: 80,
             screen_w: 800,
             screen_h: 480,
             wifi_passphrase: None,
@@ -38,6 +38,8 @@ pub enum ConfigError {
     Fps(u32),
     #[error("aa_dpi must be 80..=400 (got {0})")]
     AaDpi(u32),
+    #[error("margin_px must be even and 0..=240 (got {0})")]
+    MarginPx(u32),
     #[error("wifi passphrase must be 8..=63 chars (got {0})")]
     Passphrase(usize),
 }
@@ -49,6 +51,9 @@ impl Config {
         }
         if !(80..=400).contains(&self.aa_dpi) {
             return Err(ConfigError::AaDpi(self.aa_dpi));
+        }
+        if self.margin_px > 240 || self.margin_px % 2 != 0 {
+            return Err(ConfigError::MarginPx(self.margin_px));
         }
         if let Some(p) = &self.wifi_passphrase {
             if !(8..=63).contains(&p.len()) {
@@ -105,8 +110,8 @@ mod tests {
     fn defaults_are_valid_mg3() {
         let c = Config::default();
         assert_eq!(
-            (c.screen_w, c.screen_h, c.fps, c.aa_dpi),
-            (800, 480, 30, 140)
+            (c.screen_w, c.screen_h, c.fps, c.aa_dpi, c.margin_px),
+            (800, 480, 30, 140, 80)
         );
         c.validate().unwrap();
     }
@@ -137,6 +142,17 @@ mod tests {
         assert!(c.apply_patch(&serde_json::json!({"fps": 45})).is_err());
         assert!(c.apply_patch(&serde_json::json!({"aa_dpi": 79})).is_err());
         assert!(c.apply_patch(&serde_json::json!({"aa_dpi": 401})).is_err());
+        assert!(c
+            .apply_patch(&serde_json::json!({"margin_px": 81}))
+            .is_err());
+        assert!(c
+            .apply_patch(&serde_json::json!({"margin_px": 242}))
+            .is_err());
+        c.apply_patch(&serde_json::json!({"margin_px": 0})).unwrap();
+        assert_eq!(c.margin_px, 0);
+        c.apply_patch(&serde_json::json!({"margin_px": 100}))
+            .unwrap();
+        assert_eq!(c.margin_px, 100);
         assert_eq!(c.fps, 60); // rejected patch leaves config unchanged
         assert_eq!(c.aa_dpi, 160);
     }

@@ -108,7 +108,8 @@ async fn post_config(State(s): State<AppState>, Json(patch): Json<serde_json::Va
             let aa_display_changed = prev.screen_w != next.screen_w
                 || prev.screen_h != next.screen_h
                 || prev.fps != next.fps
-                || prev.aa_dpi != next.aa_dpi;
+                || prev.aa_dpi != next.aa_dpi
+                || prev.margin_px != next.margin_px;
             *cfg = next.clone();
             s.shared.set_fps(next.fps);
             {
@@ -128,7 +129,18 @@ async fn post_config(State(s): State<AppState>, Json(patch): Json<serde_json::Va
                             height = next.screen_h,
                             fps = next.fps,
                             aa_dpi = next.aa_dpi,
+                            margin_px = next.margin_px,
                             "aa: restarting session to apply updated display config"
+                        );
+                    } else if aa.status().bt_connected_device.is_some() {
+                        aa.trigger_wireless_reconnect();
+                        tracing::info!(
+                            width = next.screen_w,
+                            height = next.screen_h,
+                            fps = next.fps,
+                            aa_dpi = next.aa_dpi,
+                            margin_px = next.margin_px,
+                            "aa: triggering wireless AA reconnect for updated display config"
                         );
                     }
                 }
@@ -730,9 +742,9 @@ mod tests {
 
     #[test]
     fn index_html_is_embedded() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.7");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.8");
         assert!(INDEX_HTML.contains("OPi-CP2AA"));
-        assert!(INDEX_HTML.contains("v0.8.7"));
+        assert!(INDEX_HTML.contains("v0.8.8"));
         assert!(INDEX_HTML.contains("Auto-Step 4 Profiles"));
         assert!(INDEX_HTML.contains("/api/logs/ws"));
         assert!(INDEX_HTML.contains("/api/aa/cert"));

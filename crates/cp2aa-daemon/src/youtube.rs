@@ -15,6 +15,7 @@
 //!   performing atomic IDR-synchronized switches between the 5s HUD overlay (`TestPattern`) and
 //!   fullscreen YouTube playback (`VideoSource::Youtube`).
 
+use crate::yt_overlay::{LiveOverlayCompositor, OverlayRenderInfo, YtOverlayAction, YtOverlayUi};
 use aa_sink::{AaBridgeHandle, AaInputCmd};
 use anyhow::{anyhow, bail, Context, Result};
 use bridge_core::ring::{Frame, VideoRing, VideoSource};
@@ -173,6 +174,9 @@ pub enum YoutubeCmd {
     SeekRel {
         delta_ms: i64,
     },
+    SeekTo {
+        position_ms: u64,
+    },
     ShowOverlay,
     HoldOverlay,
     EnterFullscreen,
@@ -204,10 +208,19 @@ pub struct ExtractedMedia {
     pub stream: SelectedStream,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LiveOverlayMode {
+    #[default]
+    Hidden,
+    Visible,
+    ExitingOnNextIdr,
+}
+
 #[derive(Default)]
 struct FullscreenSync {
     overlay_until: Option<Instant>,
     awaiting_idr: bool,
+    live_mode: LiveOverlayMode,
 }
 
 struct ActiveChild {
@@ -312,7 +325,14 @@ struct ActivePlayback {
 struct EngineCore {
     state: Mutex<YoutubeState>,
     fullscreen_flag: AtomicBool,
+    live_overlay_flag: AtomicBool,
+    aa_connected_flag: AtomicBool,
     fullscreen_sync: Mutex<FullscreenSync>,
+    overlay_ui: Mutex<YtOverlayUi>,
+    compositor: Mutex<LiveOverlayCompositor>,
+    overlay_repaint_needed: AtomicBool,
+    overlay_force_idr: AtomicBool,
+    overlay_wake: (Mutex<()>, Condvar),
     ring: VideoRing,
     audio_ring: AudioRing,
     aa: Option<AaBridgeHandle>,
@@ -326,6 +346,8 @@ struct EngineCore {
     clock_sync_started: AtomicBool,
     pts_base_90khz: AtomicU64,
     last_pts_90khz: AtomicU64,
+    delivered_pts_90khz: AtomicU64,
+    last_live_frame_at: Mutex<Option<Instant>>,
     wake: (Mutex<()>, Condvar),
 }
 
@@ -361,9 +383,84 @@ impl EngineCore {
         }
     }
 
+    fn alloc_output_pts(&self, hint: Option<u64>) -> u64 {
+        let mut cur = self.delivered_pts_90khz.load(Ordering::Acquire);
+        let chosen = loop {
+            let next = match hint {
+                Some(h) if h > cur => h,
+                Some(_) | None => cur.saturating_add(3_000),
+            };
+            match self.delivered_pts_90khz.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break next,
+                Err(actual) => cur = actual,
+            }
+        };
+        self.last_pts_90khz.fetch_max(chosen, Ordering::AcqRel);
+        chosen
+    }
+
+    fn wake_overlay_thread(&self) {
+        self.overlay_wake.1.notify_all();
+    }
+
+    fn overlay_info_snapshot(&self, now: Instant) -> OverlayRenderInfo {
+        let (title, channel, codec_label, quality, playing, loading, position_ms, duration_ms) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.title.clone().unwrap_or_default(),
+                st.channel.clone().unwrap_or_default(),
+                st.codec_label.clone(),
+                st.quality,
+                st.playing,
+                st.loading,
+                st.position_ms,
+                st.duration_ms,
+            )
+        };
+        let is_live = self
+            .playback
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|p| p.extracted.as_ref())
+            .is_some_and(|e| e.stream.is_live);
+        let aa_connected = self.aa_connected_flag.load(Ordering::Acquire);
+        let (scrub_ms, dragging_scrub, pressed, hint) = {
+            let ui = self.overlay_ui.lock().unwrap();
+            (
+                ui.scrub_ms,
+                ui.dragging_scrub,
+                ui.pressed,
+                ui.active_hint(now).map(str::to_string),
+            )
+        };
+        OverlayRenderInfo {
+            title,
+            channel,
+            codec_label,
+            quality,
+            playing,
+            loading,
+            is_live,
+            position_ms,
+            duration_ms,
+            scrub_ms,
+            dragging_scrub,
+            pressed,
+            aa_connected,
+            hint,
+        }
+    }
+
     fn enter_overlay(&self, reset_timer: bool) {
         let mut sync = self.fullscreen_sync.lock().unwrap();
         sync.awaiting_idr = false;
+        sync.live_mode = LiveOverlayMode::Hidden;
         let is_playing;
         let is_active;
         {
@@ -380,19 +477,55 @@ impl EngineCore {
             None
         };
         self.fullscreen_flag.store(false, Ordering::Release);
+        self.live_overlay_flag.store(false, Ordering::Release);
         if self.ring.active_source() == VideoSource::Youtube {
             self.ring.set_active_source(VideoSource::TestPattern);
         }
+        self.wake_overlay_thread();
+    }
+
+    fn show_live_overlay_internal(&self) {
+        let now = Instant::now();
+        let (active, playing, loading) = {
+            let mut st = self.state.lock().unwrap();
+            if st.active {
+                st.fullscreen_video = false;
+            }
+            (st.active, st.playing, st.loading)
+        };
+        if !active {
+            return;
+        }
+        {
+            let mut ui = self.overlay_ui.lock().unwrap();
+            ui.pressed = None;
+            ui.arm_auto_hide(playing, loading, now);
+        }
+        {
+            let mut sync = self.fullscreen_sync.lock().unwrap();
+            sync.awaiting_idr = false;
+            sync.overlay_until = None;
+            sync.live_mode = LiveOverlayMode::Visible;
+        }
+        self.fullscreen_flag.store(false, Ordering::Release);
+        self.live_overlay_flag.store(true, Ordering::Release);
+        self.overlay_repaint_needed.store(true, Ordering::Release);
+        self.overlay_force_idr.store(true, Ordering::Release);
+        self.wake_overlay_thread();
     }
 
     fn request_fullscreen_on_next_idr(&self) {
         let mut sync = self.fullscreen_sync.lock().unwrap();
         sync.overlay_until = None;
         sync.awaiting_idr = true;
+        sync.live_mode = LiveOverlayMode::Hidden;
+        self.live_overlay_flag.store(false, Ordering::Release);
     }
 
     fn deliver_video_frame(&self, frame: Frame, position_ms: u64, width: u32, height: u32) {
-        {
+        let now = Instant::now();
+        *self.last_live_frame_at.lock().unwrap() = Some(now);
+        let (playing, loading) = {
             let mut st = self.state.lock().unwrap();
             st.loading = false;
             st.position_ms = if st.duration_ms > 0 {
@@ -404,10 +537,100 @@ impl EngineCore {
                 st.width = width;
                 st.height = height;
             }
+            (st.playing, st.loading)
+        };
+
+        let mode = self.fullscreen_sync.lock().unwrap().live_mode;
+        match mode {
+            LiveOverlayMode::Visible | LiveOverlayMode::ExitingOnNextIdr => {
+                let effective_mode = if mode == LiveOverlayMode::Visible {
+                    let expired = self
+                        .overlay_ui
+                        .lock()
+                        .unwrap()
+                        .check_auto_hide(playing, loading, now);
+                    if expired {
+                        self.fullscreen_sync.lock().unwrap().live_mode =
+                            LiveOverlayMode::ExitingOnNextIdr;
+                        LiveOverlayMode::ExitingOnNextIdr
+                    } else {
+                        LiveOverlayMode::Visible
+                    }
+                } else {
+                    LiveOverlayMode::ExitingOnNextIdr
+                };
+
+                if effective_mode == LiveOverlayMode::ExitingOnNextIdr && frame.is_idr {
+                    {
+                        let mut comp = self.compositor.lock().unwrap();
+                        comp.record_passthrough_au(&frame.data, true);
+                    }
+                    {
+                        let mut sync = self.fullscreen_sync.lock().unwrap();
+                        sync.live_mode = LiveOverlayMode::Hidden;
+                        sync.awaiting_idr = false;
+                        sync.overlay_until = None;
+                    }
+                    self.live_overlay_flag.store(false, Ordering::Release);
+                    self.fullscreen_flag.store(true, Ordering::Release);
+                    self.overlay_repaint_needed.store(false, Ordering::Release);
+                    let pts = self.alloc_output_pts(Some(frame.pts_90khz));
+                    let out = Frame {
+                        pts_90khz: pts,
+                        ..frame
+                    };
+                    if self.ring.active_source() != VideoSource::Youtube {
+                        self.ring.set_active_source(VideoSource::Youtube);
+                    }
+                    self.ring.push_from(VideoSource::Youtube, out);
+                    let mut st = self.state.lock().unwrap();
+                    st.fullscreen_video = true;
+                    st.frames_forwarded += 1;
+                    return;
+                }
+
+                let info = self.overlay_info_snapshot(now);
+                let force_idr = self.overlay_force_idr.swap(false, Ordering::AcqRel);
+                let pts = self.alloc_output_pts(Some(frame.pts_90khz));
+                let comp_frame = {
+                    let mut comp = self.compositor.lock().unwrap();
+                    comp.composite_live_frame(&frame.data, frame.is_idr, pts, force_idr, &info)
+                };
+                self.overlay_repaint_needed.store(false, Ordering::Release);
+                if let Some(out) = comp_frame {
+                    if self.ring.active_source() != VideoSource::Youtube {
+                        self.ring.set_active_source(VideoSource::Youtube);
+                    }
+                    self.ring.push_from(VideoSource::Youtube, out);
+                    self.state.lock().unwrap().frames_forwarded += 1;
+                } else {
+                    let out = Frame {
+                        pts_90khz: pts,
+                        ..frame
+                    };
+                    if self.ring.active_source() != VideoSource::Youtube {
+                        self.ring.set_active_source(VideoSource::Youtube);
+                    }
+                    self.ring.push_from(VideoSource::Youtube, out);
+                    self.state.lock().unwrap().frames_forwarded += 1;
+                }
+                return;
+            }
+            LiveOverlayMode::Hidden => {}
+        }
+
+        {
+            let mut comp = self.compositor.lock().unwrap();
+            comp.record_passthrough_au(&frame.data, frame.is_idr);
         }
 
         if self.fullscreen_flag.load(Ordering::Acquire) {
-            self.ring.push_from(VideoSource::Youtube, frame);
+            let pts = self.alloc_output_pts(Some(frame.pts_90khz));
+            let out = Frame {
+                pts_90khz: pts,
+                ..frame
+            };
+            self.ring.push_from(VideoSource::Youtube, out);
             self.state.lock().unwrap().frames_forwarded += 1;
             return;
         }
@@ -415,15 +638,20 @@ impl EngineCore {
         let mut sync = self.fullscreen_sync.lock().unwrap();
         if !sync.awaiting_idr {
             if let Some(deadline) = sync.overlay_until {
-                if Instant::now() >= deadline && self.state.lock().unwrap().playing {
+                if now >= deadline && self.state.lock().unwrap().playing {
                     sync.overlay_until = None;
                     sync.awaiting_idr = true;
                 }
             }
         }
         if sync.awaiting_idr && frame.is_idr {
+            let pts = self.alloc_output_pts(Some(frame.pts_90khz));
+            let out = Frame {
+                pts_90khz: pts,
+                ..frame
+            };
             self.ring.set_active_source(VideoSource::Youtube);
-            self.ring.push_from(VideoSource::Youtube, frame);
+            self.ring.push_from(VideoSource::Youtube, out);
             self.fullscreen_flag.store(true, Ordering::Release);
             sync.awaiting_idr = false;
             sync.overlay_until = None;
@@ -444,8 +672,15 @@ impl EngineCore {
             let mut sync = self.fullscreen_sync.lock().unwrap();
             sync.awaiting_idr = false;
             sync.overlay_until = None;
+            sync.live_mode = LiveOverlayMode::Hidden;
         }
         self.fullscreen_flag.store(false, Ordering::Release);
+        self.live_overlay_flag.store(false, Ordering::Release);
+        self.overlay_repaint_needed.store(false, Ordering::Release);
+        self.overlay_force_idr.store(false, Ordering::Release);
+        *self.overlay_ui.lock().unwrap() = YtOverlayUi::default();
+        self.compositor.lock().unwrap().reset_stream(true);
+        *self.last_live_frame_at.lock().unwrap() = None;
         if self.ring.active_source() == VideoSource::Youtube {
             self.ring.set_active_source(VideoSource::TestPattern);
         }
@@ -464,6 +699,7 @@ impl EngineCore {
         st.width = 0;
         st.height = 0;
         st.codec_label.clear();
+        self.wake_overlay_thread();
     }
 }
 
@@ -473,6 +709,7 @@ impl Drop for EngineDropGuard {
     fn drop(&mut self) {
         self.0.stop.store(true, Ordering::Release);
         self.0.wake.1.notify_all();
+        self.0.wake_overlay_thread();
         self.0.stop_all();
     }
 }
@@ -507,7 +744,14 @@ impl YoutubeHandle {
         let core = Arc::new(EngineCore {
             state: Mutex::new(initial_state),
             fullscreen_flag: AtomicBool::new(false),
+            live_overlay_flag: AtomicBool::new(false),
+            aa_connected_flag: AtomicBool::new(false),
             fullscreen_sync: Mutex::new(FullscreenSync::default()),
+            overlay_ui: Mutex::new(YtOverlayUi::default()),
+            compositor: Mutex::new(LiveOverlayCompositor::new()),
+            overlay_repaint_needed: AtomicBool::new(false),
+            overlay_force_idr: AtomicBool::new(false),
+            overlay_wake: (Mutex::new(()), Condvar::new()),
             ring,
             audio_ring,
             aa,
@@ -525,6 +769,8 @@ impl YoutubeHandle {
             clock_sync_started: AtomicBool::new(false),
             pts_base_90khz: AtomicU64::new(0),
             last_pts_90khz: AtomicU64::new(0),
+            delivered_pts_90khz: AtomicU64::new(0),
+            last_live_frame_at: Mutex::new(None),
             wake: (Mutex::new(()), Condvar::new()),
         });
 
@@ -535,6 +781,12 @@ impl YoutubeHandle {
             .name("cp2aa-yt-net".into())
             .spawn(move || run_net_monitor(net_core))
             .expect("spawn cp2aa-yt-net");
+
+        let ov_core = core.clone();
+        std::thread::Builder::new()
+            .name("cp2aa-yt-ov".into())
+            .spawn(move || run_live_overlay_loop(ov_core))
+            .expect("spawn cp2aa-yt-ov");
 
         let ctrl_core = core.clone();
         std::thread::Builder::new()
@@ -560,6 +812,109 @@ impl YoutubeHandle {
 
     pub fn is_fullscreen_video(&self) -> bool {
         self.core.fullscreen_flag.load(Ordering::Acquire)
+    }
+
+    pub fn is_live_overlay_visible(&self) -> bool {
+        self.core.live_overlay_flag.load(Ordering::Acquire)
+    }
+
+    pub fn is_video_output_active(&self) -> bool {
+        self.core.fullscreen_flag.load(Ordering::Acquire)
+            || self.core.live_overlay_flag.load(Ordering::Acquire)
+    }
+
+    pub fn set_aa_connected(&self, connected: bool) {
+        let prev = self
+            .core
+            .aa_connected_flag
+            .swap(connected, Ordering::AcqRel);
+        if prev != connected && self.is_live_overlay_visible() {
+            self.core
+                .overlay_repaint_needed
+                .store(true, Ordering::Release);
+            self.core.wake_overlay_thread();
+        }
+    }
+
+    pub fn show_live_overlay(&self) {
+        self.core.show_live_overlay_internal();
+    }
+
+    pub fn exit_to_hud_browse(&self) {
+        self.core.enter_overlay(false);
+    }
+
+    pub fn request_idr(&self) {
+        if self.is_live_overlay_visible() {
+            self.core.overlay_force_idr.store(true, Ordering::Release);
+            self.core
+                .overlay_repaint_needed
+                .store(true, Ordering::Release);
+            self.core.wake_overlay_thread();
+        }
+    }
+
+    pub fn on_overlay_touch(
+        &self,
+        down: bool,
+        x: u32,
+        y: u32,
+        max_x: u32,
+        max_y: u32,
+    ) -> Option<YtOverlayAction> {
+        let now = Instant::now();
+        let (playing, loading, duration_ms) = {
+            let st = self.core.state.lock().unwrap();
+            (st.playing, st.loading, st.duration_ms)
+        };
+        let is_live = self
+            .core
+            .playback
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|p| p.extracted.as_ref())
+            .is_some_and(|e| e.stream.is_live);
+        let aa_connected = self.core.aa_connected_flag.load(Ordering::Acquire);
+
+        let (changed, action) = {
+            let mut ui = self.core.overlay_ui.lock().unwrap();
+            ui.on_touch(
+                down,
+                x,
+                y,
+                max_x,
+                max_y,
+                duration_ms,
+                playing,
+                loading,
+                is_live,
+                aa_connected,
+                now,
+            )
+        };
+
+        // Any interaction during ExitingOnNextIdr re-promotes back to Visible cleanly.
+        {
+            let mut sync = self.core.fullscreen_sync.lock().unwrap();
+            if sync.live_mode == LiveOverlayMode::ExitingOnNextIdr {
+                sync.live_mode = LiveOverlayMode::Visible;
+            }
+        }
+
+        if let Some(YtOverlayAction::Dismiss) = action {
+            self.core.fullscreen_sync.lock().unwrap().live_mode = LiveOverlayMode::ExitingOnNextIdr;
+            self.core.wake_overlay_thread();
+            return None;
+        }
+
+        if changed || action.is_some() {
+            self.core
+                .overlay_repaint_needed
+                .store(true, Ordering::Release);
+            self.core.wake_overlay_thread();
+        }
+        action
     }
 
     pub fn send_cmd(&self, cmd: YoutubeCmd) -> Result<(), String> {
@@ -912,6 +1267,75 @@ pub(crate) fn resolve_js_runtime_arg() -> String {
     resolve_js_runtime_arg_at(Path::new(DENO_BIN_PATH))
 }
 
+fn run_live_overlay_loop(core: Arc<EngineCore>) {
+    while !core.stop.load(Ordering::Acquire) {
+        let live_ov = core.live_overlay_flag.load(Ordering::Acquire);
+        let (playing, loading) = {
+            let st = core.state.lock().unwrap();
+            (st.playing, st.loading)
+        };
+        let now = Instant::now();
+
+        if live_ov {
+            let expired = {
+                let mut ui = core.overlay_ui.lock().unwrap();
+                ui.check_auto_hide(playing, loading, now)
+            };
+            if expired {
+                let mut sync = core.fullscreen_sync.lock().unwrap();
+                if sync.live_mode == LiveOverlayMode::Visible {
+                    sync.live_mode = LiveOverlayMode::ExitingOnNextIdr;
+                }
+            }
+
+            let repaint = core.overlay_repaint_needed.load(Ordering::Acquire);
+            let force_idr = core.overlay_force_idr.load(Ordering::Acquire);
+            let recent_live = core
+                .last_live_frame_at
+                .lock()
+                .unwrap()
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(45));
+            let need_frozen_emit = force_idr || !playing || loading || (repaint && !recent_live);
+
+            if need_frozen_emit && (!playing || loading || !recent_live || force_idr) {
+                let info = core.overlay_info_snapshot(now);
+                let idr_now = core.overlay_force_idr.swap(false, Ordering::AcqRel);
+                let has_frame = {
+                    let mut comp = core.compositor.lock().unwrap();
+                    if comp.has_frozen_frame() {
+                        let pts = core.alloc_output_pts(None);
+                        comp.composite_frozen_frame(pts, idr_now, &info)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(frame) = has_frame {
+                    core.overlay_repaint_needed.store(false, Ordering::Release);
+                    if core.ring.active_source() != VideoSource::Youtube {
+                        core.ring.set_active_source(VideoSource::Youtube);
+                    }
+                    core.ring.push_from(VideoSource::Youtube, frame);
+                }
+            }
+        }
+
+        let wait_for = if live_ov {
+            if !playing || loading {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_millis(120)
+            }
+        } else {
+            Duration::from_secs(2)
+        };
+        let (m, cv) = &core.overlay_wake;
+        let g = m.lock().unwrap();
+        if !core.stop.load(Ordering::Acquire) {
+            let _ = cv.wait_timeout(g, wait_for);
+        }
+    }
+}
+
 fn run_control_loop(core: Arc<EngineCore>, cmd_rx: mpsc::Receiver<YoutubeCmd>) {
     while !core.stop.load(Ordering::Acquire) {
         let cmd = match cmd_rx.recv_timeout(Duration::from_millis(250)) {
@@ -949,11 +1373,22 @@ fn run_control_loop(core: Arc<EngineCore>, cmd_rx: mpsc::Receiver<YoutubeCmd>) {
                     0,
                     None,
                     true,
+                    false,
                 );
             }
             YoutubeCmd::PlayUrl { url } => match normalize_youtube_target(&url) {
                 Ok((vid, normalized_url)) => {
-                    start_or_seek_playback(&core, normalized_url, vid, None, None, 0, None, true);
+                    start_or_seek_playback(
+                        &core,
+                        normalized_url,
+                        vid,
+                        None,
+                        None,
+                        0,
+                        None,
+                        true,
+                        false,
+                    );
                 }
                 Err(e) => {
                     core.state.lock().unwrap().last_error = Some(e.to_string());
@@ -970,8 +1405,11 @@ fn run_control_loop(core: Arc<EngineCore>, cmd_rx: mpsc::Receiver<YoutubeCmd>) {
                 if playing {
                     pause_playback(&core);
                 } else {
-                    resume_playback(&core, false);
-                    core.enter_overlay(true);
+                    let preserve_ov = core.live_overlay_flag.load(Ordering::Acquire);
+                    resume_playback(&core, !preserve_ov, preserve_ov);
+                    if !preserve_ov {
+                        core.enter_overlay(true);
+                    }
                 }
             }
             YoutubeCmd::Pause => {
@@ -981,67 +1419,29 @@ fn run_control_loop(core: Arc<EngineCore>, cmd_rx: mpsc::Receiver<YoutubeCmd>) {
             }
             YoutubeCmd::Resume => {
                 if core.state.lock().unwrap().active && !core.state.lock().unwrap().playing {
-                    resume_playback(&core, true);
+                    let preserve_ov = core.live_overlay_flag.load(Ordering::Acquire);
+                    resume_playback(&core, !preserve_ov, preserve_ov);
                 }
             }
             YoutubeCmd::Stop => {
                 core.stop_all();
             }
             YoutubeCmd::SeekRel { delta_ms } => {
-                let (active, playing, pos_ms, dur_ms) = {
+                let (pos_ms, dur_ms) = {
                     let st = core.state.lock().unwrap();
-                    (st.active, st.playing, st.position_ms, st.duration_ms)
+                    (st.position_ms, st.duration_ms)
                 };
-                let is_live = core
-                    .playback
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .and_then(|p| p.extracted.as_ref())
-                    .is_some_and(|e| e.stream.is_live);
-                if !active || is_live {
-                    continue;
-                }
                 let target_ms = compute_seek_target(pos_ms, delta_ms, dur_ms);
-                let cached = core.playback.lock().unwrap().as_ref().and_then(|p| {
-                    let fresh = p
-                        .extracted_at
-                        .is_some_and(|t| t.elapsed() < Duration::from_secs(4 * 3600));
-                    if fresh {
-                        p.extracted.clone().map(|ex| (p.url.clone(), ex))
-                    } else {
-                        None
-                    }
-                });
-                let fallback_url = core
-                    .playback
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|p| p.url.clone());
-                let Some(url) = cached.as_ref().map(|(u, _)| u.clone()).or(fallback_url) else {
-                    continue;
-                };
-                if playing {
-                    let (vid, title, channel) = {
-                        let st = core.state.lock().unwrap();
-                        (st.video_id.clone(), st.title.clone(), st.channel.clone())
-                    };
-                    start_or_seek_playback(
-                        &core,
-                        url,
-                        vid,
-                        title,
-                        channel,
-                        target_ms,
-                        cached.map(|(_, ex)| ex),
-                        false,
-                    );
-                    core.enter_overlay(true);
+                execute_seek(&core, target_ms);
+            }
+            YoutubeCmd::SeekTo { position_ms } => {
+                let dur_ms = core.state.lock().unwrap().duration_ms;
+                let target_ms = if dur_ms > 0 {
+                    position_ms.min(dur_ms.saturating_sub(1_000))
                 } else {
-                    core.audio_ring.clear();
-                    core.state.lock().unwrap().position_ms = target_ms;
-                }
+                    position_ms
+                };
+                execute_seek(&core, target_ms);
             }
             YoutubeCmd::ShowOverlay => {
                 core.enter_overlay(true);
@@ -1057,7 +1457,7 @@ fn run_control_loop(core: Arc<EngineCore>, cmd_rx: mpsc::Receiver<YoutubeCmd>) {
                 if active && playing {
                     core.request_fullscreen_on_next_idr();
                 } else if active && !playing {
-                    resume_playback(&core, false);
+                    resume_playback(&core, true, false);
                     core.request_fullscreen_on_next_idr();
                 }
             }
@@ -1084,9 +1484,18 @@ fn run_control_loop(core: Arc<EngineCore>, cmd_rx: mpsc::Receiver<YoutubeCmd>) {
                         .as_ref()
                         .map(|p| p.url.clone())
                     {
+                        let preserve_ov = core.live_overlay_flag.load(Ordering::Acquire);
                         if playing {
                             start_or_seek_playback(
-                                &core, url, vid, title, channel, pos_ms, None, true,
+                                &core,
+                                url,
+                                vid,
+                                title,
+                                channel,
+                                pos_ms,
+                                None,
+                                !preserve_ov,
+                                preserve_ov,
                             );
                         } else if let Some(pb) = core.playback.lock().unwrap().as_mut() {
                             pb.extracted = None;
@@ -1098,6 +1507,70 @@ fn run_control_loop(core: Arc<EngineCore>, cmd_rx: mpsc::Receiver<YoutubeCmd>) {
         }
     }
     core.stop_all();
+}
+
+fn execute_seek(core: &Arc<EngineCore>, target_ms: u64) {
+    let (active, playing) = {
+        let st = core.state.lock().unwrap();
+        (st.active, st.playing)
+    };
+    let is_live = core
+        .playback
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|p| p.extracted.as_ref())
+        .is_some_and(|e| e.stream.is_live);
+    if !active || is_live {
+        return;
+    }
+    let cached = core.playback.lock().unwrap().as_ref().and_then(|p| {
+        let fresh = p
+            .extracted_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(4 * 3600));
+        if fresh {
+            p.extracted.clone().map(|ex| (p.url.clone(), ex))
+        } else {
+            None
+        }
+    });
+    let fallback_url = core
+        .playback
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|p| p.url.clone());
+    let Some(url) = cached.as_ref().map(|(u, _)| u.clone()).or(fallback_url) else {
+        return;
+    };
+    let preserve_ov = core.live_overlay_flag.load(Ordering::Acquire);
+    if playing {
+        let (vid, title, channel) = {
+            let st = core.state.lock().unwrap();
+            (st.video_id.clone(), st.title.clone(), st.channel.clone())
+        };
+        start_or_seek_playback(
+            core,
+            url,
+            vid,
+            title,
+            channel,
+            target_ms,
+            cached.map(|(_, ex)| ex),
+            !preserve_ov,
+            preserve_ov,
+        );
+        if !preserve_ov {
+            core.enter_overlay(true);
+        }
+    } else {
+        core.audio_ring.clear();
+        core.state.lock().unwrap().position_ms = target_ms;
+        if preserve_ov {
+            core.overlay_repaint_needed.store(true, Ordering::Release);
+            core.wake_overlay_thread();
+        }
+    }
 }
 
 fn compute_seek_target(pos_ms: u64, delta_ms: i64, dur_ms: u64) -> u64 {
@@ -1119,14 +1592,44 @@ fn pause_playback(core: &Arc<EngineCore>) {
     core.kill_child_only();
     core.reap_child_and_socket();
     core.audio_ring.clear();
-    core.enter_overlay(false);
-    let mut st = core.state.lock().unwrap();
-    st.playing = false;
-    st.loading = false;
-    st.fullscreen_video = false;
+    let keep_live_ov = core.live_overlay_flag.load(Ordering::Acquire)
+        || core.compositor.lock().unwrap().has_frozen_frame();
+    if keep_live_ov {
+        {
+            let mut st = core.state.lock().unwrap();
+            st.playing = false;
+            st.loading = false;
+            st.fullscreen_video = false;
+        }
+        {
+            let mut sync = core.fullscreen_sync.lock().unwrap();
+            sync.awaiting_idr = false;
+            sync.overlay_until = None;
+            sync.live_mode = LiveOverlayMode::Visible;
+        }
+        core.overlay_ui.lock().unwrap().hide_until = None;
+        core.fullscreen_flag.store(false, Ordering::Release);
+        core.live_overlay_flag.store(true, Ordering::Release);
+        core.overlay_repaint_needed.store(true, Ordering::Release);
+        core.overlay_force_idr.store(true, Ordering::Release);
+        if core.ring.active_source() != VideoSource::Youtube {
+            core.ring.set_active_source(VideoSource::Youtube);
+        }
+        core.wake_overlay_thread();
+    } else {
+        core.enter_overlay(false);
+        let mut st = core.state.lock().unwrap();
+        st.playing = false;
+        st.loading = false;
+        st.fullscreen_video = false;
+    }
 }
 
-fn resume_playback(core: &Arc<EngineCore>, enter_fullscreen_on_ready: bool) {
+fn resume_playback(
+    core: &Arc<EngineCore>,
+    enter_fullscreen_on_ready: bool,
+    preserve_live_overlay: bool,
+) {
     let Some(url) = core
         .playback
         .lock()
@@ -1165,6 +1668,7 @@ fn resume_playback(core: &Arc<EngineCore>, enter_fullscreen_on_ready: bool) {
         pos_ms,
         cached,
         enter_fullscreen_on_ready,
+        preserve_live_overlay,
     );
 }
 
@@ -1178,6 +1682,7 @@ fn start_or_seek_playback(
     start_ms: u64,
     cached_extract: Option<ExtractedMedia>,
     enter_fullscreen_on_ready: bool,
+    preserve_live_overlay: bool,
 ) {
     let my_gen = core.play_gen.fetch_add(1, Ordering::AcqRel) + 1;
     core.cancel_active_pacer();
@@ -1185,6 +1690,10 @@ fn start_or_seek_playback(
     core.reap_child_and_socket();
     core.audio_ring.clear();
     core.engage_aa_audio();
+    core.compositor
+        .lock()
+        .unwrap()
+        .reset_stream(!preserve_live_overlay);
 
     {
         let mut pb = core.playback.lock().unwrap();
@@ -1195,15 +1704,33 @@ fn start_or_seek_playback(
         });
     }
 
-    {
-        let mut sync = core.fullscreen_sync.lock().unwrap();
-        sync.awaiting_idr = enter_fullscreen_on_ready;
-        sync.overlay_until =
-            (!enter_fullscreen_on_ready).then(|| Instant::now() + OVERLAY_AUTO_HIDE_DELAY);
-    }
-    core.fullscreen_flag.store(false, Ordering::Release);
-    if core.ring.active_source() == VideoSource::Youtube {
-        core.ring.set_active_source(VideoSource::TestPattern);
+    if preserve_live_overlay {
+        {
+            let mut sync = core.fullscreen_sync.lock().unwrap();
+            sync.awaiting_idr = false;
+            sync.overlay_until = None;
+            sync.live_mode = LiveOverlayMode::Visible;
+        }
+        core.overlay_ui.lock().unwrap().hide_until = None;
+        core.fullscreen_flag.store(false, Ordering::Release);
+        core.live_overlay_flag.store(true, Ordering::Release);
+        core.overlay_repaint_needed.store(true, Ordering::Release);
+        if core.ring.active_source() != VideoSource::Youtube {
+            core.ring.set_active_source(VideoSource::Youtube);
+        }
+    } else {
+        {
+            let mut sync = core.fullscreen_sync.lock().unwrap();
+            sync.awaiting_idr = enter_fullscreen_on_ready;
+            sync.overlay_until =
+                (!enter_fullscreen_on_ready).then(|| Instant::now() + OVERLAY_AUTO_HIDE_DELAY);
+            sync.live_mode = LiveOverlayMode::Hidden;
+        }
+        core.fullscreen_flag.store(false, Ordering::Release);
+        core.live_overlay_flag.store(false, Ordering::Release);
+        if core.ring.active_source() == VideoSource::Youtube {
+            core.ring.set_active_source(VideoSource::TestPattern);
+        }
     }
 
     {
@@ -1223,6 +1750,9 @@ fn start_or_seek_playback(
             st.height = ex.stream.height;
         }
         st.last_error = None;
+    }
+    if preserve_live_overlay {
+        core.wake_overlay_thread();
     }
 
     let worker_core = core.clone();
@@ -4180,7 +4710,7 @@ pub fn build_ffmpeg_args_with_net(
                 "-bf",
                 "0",
                 "-g",
-                "50",
+                "30",
                 "-x264-params",
                 "ref=1:cabac=0:bframes=0:scenecut=0",
                 "-pix_fmt",
@@ -4709,7 +5239,7 @@ bnep0\t00000000\t012BA8C0\t0003\t0\t0\t200\t00000000\t0\t0\t0
         assert!(t_args.windows(2).any(|w| w == ["-profile:v", "baseline"]));
         assert!(t_args.windows(2).any(|w| w == ["-level", "3.0"]));
         assert!(t_args.windows(2).any(|w| w == ["-bf", "0"]));
-        assert!(t_args.windows(2).any(|w| w == ["-g", "50"]));
+        assert!(t_args.windows(2).any(|w| w == ["-g", "30"]));
         assert!(t_args
             .windows(2)
             .any(|w| w == ["-x264-params", "ref=1:cabac=0:bframes=0:scenecut=0"]));
@@ -5281,6 +5811,17 @@ fe800000000000000000000000000000 40 00000000000000000000000000000000 00 00000000
         }
         assert_eq!(handle.status().position_ms, 25_000);
         assert_eq!(audio.stats().media_frames_buffered, 0);
+
+        handle
+            .send_cmd(YoutubeCmd::SeekTo {
+                position_ms: 82_500,
+            })
+            .unwrap();
+        let deadline2 = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline2 && handle.status().position_ms != 82_500 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(handle.status().position_ms, 82_500);
 
         stop.store(true, Ordering::Release);
     }

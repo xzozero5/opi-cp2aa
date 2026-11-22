@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>OPi-CP2AA v0.8.7</title>
+<title>OPi-CP2AA v0.8.8</title>
 <style>
   :root {
     color-scheme: dark;
@@ -60,7 +60,7 @@
 <body>
 <header>
   <h1>OPi-CP2AA</h1>
-  <span class="pill" id="ver">v0.8.7</span>
+  <span class="pill" id="ver">v0.8.8</span>
   <span class="pill" id="conn">connecting…</span>
   <span class="pill" id="phase">—</span>
   <span class="pill" id="aapill">aa: —</span>
@@ -88,14 +88,15 @@
       <label>Resolution <select id="res" onchange="patchRes(this.value)"><option value="800x480">800x480 (MG3)</option><option value="1280x720">1280x720</option></select></label>
       <label>FPS <select id="fps" onchange="patch({fps:+this.value})"><option>30</option><option>60</option></select></label>
       <label>AA DPI <input id="dpi" type="number" min="80" max="400" style="width:70px" onchange="patch({aa_dpi:+this.value})"></label>
+      <label>Margin H <input id="margin_px" type="number" min="0" max="240" step="2" style="width:70px" onchange="patch({margin_px:+this.value})"></label>
     </div>
     <div class="row" style="margin-top:8px">
-      <button class="acc" onclick="applyDisplayPreset(800,480,30,140)">800x480 Landscape (140 DPI · Default)</button>
-      <button onclick="applyDisplayPreset(800,480,30,160)">800x480 Large UI (160 DPI)</button>
-      <button onclick="applyDisplayPreset(1280,720,30,220)">1280x720 HD 16:9 (220 DPI)</button>
-      <button onclick="applyDisplayPreset(1280,720,30,200)">1280x720 HD Wide (200 DPI)</button>
+      <button class="acc" onclick="applyDisplayPreset(800,480,30,140,80)">800x480 Right Rail (140 DPI · Default)</button>
+      <button onclick="applyDisplayPreset(800,480,30,140,0)">800x480 Full (140 DPI)</button>
+      <button onclick="applyDisplayPreset(1280,720,30,200,100)">1280x720 Right Rail (200 DPI)</button>
+      <button onclick="applyDisplayPreset(1280,720,30,220,0)">1280x720 Full (220 DPI)</button>
     </div>
-    <div class="t" style="margin-top:6px">Right-side AA taskbar: turn OFF <b>Taskbar widgets</b> in Android Auto settings on phone (RHD enabled).</div>
+    <div class="t" style="margin-top:6px">Right Rail presets apply a top/bottom margin (<code>margin_px</code>) to create a ≥2.0:1 widescreen viewport so AA Coolwalk docks its taskbar on the right (RHD). Wireless AA auto-reconnects within seconds.</div>
     <div class="row" style="margin-top:10px">
       <input id="aaaddr" placeholder="192.168.50.x:5277 (optional)" style="flex:1;min-width:180px">
       <button class="acc" onclick="dialAa()">Wi-Fi Dial AA</button>
@@ -210,7 +211,7 @@
             <label><input id="cp_mic" type="checkbox"> Car Mic</label>
             <label><input id="cp_direct" type="checkbox"> Direct Dial</label>
           </div>
-          <div id="cp_profile_note" class="t mono" style="margin-top:10px;font-size:12px">v0.8.7 Auto-Step (schema 56, 4 profiles): P0 carlinkitFull (single-reset + NTB 12288/15224 + defer NCM post-auth + minimal quirks) · P1 singleReset+fastNcm · P2 stdReset+ncmDefer · P3 ntbIphoneOnly-control</div>
+          <div id="cp_profile_note" class="t mono" style="margin-top:10px;font-size:12px">v0.8.8 Auto-Step (schema 56, 4 profiles): P0 carlinkitFull (single-reset + NTB 12288/15224 + defer NCM post-auth + minimal quirks) · P1 singleReset+fastNcm · P2 stdReset+ncmDefer · P3 ntbIphoneOnly-control</div>
           <div class="row" style="margin-top:10px">
             <label>Invite wait ms <input id="cp_wait" type="number" style="width:72px"></label>
             <label>Power mA <input id="cp_pwr" type="number" style="width:72px"></label>
@@ -304,7 +305,7 @@ function renderYoutube(y){
 async function refresh(){
   try{
     const t = await (await fetch('/api/status')).json();
-    $('#ver').textContent = 'v' + (t.version || '0.8.7');
+    $('#ver').textContent = 'v' + (t.version || '0.8.8');
     $('#phase').textContent = t.phase;
     $('#mode').textContent = t.usb_mode;
     const aa = t.aa || {};
@@ -337,7 +338,7 @@ async function refresh(){
 async function loadCfg(){
   try{
     const c = await (await fetch('/api/config')).json();
-    $('#fps').value=c.fps; $('#dpi').value=c.aa_dpi;
+    $('#fps').value=c.fps; $('#dpi').value=c.aa_dpi; $('#margin_px').value=c.margin_px ?? 80;
     $('#res').value = (c.screen_w>=1280)?'1280x720':'800x480';
   }catch(e){}
   try{
@@ -376,7 +377,7 @@ async function loadAutoStep(){
     const a = await (await fetch('/api/carplay/autostep')).json();
     const state = a.locked ? 'LOCKED' : (a.in_flight ? 'in-flight' : 'idle');
     const list = (a.profiles || []).map(p => `P${p.index} ${p.name}`).join(' · ');
-    $('#cp_profile_note').textContent = `v${a.version || '0.8.7'} schema=${a.schema} · active P${a.profile} (${a.profile_name}) [${state}]` + (list ? ` · ${list}` : '');
+    $('#cp_profile_note').textContent = `v${a.version || '0.8.8'} schema=${a.schema} · active P${a.profile} (${a.profile_name}) [${state}]` + (list ? ` · ${list}` : '');
   }catch(e){}
 }
 async function saveCpCfg(restart, resetAuto){
@@ -420,11 +421,12 @@ async function toggleAuxLog(url){
 async function patch(obj){ const r = await fetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(obj)});
   msg(r.ok?'saved (reconnecting AA if active)':('config error: '+await r.text())); }
 function patchRes(v){ const [w,h]=v.split('x').map(Number); patch({screen_w:w,screen_h:h}); }
-function applyDisplayPreset(w,h,fps,dpi){
+function applyDisplayPreset(w,h,fps,dpi,margin_px){
   $('#res').value = (w>=1280)?'1280x720':'800x480';
   $('#fps').value = String(fps);
   $('#dpi').value = String(dpi);
-  patch({screen_w:w,screen_h:h,fps:fps,aa_dpi:dpi});
+  $('#margin_px').value = String(margin_px);
+  patch({screen_w:w,screen_h:h,fps:fps,aa_dpi:dpi,margin_px:margin_px});
 }
 async function uploadAaCert(){
   const c=$('#aacrt').files[0], k=$('#aakey').files[0];

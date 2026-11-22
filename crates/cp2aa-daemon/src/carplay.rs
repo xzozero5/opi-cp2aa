@@ -3,9 +3,10 @@
 //! mode events directly into the Android Auto sink (`AaBridgeHandle`), and bridges live Android
 //! Auto PCM audio into CarPlay `MainAudio` (`type=100` `S16BE` RTP).
 
-use crate::hud::{HudActionDeps, HudHandle};
+use crate::hud::{HudAction, HudActionDeps, HudHandle};
 use crate::state::{SessionPhase, SharedState, UsbRole};
-use crate::youtube::YoutubeHandle;
+use crate::youtube::{YoutubeCmd, YoutubeHandle, YoutubeQuality};
+use crate::yt_overlay::YtOverlayAction;
 use aa_sink::{AaBridgeHandle, AaInputCmd};
 use bridge_core::ring::VideoRing;
 use bridge_core::AudioRing;
@@ -144,10 +145,12 @@ fn dispatch_car_inputs(
                 max_y,
             } => {
                 let yt_full_now = youtube.is_some_and(YoutubeHandle::is_fullscreen_video);
+                let yt_live_ov_now = youtube.is_some_and(YoutubeHandle::is_live_overlay_visible);
                 let aa_streaming_now = aa.is_some_and(AaBridgeHandle::is_streaming);
                 let screen_active_now = car.is_screen_active();
                 match select_touch_route(
                     yt_full_now,
+                    yt_live_ov_now,
                     aa_streaming_now,
                     screen_active_now,
                     down,
@@ -157,15 +160,19 @@ fn dispatch_car_inputs(
                         touch.clear_if_down();
                         *yt_wake_suppress_up = true;
                         if let Some(yt) = youtube {
-                            yt.show_overlay();
-                        }
-                        if let Some((hud_h, _)) = hud {
-                            hud_h.open_youtube_overlay();
-                            hud_h.request_idr();
+                            yt.show_live_overlay();
                         }
                     }
                     TouchRoute::SuppressWakeLift => {
                         *yt_wake_suppress_up = false;
+                    }
+                    TouchRoute::YoutubeLiveOverlay => {
+                        touch.clear_if_down();
+                        if let Some(yt) = youtube {
+                            if let Some(act) = yt.on_overlay_touch(down, x, y, max_x, max_y) {
+                                execute_live_overlay_action(yt, hud, act);
+                            }
+                        }
                     }
                     TouchRoute::AndroidAuto => {
                         *yt_wake_suppress_up = false;
@@ -219,10 +226,67 @@ fn dispatch_car_inputs(
     }
 }
 
+fn execute_live_overlay_action(
+    yt: &YoutubeHandle,
+    hud: Option<&(HudHandle, HudActionDeps)>,
+    action: YtOverlayAction,
+) {
+    match action {
+        YtOverlayAction::PlayPause => {
+            let _ = yt.send_cmd(YoutubeCmd::PlayPause);
+        }
+        YtOverlayAction::SeekRel(delta_ms) => {
+            let _ = yt.send_cmd(YoutubeCmd::SeekRel { delta_ms });
+        }
+        YtOverlayAction::SeekTo(position_ms) => {
+            let _ = yt.send_cmd(YoutubeCmd::SeekTo { position_ms });
+        }
+        YtOverlayAction::CycleQuality => {
+            let cur = yt.status().quality;
+            let next = match cur {
+                YoutubeQuality::Auto => YoutubeQuality::Smooth360p,
+                YoutubeQuality::Smooth360p => YoutubeQuality::Sharp480p,
+                YoutubeQuality::Sharp480p => YoutubeQuality::Auto,
+            };
+            let _ = yt.send_cmd(YoutubeCmd::SetQuality { quality: next });
+        }
+        YtOverlayAction::OpenBrowse => {
+            yt.exit_to_hud_browse();
+            if let Some((hud_h, _)) = hud {
+                hud_h.open_youtube();
+                hud_h.request_idr();
+            }
+        }
+        YtOverlayAction::OpenHome => {
+            yt.exit_to_hud_browse();
+            if let Some((hud_h, _)) = hud {
+                hud_h.open_home();
+                hud_h.request_idr();
+            }
+        }
+        YtOverlayAction::Stop => {
+            let _ = yt.send_cmd(YoutubeCmd::Stop);
+            if let Some((hud_h, _)) = hud {
+                hud_h.open_youtube();
+                hud_h.request_idr();
+            }
+        }
+        YtOverlayAction::ReturnToAndroidAuto => {
+            yt.exit_to_hud_browse();
+            if let Some((hud_h, hud_d)) = hud {
+                hud_h.open_home();
+                hud_h.execute_action(HudAction::ReturnToAndroidAuto, hud_d);
+            }
+        }
+        YtOverlayAction::Dismiss => {}
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TouchRoute {
     WakeYoutubeOverlay,
     SuppressWakeLift,
+    YoutubeLiveOverlay,
     AndroidAuto,
     Hud,
     Ignore,
@@ -230,6 +294,7 @@ enum TouchRoute {
 
 fn select_touch_route(
     youtube_fullscreen: bool,
+    youtube_live_overlay: bool,
     aa_streaming: bool,
     screen_active: bool,
     down: bool,
@@ -241,8 +306,14 @@ fn select_touch_route(
         } else {
             TouchRoute::Ignore
         }
-    } else if wake_suppress_up && !down {
-        TouchRoute::SuppressWakeLift
+    } else if wake_suppress_up {
+        if down {
+            TouchRoute::Ignore
+        } else {
+            TouchRoute::SuppressWakeLift
+        }
+    } else if youtube_live_overlay && screen_active {
+        TouchRoute::YoutubeLiveOverlay
     } else if aa_streaming {
         TouchRoute::AndroidAuto
     } else if screen_active {
@@ -336,8 +407,11 @@ fn run(
         }
         let screen_active = car.is_screen_active();
         let aa_streaming = aa.is_some_and(AaBridgeHandle::is_streaming);
-        let youtube_fullscreen = youtube.is_some_and(YoutubeHandle::is_fullscreen_video);
-        let live_streaming = youtube_fullscreen || aa_streaming;
+        if let Some(yt) = youtube {
+            yt.set_aa_connected(aa.is_some_and(AaBridgeHandle::is_session_connected));
+        }
+        let yt_video_active = youtube.is_some_and(YoutubeHandle::is_video_output_active);
+        let live_streaming = yt_video_active || aa_streaming;
         if was_live_streaming && !live_streaming {
             touch.clear_if_down();
             yt_wake_suppress_up = false;
@@ -354,19 +428,27 @@ fn run(
                 if let Some(idr) = ring.take_idr_and_resync() {
                     car.send_frame(&idr.data, idr.pts_90khz, true)?;
                 }
-                if !youtube_fullscreen && aa_streaming {
+                if yt_video_active {
+                    if let Some(yt) = youtube {
+                        yt.request_idr();
+                    }
+                } else if aa_streaming {
                     if let Some(bridge) = aa {
                         bridge.send_input(AaInputCmd::RequestKeyframe);
                     }
-                } else if !live_streaming {
-                    if let Some((hud_h, _)) = hud {
-                        hud_h.request_idr();
-                    }
+                } else if let Some((hud_h, _)) = hud {
+                    hud_h.request_idr();
                 }
             }
-            if car.take_force_keyframe_request() && !live_streaming {
-                if let Some((hud_h, _)) = hud {
-                    hud_h.request_idr_only();
+            if car.take_force_keyframe_request() {
+                if yt_video_active {
+                    if let Some(yt) = youtube {
+                        yt.request_idr();
+                    }
+                } else if !live_streaming {
+                    if let Some((hud_h, _)) = hud {
+                        hud_h.request_idr_only();
+                    }
                 }
             }
             if let Some(frame) = ring.wait_pop_or_wake(Duration::from_millis(200)) {
@@ -398,34 +480,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn touch_routing_has_zero_aa_corner_interception_and_handles_youtube_wake() {
+    fn touch_routing_has_zero_aa_corner_interception_and_handles_youtube_live_overlay() {
         // AA active: ALL touches (including any corner coordinates) go straight to Android Auto.
         assert_eq!(
-            select_touch_route(false, true, true, true, false),
+            select_touch_route(false, false, true, true, true, false),
             TouchRoute::AndroidAuto
         );
         assert_eq!(
-            select_touch_route(false, true, true, false, false),
+            select_touch_route(false, false, true, true, false, false),
             TouchRoute::AndroidAuto
         );
 
-        // Fullscreen YouTube tap-down wakes 5s overlay; matching lift is suppressed cleanly.
+        // Fullscreen YouTube tap-down wakes live overlay; jitter move & matching lift suppressed cleanly.
         assert_eq!(
-            select_touch_route(true, false, true, true, false),
+            select_touch_route(true, false, false, true, true, false),
             TouchRoute::WakeYoutubeOverlay
         );
         assert_eq!(
-            select_touch_route(false, false, true, false, true),
+            select_touch_route(false, true, false, true, true, true),
+            TouchRoute::Ignore
+        );
+        assert_eq!(
+            select_touch_route(false, true, false, true, false, true),
             TouchRoute::SuppressWakeLift
         );
 
-        // Subsequent tap goes to HUD overlay controls.
+        // Once wake lift completed, subsequent taps & scrubber drags route to live overlay.
         assert_eq!(
-            select_touch_route(false, false, true, true, false),
+            select_touch_route(false, true, false, true, true, false),
+            TouchRoute::YoutubeLiveOverlay
+        );
+        assert_eq!(
+            select_touch_route(false, true, false, true, false, false),
+            TouchRoute::YoutubeLiveOverlay
+        );
+
+        // HUD tap when neither AA nor YouTube live overlay is active.
+        assert_eq!(
+            select_touch_route(false, false, false, true, true, false),
             TouchRoute::Hud
         );
         assert_eq!(
-            select_touch_route(true, false, false, true, false),
+            select_touch_route(true, false, false, false, true, false),
             TouchRoute::Ignore
         );
     }

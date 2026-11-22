@@ -11,6 +11,7 @@ pub mod ota;
 pub mod state;
 pub mod web;
 pub mod youtube;
+pub mod yt_overlay;
 
 pub use config::Config;
 pub use logbus::LogBus;

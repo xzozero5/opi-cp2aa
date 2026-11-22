@@ -7,7 +7,27 @@
 > - [`handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md`](./handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md) — Complete 53-boot matrix (`v0.3.2`–`v0.5.2`) & 8 hypotheses definitively refuted by hardware logs
 > - [`handoff/03-NEXT-ROOT-CAUSE-LEADS.md`](./handoff/03-NEXT-ROOT-CAUSE-LEADS.md) — Ranked next leads (ungated iAP2 `0x4E0E` `usbTransportIdentifier` matching `05ac:12a8` USB serial; isolated 5V power + `usbmon` on `bus 1`)
 
-## Active continuation: OPi-CP2AA v0.8.7 — `< 600 dp` Landscape AA Presets, `2.5 s` Debounced `DEVICE_SWITCH` + BT RFCOMM Reload, 15 s BT PAN Flap Guard & Offline->Online YouTube Retry (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-22)
+## Active continuation: OPi-CP2AA v0.8.8 — 2-Stage Wireless AA Display Auto-Reconnect, Right-Rail `margin_h` Presets & Live Translucent YouTube Player Overlay (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-22)
+
+- **Branches:** `main` (`v0.8.8`; prior `v0.8.7` `2d2f249`, `v0.8.6` `13ddd37`, `v0.8.5` `b6ea0ab`), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).
+- **Rust Verification Gates (`opi-cp2aa-cross:v087-gcc`, `debian:bookworm-slim` + native `gcc-aarch64-linux-gnu` / `g++-aarch64-linux-gnu` Bookworm glibc 2.36 + `rustc 1.85.1`):**
+  - `cargo fmt --all -- --check`: passed (`0` diffs).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: passed (`0` warnings).
+  - **`cargo test --workspace`: `236 passed; 0 failed`** (`aa_sink` `38`, `bridge_core` `12`, `carplay_target` `121`, `cp2aa_daemon` lib `63` including 4 new `yt_overlay::tests` + bin `2`).
+- **ARM64 ELFs & `v0.8.8` ROM (`dist/`):**
+  - `dist/cp2aa-daemon` & `dist/cp2aa-daemon-v0.8.8`: `7,809,448` B, SHA-256 `5a5493daefcd1fabdbf604a5e44f6b741c6e73309a1be71edffc0799e8bfd686` (QEMU `cp2aa-daemon 0.8.8`; highest dynamic symbol `GLIBC_2.35`).
+  - `dist/cp2aa-ctl` & `dist/cp2aa-ctl-v0.8.8`: `723,408` B, SHA-256 `45bd9955afa7a4cad04042ce781c9e54daab21ff57cad2b49fbd9d8580c8aa5e` (highest dynamic symbol `GLIBC_2.34`).
+  - `dist/OPi-CP2AA-v0.8.8-orangepizero2.img` (patched from `v0.8.7`): `3,221,225,472` B, SHA-256 `d309541f05c0b33155801e1bceb3167a7d89f0169b3c46f0c3c5be2058e04ae4`.
+  - `dist/OPi-CP2AA-v0.8.8-orangepizero2.img.xz`: `515,009,216` B, SHA-256 `491af8d9952523aa894dbda25cd0573cf54c586129580c88dbe4246bf7c91aad` (`OPi-CP2AA-v0.8.8-orangepizero2.img.xz.sha256` written, `xz -t` OK, `sha256sum -c` OK).
+  - `scripts/verify-rom.sh /mnt/d/Works/carplay/dist/OPi-CP2AA-v0.8.8-orangepizero2.img /mnt/d/Works/carplay 0.8.8`: **`PASS: image partitions, binaries, test profile, persistent-log startup, Wi-Fi/UAC1 modules and boot files`** (`deno 2.9.8`, `yt-dlp 2026.10.26`).
+- **3 Real-Car Fixes Implemented in `v0.8.8` (2019 MG3 Desay SV `AS22` + OPPO Find N6):**
+  1. **Guaranteed 2-Stage Wireless AA Auto-Reconnect on Display Change (`session.rs`, `runner.rs`, `bt_wireless.rs`, `web.rs`, `hud.rs`):** Removed `ByeByeRequest` on display reload (`AaSession::request_reload()` closes TCP `:5288` cleanly + `250 ms` settle without suppressing phone auto-reconnect), keeps open `aa:*` RFCOMM sockets for Stage 1 fast re-trigger (`WifiStartRequest` resent in ~2–3 s without dropping HFP/PAN), arms a `4 s` `aa_reconnect_deadline` for Stage 2 automatic fallback (`trigger_all_rfcomm_disconnects` + `Device1.Disconnect()` + `1.5 s` + `connect_hfp_ag()`), adds `AaBridgeHandle::trigger_wireless_reconnect()`, and includes `margin_px` + disconnected-BT reconnect in Web UI & HUD display actions.
+  2. **Right-Side Vertical Taskbar Widescreen Presets (`config.rs`, `session.rs`, `hud.rs`, `index.html`):** Defaults to `(800, 480, 30, 140, 80)` (`margin_px = 80` even `0..=240` validated, giving an `800×400` `2.00:1` `914×457 dp` viewport so Android Auto Coolwalk docks the taskbar vertically on the right for `driver_position = 1` RHD), alongside 4 switchable presets (`800×480 Right Rail`, `800×480 Full`, `1280×720 Right Rail` with `margin_h = 100`, `1280×720 Full`) in HUD and Web UI (`Margin H` control).
+  3. **Live Translucent YouTube Overlay Over Playing Video (`yt_overlay.rs`, `youtube.rs`, `carplay.rs`, `hud.rs`, `lib.rs`):** Post-`AvPacer` Rust YUV420 compositor (`openh264` Decoder/Encoder + `ab_glyph` premultiplied RGBA -> cached `(w, h)` YUVA bitmap + fixed-point YUV420 blend) renders translucent cinema controls (`-15s`, `Play/Pause`, `+15s`, draggable red progress scrubber committing `YoutubeCmd::SeekTo` on finger release, `< รายการ`, `Quality`, `หน้าแรก`, `■ หยุด`, `[ ◀ Android Auto ]`) directly on top of the live playing (or frozen paused/seeking) video (`cp2aa-yt-ov` repaint thread + `YoutubeHandle::on_overlay_touch` + `-g 30` IDR-synchronized transition back to zero-overhead raw `ffmpeg` passthrough).
+
+---
+
+## Previous continuation: OPi-CP2AA v0.8.7 — `< 600 dp` Landscape AA Presets, `2.5 s` Debounced `DEVICE_SWITCH` + BT RFCOMM Reload, 15 s BT PAN Flap Guard & Offline->Online YouTube Retry (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-22)
 
 - **Branches:** `main` (`v0.8.7`; prior `v0.8.6` `13ddd37`, `v0.8.5` `b6ea0ab`, `v0.8.4` `6c847c1`, `v0.8.3` `1d773d8`), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).
 - **Rust Verification Gates (`opi-cp2aa-cross:v087-gcc`, `debian:bookworm-slim` + native `gcc-aarch64-linux-gnu` / `g++-aarch64-linux-gnu` Bookworm glibc 2.36 + `rustc 1.85.1`):**

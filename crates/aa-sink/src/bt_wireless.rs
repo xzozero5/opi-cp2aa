@@ -46,6 +46,8 @@ pub const BT_HFP_CONNECTED_SETTLE: Duration = Duration::from_secs(2);
 pub const BT_NAP_CONNECTED_SETTLE: Duration = Duration::from_secs(2);
 pub const BT_HFP_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 pub const BT_DBUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+pub const BT_AA_RECONNECT_FALLBACK_DELAY: Duration = Duration::from_secs(4);
+pub const BT_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub const AA_SDP_RECORD: &str = concat!(
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
@@ -347,6 +349,16 @@ pub fn run_aa_rfcomm_loop<S: Read + Write>(
     should_stop: &dyn Fn() -> bool,
     on_stage: &mut dyn FnMut(&str),
 ) -> Result<()> {
+    run_aa_rfcomm_loop_with_retrigger(stream, session, should_stop, &|| false, on_stage)
+}
+
+pub fn run_aa_rfcomm_loop_with_retrigger<S: Read + Write>(
+    stream: &mut S,
+    session: &mut AaWirelessBtSession,
+    should_stop: &dyn Fn() -> bool,
+    should_retrigger: &dyn Fn() -> bool,
+    on_stage: &mut dyn FnMut(&str),
+) -> Result<()> {
     let init = session.initial_packet();
     stream.write_all(&init)?;
     stream.flush()?;
@@ -360,6 +372,17 @@ pub fn run_aa_rfcomm_loop<S: Read + Write>(
     let mut deframer = RfcommDeframer::default();
     let mut buf = [0u8; 4096];
     while !should_stop() {
+        if should_retrigger() {
+            let pkt = session.initial_packet();
+            stream.write_all(&pkt)?;
+            stream.flush()?;
+            tracing::info!(
+                ip = %session.board_ip,
+                port = session.aa_port,
+                "bt: Stage 1 AA reconnect — re-sent WifiStartRequest on open RFCOMM"
+            );
+            on_stage("wifi_start_resent");
+        }
         let n = match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
@@ -700,17 +723,26 @@ pub fn consume_pan_retry_request(
     true
 }
 
-pub fn consume_aa_rfcomm_reset_request(flag: &AtomicBool) -> bool {
+pub fn consume_aa_reconnect_request(flag: &AtomicBool) -> bool {
     flag.swap(false, Ordering::AcqRel)
 }
 
-pub fn trigger_aa_rfcomm_disconnects(disconnects: &HashMap<String, Arc<AtomicBool>>) -> usize {
+pub fn trigger_aa_rfcomm_retriggers(retriggers: &HashMap<String, Arc<AtomicBool>>) -> usize {
     let mut count = 0;
-    for (key, flag) in disconnects {
+    for (key, flag) in retriggers {
         if key.starts_with("aa:") {
-            flag.store(true, Ordering::Relaxed);
+            flag.store(true, Ordering::Release);
             count += 1;
         }
+    }
+    count
+}
+
+pub fn trigger_all_rfcomm_disconnects(disconnects: &HashMap<String, Arc<AtomicBool>>) -> usize {
+    let mut count = 0;
+    for flag in disconnects.values() {
+        flag.store(true, Ordering::Relaxed);
+        count += 1;
     }
     count
 }
@@ -871,7 +903,7 @@ pub fn spawn_bt_wireless(
     streaming: Arc<AtomicBool>,
     session_connected: Arc<AtomicBool>,
     pan_retry_requested: Arc<AtomicBool>,
-    aa_rfcomm_reset_requested: Arc<AtomicBool>,
+    aa_reconnect_requested: Arc<AtomicBool>,
     #[cfg(target_os = "linux")] bt_notify: Arc<tokio::sync::Notify>,
     stop: Arc<AtomicBool>,
 ) {
@@ -882,7 +914,7 @@ pub fn spawn_bt_wireless(
             streaming,
             session_connected,
             pan_retry_requested,
-            aa_rfcomm_reset_requested,
+            aa_reconnect_requested,
             bt_notify,
             stop,
         );
@@ -894,7 +926,7 @@ pub fn spawn_bt_wireless(
             streaming,
             session_connected,
             pan_retry_requested,
-            aa_rfcomm_reset_requested,
+            aa_reconnect_requested,
             stop,
         );
     }
@@ -922,9 +954,10 @@ mod linux {
         hfp_active: Arc<AtomicBool>,
         hfp_gen: Arc<AtomicU64>,
         pan_retry_requested: Arc<AtomicBool>,
-        aa_rfcomm_reset_requested: Arc<AtomicBool>,
+        aa_reconnect_requested: Arc<AtomicBool>,
         bt_notify: Arc<tokio::sync::Notify>,
         disconnects: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+        aa_retriggers: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     }
 
     impl BluezShared {
@@ -939,6 +972,19 @@ mod linux {
 
         fn clear_disconnect(&self, key: &str) {
             self.disconnects.lock().unwrap().remove(key);
+        }
+
+        fn retrigger_flag(&self, key: &str) -> Arc<AtomicBool> {
+            let flag = Arc::new(AtomicBool::new(false));
+            self.aa_retriggers
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), flag.clone());
+            flag
+        }
+
+        fn clear_retrigger(&self, key: &str) {
+            self.aa_retriggers.lock().unwrap().remove(key);
         }
 
         fn trust_device_async(&self, device_path: String) {
@@ -1063,6 +1109,7 @@ mod linux {
                     }
                     let key = format!("aa:{dev_path}");
                     let disconn = shared.disconnect_flag(&key);
+                    let retrigger = shared.retrigger_flag(&key);
                     shared.aa_active.store(true, Ordering::Relaxed);
                     {
                         let mut st = shared.status.lock().unwrap();
@@ -1079,11 +1126,13 @@ mod linux {
                                 shared.stop.load(Ordering::Relaxed)
                                     || disconn.load(Ordering::Relaxed)
                             };
+                            let retrigger_check = || retrigger.swap(false, Ordering::AcqRel);
                             let status_ref = shared.status.clone();
-                            let res = run_aa_rfcomm_loop(
+                            let res = run_aa_rfcomm_loop_with_retrigger(
                                 &mut stream,
                                 &mut session,
                                 &stop_check,
+                                &retrigger_check,
                                 &mut |stage| {
                                     status_ref.lock().unwrap().wireless_stage =
                                         Some(stage.to_string());
@@ -1098,6 +1147,7 @@ mod linux {
                                 }
                             }
                             shared.aa_active.store(false, Ordering::Relaxed);
+                            shared.clear_retrigger(&key);
                             shared.clear_disconnect(&key);
                             shared.bt_notify.notify_one();
                         });
@@ -1240,7 +1290,7 @@ mod linux {
         streaming: Arc<AtomicBool>,
         session_connected: Arc<AtomicBool>,
         pan_retry_requested: Arc<AtomicBool>,
-        aa_rfcomm_reset_requested: Arc<AtomicBool>,
+        aa_reconnect_requested: Arc<AtomicBool>,
         bt_notify: Arc<tokio::sync::Notify>,
         stop: Arc<AtomicBool>,
     ) {
@@ -1261,7 +1311,7 @@ mod linux {
                             streaming.clone(),
                             session_connected.clone(),
                             pan_retry_requested.clone(),
-                            aa_rfcomm_reset_requested.clone(),
+                            aa_reconnect_requested.clone(),
                             bt_notify.clone(),
                             stop.clone(),
                         )
@@ -1298,6 +1348,7 @@ mod linux {
         last_nap_formatted_error: HashMap<String, String>,
         last_hfp_offline_error: HashMap<String, String>,
         last_manual_pan_retry_at: Option<Instant>,
+        pub(super) aa_reconnect_deadline: Option<Instant>,
         was_aa_streaming: bool,
         startup_ticks: u8,
         any_adapter_powered: bool,
@@ -1324,6 +1375,7 @@ mod linux {
                 last_nap_formatted_error: HashMap::new(),
                 last_hfp_offline_error: HashMap::new(),
                 last_manual_pan_retry_at: None,
+                aa_reconnect_deadline: None,
                 was_aa_streaming: false,
                 startup_ticks: 0,
                 any_adapter_powered: false,
@@ -1345,10 +1397,14 @@ mod linux {
                 .next_due_after_filtered(now, |_, failures| {
                     !aa_streaming || failures < BT_NAP_AUTO_MAX_ATTEMPTS_WHILE_STREAMING
                 });
+            let reconnect_due = self
+                .aa_reconnect_deadline
+                .map(|deadline| deadline.saturating_duration_since(now));
             let min_due = [
                 self.hfp_offline_backoff.next_due_after(now),
                 self.hfp_conn_backoff.next_due_after(now),
                 nap_due,
+                reconnect_due,
             ]
             .into_iter()
             .flatten()
@@ -1366,7 +1422,7 @@ mod linux {
         streaming: Arc<AtomicBool>,
         session_connected: Arc<AtomicBool>,
         pan_retry_requested: Arc<AtomicBool>,
-        aa_rfcomm_reset_requested: Arc<AtomicBool>,
+        aa_reconnect_requested: Arc<AtomicBool>,
         bt_notify: Arc<tokio::sync::Notify>,
         stop: Arc<AtomicBool>,
     ) -> Result<()> {
@@ -1379,9 +1435,10 @@ mod linux {
             hfp_active: Arc::new(AtomicBool::new(false)),
             hfp_gen: Arc::new(AtomicU64::new(0)),
             pan_retry_requested,
-            aa_rfcomm_reset_requested,
+            aa_reconnect_requested,
             bt_notify,
             disconnects: Arc::new(Mutex::new(HashMap::new())),
+            aa_retriggers: Arc::new(Mutex::new(HashMap::new())),
         };
 
         conn.object_server()
@@ -1421,17 +1478,31 @@ mod linux {
 
         let mut was_paused_no_cert = false;
         while !stop.load(Ordering::Relaxed) {
-            if consume_aa_rfcomm_reset_request(&shared.aa_rfcomm_reset_requested) {
-                let dropped = {
-                    let map = shared.disconnects.lock().unwrap();
-                    trigger_aa_rfcomm_disconnects(&map)
+            if consume_aa_reconnect_request(&shared.aa_reconnect_requested) {
+                let retriggered = {
+                    let map = shared.aa_retriggers.lock().unwrap();
+                    trigger_aa_rfcomm_retriggers(&map)
                 };
-                tracing::info!(
-                    dropped,
-                    "bt: dropped stale AA Wireless RFCOMM socket(s) for fast display-config reconnect"
-                );
+                if retriggered > 0 {
+                    poll_state.aa_reconnect_deadline =
+                        Some(Instant::now() + BT_AA_RECONNECT_FALLBACK_DELAY);
+                    tracing::info!(
+                        retriggered,
+                        fallback_delay_s = BT_AA_RECONNECT_FALLBACK_DELAY.as_secs(),
+                        "bt: Stage 1 AA reconnect triggered via open AA RFCOMM"
+                    );
+                } else {
+                    poll_state.aa_reconnect_deadline = Some(Instant::now());
+                    tracing::info!(
+                        "bt: no open AA RFCOMM channel; escalating directly to Stage 2 HFP reconnect"
+                    );
+                }
             }
             let aa_streaming = streaming.load(Ordering::Relaxed);
+            let aa_session_up = session_connected.load(Ordering::Relaxed);
+            if aa_session_up || aa_streaming {
+                poll_state.aa_reconnect_deadline = None;
+            }
             let force_pan_retry = consume_pan_retry_request(
                 &shared.pan_retry_requested,
                 &mut poll_state.nap_backoff,
@@ -1452,15 +1523,12 @@ mod linux {
             }
             poll_state.was_aa_streaming = aa_streaming;
 
-            let aa_busy = aa_streaming
-                || session_connected.load(Ordering::Relaxed)
-                || shared.aa_active.load(Ordering::Relaxed);
+            let aa_busy = aa_streaming || aa_session_up || shared.aa_active.load(Ordering::Relaxed);
             // Block unsolicited NAP attempts only while BT AA RFCOMM Wi-Fi handover is in flight;
             // once TCP `:5288` projection streams (`VideoStarted`), allow NAP immediately even if
             // the phone keeps the RFCOMM fd open.
-            let aa_handover_active = shared.aa_active.load(Ordering::Relaxed)
-                && !aa_streaming
-                && !session_connected.load(Ordering::Relaxed);
+            let aa_handover_active =
+                shared.aa_active.load(Ordering::Relaxed) && !aa_streaming && !aa_session_up;
             let certs_ready = aa_wireless_certs_ready(&status.lock().unwrap());
             if !certs_ready {
                 was_paused_no_cert = true;
@@ -1476,6 +1544,7 @@ mod linux {
                 aa_busy,
                 aa_handover_active,
                 aa_streaming,
+                aa_session_up,
                 force_pan_retry,
                 &mut poll_state,
             )
@@ -1825,6 +1894,28 @@ mod linux {
         }
     }
 
+    async fn disconnect_device_with_timeout(
+        conn: &zbus::Connection,
+        dev_path: &str,
+        timeout: Duration,
+    ) -> std::result::Result<(), String> {
+        let fut = conn.call_method(
+            Some("org.bluez"),
+            dev_path,
+            Some("org.bluez.Device1"),
+            "Disconnect",
+            &(),
+        );
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_) => Err(format!(
+                "D-Bus Device1.Disconnect timeout after {}s",
+                timeout.as_secs()
+            )),
+        }
+    }
+
     async fn connect_hfp_ag(
         conn: &zbus::Connection,
         dev_path: &str,
@@ -1915,6 +2006,7 @@ mod linux {
         aa_busy: bool,
         aa_handover_active: bool,
         aa_streaming: bool,
+        aa_session_up: bool,
         force_pan_retry: bool,
         state: &mut BluezPollState,
     ) -> Result<()> {
@@ -2036,6 +2128,50 @@ mod linux {
                 st.bt_pan_last_error = None;
                 state.last_nap_error.clear();
                 state.last_nap_formatted_error.clear();
+            }
+        }
+
+        if state.aa_reconnect_deadline.is_some_and(|d| now >= d) {
+            state.aa_reconnect_deadline = None;
+            if !aa_session_up && !aa_streaming && certs_ready {
+                let dropped = {
+                    let map = shared.disconnects.lock().unwrap();
+                    trigger_all_rfcomm_disconnects(&map)
+                };
+                tracing::info!(
+                    dropped,
+                    "bt: Stage 2 AA reconnect fallback — cycling BT link & HFP AG trigger"
+                );
+                for dev in candidates.iter().filter(|c| c.connected) {
+                    let _ = disconnect_device_with_timeout(conn, &dev.path, BT_DISCONNECT_TIMEOUT)
+                        .await;
+                }
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                state.hfp_offline_backoff.clear();
+                state.hfp_conn_backoff.clear();
+                state.last_hfp_offline_error.clear();
+                for dev in &candidates {
+                    if dev.has_hfp_ag {
+                        match connect_hfp_ag(conn, &dev.path).await {
+                            Ok(profile) => {
+                                tracing::info!(
+                                    device = ?dev.label,
+                                    profile,
+                                    "bt: Stage 2 AA reconnect — HFP reconnect triggered"
+                                );
+                                break;
+                            }
+                            Err(e) => {
+                                tracing::debug!(
+                                    device = ?dev.label,
+                                    error = %e,
+                                    "bt: Stage 2 HFP trigger attempt"
+                                );
+                            }
+                        }
+                    }
+                }
+                return Ok(());
             }
         }
 
@@ -3087,31 +3223,125 @@ bluetoothd: bnep0 final 7
             ),
             Duration::from_secs(2)
         );
+
+        // Stage 2 AA reconnect deadline schedules an early wakeup <= deadline without overshoot.
+        state.nap_backoff.clear();
+        let t_rec = cursor + Duration::from_secs(40);
+        state.aa_reconnect_deadline = Some(t_rec + Duration::from_millis(1200));
+        assert_eq!(
+            state.next_wakeup_delay(t_rec, Duration::from_secs(5), false),
+            Duration::from_millis(1200)
+        );
+        state.aa_reconnect_deadline = Some(t_rec);
+        assert_eq!(
+            state.next_wakeup_delay(
+                t_rec + Duration::from_millis(50),
+                Duration::from_secs(5),
+                false
+            ),
+            Duration::from_millis(250)
+        );
     }
 
     #[test]
-    fn aa_rfcomm_reset_drops_only_aa_channels_and_preserves_hfp() {
+    fn aa_reconnect_stage1_retriggers_open_rfcomm_and_stage2_drops_all() {
+        let aa_ret = Arc::new(AtomicBool::new(false));
+        let hfp_ret = Arc::new(AtomicBool::new(false));
+        let mut rmap = HashMap::new();
+        rmap.insert(
+            "aa:/org/bluez/hci0/dev_10_16_B1_CA_F4_BA".to_string(),
+            aa_ret.clone(),
+        );
+        rmap.insert(
+            "hfp:/org/bluez/hci0/dev_10_16_B1_CA_F4_BA".to_string(),
+            hfp_ret.clone(),
+        );
+
+        let req = AtomicBool::new(false);
+        assert!(!super::consume_aa_reconnect_request(&req));
+        req.store(true, Ordering::Release);
+        assert!(super::consume_aa_reconnect_request(&req));
+        assert!(!super::consume_aa_reconnect_request(&req));
+
+        assert_eq!(super::trigger_aa_rfcomm_retriggers(&rmap), 1);
+        assert!(aa_ret.load(Ordering::Acquire));
+        assert!(!hfp_ret.load(Ordering::Acquire));
+
         let aa_flag = Arc::new(AtomicBool::new(false));
         let hfp_flag = Arc::new(AtomicBool::new(false));
-        let mut map = HashMap::new();
-        map.insert(
+        let mut dmap = HashMap::new();
+        dmap.insert(
             "aa:/org/bluez/hci0/dev_10_16_B1_CA_F4_BA".to_string(),
             aa_flag.clone(),
         );
-        map.insert(
+        dmap.insert(
             "hfp:/org/bluez/hci0/dev_10_16_B1_CA_F4_BA".to_string(),
             hfp_flag.clone(),
         );
-
-        let reset_req = AtomicBool::new(false);
-        assert!(!super::consume_aa_rfcomm_reset_request(&reset_req));
-        reset_req.store(true, Ordering::Release);
-        assert!(super::consume_aa_rfcomm_reset_request(&reset_req));
-        assert!(!super::consume_aa_rfcomm_reset_request(&reset_req));
-
-        assert_eq!(super::trigger_aa_rfcomm_disconnects(&map), 1);
+        assert_eq!(super::trigger_all_rfcomm_disconnects(&dmap), 2);
         assert!(aa_flag.load(Ordering::Relaxed));
-        assert!(!hfp_flag.load(Ordering::Relaxed));
+        assert!(hfp_flag.load(Ordering::Relaxed));
+
+        // Verify run_aa_rfcomm_loop_with_retrigger emits WifiStartRequest twice when triggered once.
+        struct MockStream {
+            reads_left: usize,
+            tx: Vec<u8>,
+        }
+        impl Read for MockStream {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.reads_left == 0 {
+                    Ok(0)
+                } else {
+                    self.reads_left -= 1;
+                    Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                }
+            }
+        }
+        impl Write for MockStream {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.tx.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut mock = MockStream {
+            reads_left: 1,
+            tx: Vec::new(),
+        };
+        let mut sess = AaWirelessBtSession::with_paths(
+            "192.168.50.1",
+            5288,
+            "/nonexistent/hostapd",
+            "/nonexistent/mac",
+        );
+        let retrigger_flag = AtomicBool::new(true);
+        let mut stages = Vec::new();
+        super::run_aa_rfcomm_loop_with_retrigger(
+            &mut mock,
+            &mut sess,
+            &|| false,
+            &|| retrigger_flag.swap(false, Ordering::AcqRel),
+            &mut |s| stages.push(s.to_string()),
+        )
+        .unwrap();
+        assert_eq!(stages, vec!["wifi_start_sent", "wifi_start_resent"]);
+        let mut def = RfcommDeframer::default();
+        def.push(&mock.tx);
+        for _ in 0..2 {
+            let (id, payload) = def.next_frame().unwrap().unwrap();
+            assert_eq!(id, BT_MSG_WIFI_START_REQUEST);
+            assert_eq!(
+                WifiStartRequest::decode(payload.as_slice()).unwrap(),
+                WifiStartRequest {
+                    ip_address: "192.168.50.1".into(),
+                    port: 5288
+                }
+            );
+        }
+        assert!(def.next_frame().unwrap().is_none());
     }
 
     #[test]

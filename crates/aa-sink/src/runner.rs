@@ -106,6 +106,7 @@ pub struct AaBridgeHandle {
     dial_tx: mpsc::Sender<SocketAddr>,
     dial_wake: AaCoordinatorWake,
     pan_retry_requested: Arc<AtomicBool>,
+    aa_reconnect_requested: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     bt_notify: Arc<tokio::sync::Notify>,
     cert_dir: PathBuf,
@@ -182,6 +183,13 @@ impl AaBridgeHandle {
         self.bt_notify.notify_one();
     }
 
+    /// Trigger a Wireless Android Auto BT RFCOMM / HFP reconnect when no live session is active.
+    pub fn trigger_wireless_reconnect(&self) {
+        self.aa_reconnect_requested.store(true, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        self.bt_notify.notify_one();
+    }
+
     pub fn send_input(&self, cmd: AaInputCmd) {
         if let AaInputCmd::SetYoutubeAudioActive(active) = cmd {
             self.youtube_audio_active.store(active, Ordering::Relaxed);
@@ -247,7 +255,7 @@ pub fn spawn_aa_bridge(
     let (tcp_conn_tx, tcp_conn_rx) = mpsc::sync_channel::<(TcpStream, String)>(2);
     let coord_wake = AaCoordinatorWake::default();
     let pan_retry_requested = Arc::new(AtomicBool::new(false));
-    let aa_rfcomm_reset_requested = Arc::new(AtomicBool::new(false));
+    let aa_reconnect_requested = Arc::new(AtomicBool::new(false));
     #[cfg(target_os = "linux")]
     let bt_notify = Arc::new(tokio::sync::Notify::new());
 
@@ -256,7 +264,7 @@ pub fn spawn_aa_bridge(
         streaming.clone(),
         session_connected.clone(),
         pan_retry_requested.clone(),
-        aa_rfcomm_reset_requested.clone(),
+        aa_reconnect_requested.clone(),
         #[cfg(target_os = "linux")]
         bt_notify.clone(),
         stop.clone(),
@@ -305,6 +313,7 @@ pub fn spawn_aa_bridge(
         let active_tx = active_tx.clone();
         let cert_dir = cert_dir.clone();
         let loop_wake = coord_wake.clone();
+        let loop_aa_reconnect = aa_reconnect_requested.clone();
         #[cfg(target_os = "linux")]
         let loop_bt_notify = bt_notify.clone();
         let _ = std::thread::Builder::new()
@@ -375,7 +384,7 @@ pub fn spawn_aa_bridge(
                                     &exited_to_native,
                                     &youtube_audio_active,
                                     &active_tx,
-                                    &aa_rfcomm_reset_requested,
+                                    &loop_aa_reconnect,
                                     #[cfg(target_os = "linux")]
                                     Some(&loop_bt_notify),
                                     &stop,
@@ -405,7 +414,7 @@ pub fn spawn_aa_bridge(
                             &exited_to_native,
                             &youtube_audio_active,
                             &active_tx,
-                            &aa_rfcomm_reset_requested,
+                            &loop_aa_reconnect,
                             #[cfg(target_os = "linux")]
                             Some(&loop_bt_notify),
                             &stop,
@@ -459,6 +468,7 @@ pub fn spawn_aa_bridge(
         dial_tx,
         dial_wake: coord_wake,
         pan_retry_requested,
+        aa_reconnect_requested,
         #[cfg(target_os = "linux")]
         bt_notify,
         cert_dir,
@@ -546,7 +556,7 @@ fn run_tcp_session(
     exited_to_native: &Arc<AtomicBool>,
     youtube_audio_active: &Arc<AtomicBool>,
     active_tx: &Arc<Mutex<Option<ActiveSessionTx>>>,
-    aa_rfcomm_reset_requested: &Arc<AtomicBool>,
+    aa_reconnect_requested: &Arc<AtomicBool>,
     #[cfg(target_os = "linux")] bt_notify: Option<&Arc<tokio::sync::Notify>>,
     stop: &Arc<AtomicBool>,
 ) {
@@ -605,11 +615,12 @@ fn run_tcp_session(
         |wire| stream.write_all(wire).map_err(anyhow::Error::from),
     );
     let _ = stream.flush();
-    std::thread::sleep(Duration::from_millis(80));
     let _ = stream.shutdown(std::net::Shutdown::Both);
+    drop(stream);
     reader_stop.store(true, Ordering::Relaxed);
     if restart_requested {
-        aa_rfcomm_reset_requested.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(250));
+        aa_reconnect_requested.store(true, Ordering::Release);
     }
     #[cfg(target_os = "linux")]
     if let Some(notify) = bt_notify {
@@ -951,7 +962,7 @@ fn dispatch_stamped_input(
         AaInputCmd::RequestKeyframe => session.request_keyframe(),
         AaInputCmd::SetVideoFocus { projected } => session.set_video_focus(projected),
         AaInputCmd::PauseMediaAudio => session.release_media_audio_focus(),
-        AaInputCmd::RestartSession => session.request_byebye(),
+        AaInputCmd::RestartSession => session.request_reload(),
         AaInputCmd::SetYoutubeAudioActive(_) | AaInputCmd::ConnectTcp(_) => Ok(Vec::new()),
     }
 }
@@ -1180,6 +1191,7 @@ mod tests {
             dial_tx,
             dial_wake: AaCoordinatorWake::default(),
             pan_retry_requested: pan_retry_requested.clone(),
+            aa_reconnect_requested: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             bt_notify: Arc::new(tokio::sync::Notify::new()),
             cert_dir: PathBuf::from("/nonexistent"),
@@ -1218,6 +1230,7 @@ mod tests {
             dial_tx,
             dial_wake: AaCoordinatorWake::default(),
             pan_retry_requested: Arc::new(AtomicBool::new(false)),
+            aa_reconnect_requested: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             bt_notify: Arc::new(tokio::sync::Notify::new()),
             cert_dir: PathBuf::from("/nonexistent-cp2aa-cert-dir"),
@@ -1325,6 +1338,7 @@ mod tests {
             dial_tx,
             dial_wake: AaCoordinatorWake::default(),
             pan_retry_requested: Arc::new(AtomicBool::new(false)),
+            aa_reconnect_requested: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             bt_notify: Arc::new(tokio::sync::Notify::new()),
             cert_dir: PathBuf::from("/nonexistent"),
@@ -1445,11 +1459,11 @@ mod tests {
     }
 
     #[test]
-    fn restart_session_input_emits_byebye_and_closes_cleanly() {
+    fn restart_session_input_closes_cleanly_without_byebye_and_requests_reconnect() {
         use crate::frame::{encode_message, EncryptedDeframer, RecordCipher};
         use crate::proto::{
-            ByeByeRequest, ServiceDiscoveryRequest, MSG_BYEBYE_REQUEST, MSG_ENCAPSULATED_SSL,
-            MSG_SERVICE_DISCOVERY_REQUEST, MSG_VERSION_RESPONSE,
+            ServiceDiscoveryRequest, MSG_ENCAPSULATED_SSL, MSG_SERVICE_DISCOVERY_REQUEST,
+            MSG_VERSION_RESPONSE,
         };
         use crate::tls::TlsEngine;
         use prost::Message as _;
@@ -1503,6 +1517,7 @@ mod tests {
         let (wake_tx, _) = mpsc::sync_channel::<ConnMsg>(4);
         let (input_tx, input_rx) = mpsc::channel::<StampedInput>();
         let (dial_tx, _) = mpsc::channel();
+        let aa_reconnect_requested = Arc::new(AtomicBool::new(false));
         let h = AaBridgeHandle {
             status: Arc::new(Mutex::new(AaStatus::default())),
             streaming: Arc::new(AtomicBool::new(false)),
@@ -1513,6 +1528,7 @@ mod tests {
             dial_tx,
             dial_wake: AaCoordinatorWake::default(),
             pan_retry_requested: Arc::new(AtomicBool::new(false)),
+            aa_reconnect_requested: aa_reconnect_requested.clone(),
             #[cfg(target_os = "linux")]
             bt_notify: Arc::new(tokio::sync::Notify::new()),
             cert_dir: PathBuf::from("/nonexistent"),
@@ -1544,8 +1560,9 @@ mod tests {
             closed_reason.as_deref(),
             Some(crate::session::RESTART_SESSION_REASON)
         );
-        let msg = deframer.next_message(Some(&mut cipher)).unwrap().unwrap();
-        assert_eq!(msg.message_id(), Some(MSG_BYEBYE_REQUEST));
-        assert_eq!(ByeByeRequest::decode(msg.body()).unwrap().reason, 2);
+        assert!(deframer.next_message(Some(&mut cipher)).unwrap().is_none());
+
+        h.trigger_wireless_reconnect();
+        assert!(aa_reconnect_requested.load(Ordering::Acquire));
     }
 }

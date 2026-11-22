@@ -51,17 +51,17 @@ const YT_TEXT_PRIMARY: [u8; 3] = [241, 241, 241];
 const YT_TEXT_SECONDARY: [u8; 3] = [170, 170, 170];
 const YT_RED: [u8; 3] = [255, 0, 0];
 const YT_RED_PRESSED: [u8; 3] = [204, 0, 0];
-pub const DISPLAY_PRESETS: [(u32, u32, u32, u32); 4] = [
-    (800, 480, 30, 140),
-    (800, 480, 30, 160),
-    (1280, 720, 30, 220),
-    (1280, 720, 30, 200),
+pub const DISPLAY_PRESETS: [(u32, u32, u32, u32, u32); 4] = [
+    (800, 480, 30, 140, 80),
+    (800, 480, 30, 140, 0),
+    (1280, 720, 30, 200, 100),
+    (1280, 720, 30, 220, 0),
 ];
 
-static ROBOTO_REGULAR: &[u8] = include_bytes!("../assets/Roboto-Regular.ttf");
-static ROBOTO_BOLD: &[u8] = include_bytes!("../assets/Roboto-Bold.ttf");
-static NOTO_THAI_REGULAR: &[u8] = include_bytes!("../assets/NotoSansThai-Regular.ttf");
-static NOTO_THAI_BOLD: &[u8] = include_bytes!("../assets/NotoSansThai-Bold.ttf");
+pub(crate) static ROBOTO_REGULAR: &[u8] = include_bytes!("../assets/Roboto-Regular.ttf");
+pub(crate) static ROBOTO_BOLD: &[u8] = include_bytes!("../assets/Roboto-Bold.ttf");
+pub(crate) static NOTO_THAI_REGULAR: &[u8] = include_bytes!("../assets/NotoSansThai-Regular.ttf");
+pub(crate) static NOTO_THAI_BOLD: &[u8] = include_bytes!("../assets/NotoSansThai-Bold.ttf");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QrMode {
@@ -531,6 +531,7 @@ pub struct HudSnapshot {
     pub screen_w: u32,
     pub screen_h: u32,
     pub aa_dpi: u32,
+    pub margin_px: u32,
     pub fps: u32,
     pub ring_depth: usize,
     pub ring_dropped: u64,
@@ -587,6 +588,7 @@ impl Default for HudSnapshot {
             screen_w: 800,
             screen_h: 480,
             aa_dpi: 140,
+            margin_px: 80,
             fps: 30,
             ring_depth: 0,
             ring_dropped: 0,
@@ -1169,10 +1171,18 @@ pub fn read_loadavg_1m() -> Option<f32> {
     raw.split_whitespace().next()?.parse::<f32>().ok()
 }
 
-pub fn cycle_display_preset(w: u32, h: u32, fps: u32, dpi: u32) -> (u32, u32, u32, u32) {
+pub fn cycle_display_preset(
+    w: u32,
+    h: u32,
+    fps: u32,
+    dpi: u32,
+    margin_h: u32,
+) -> (u32, u32, u32, u32, u32) {
     let idx = DISPLAY_PRESETS
         .iter()
-        .position(|&(pw, ph, pf, pd)| pw == w && ph == h && pf == fps && pd == dpi)
+        .position(|&(pw, ph, pf, pd, pm)| {
+            pw == w && ph == h && pf == fps && pd == dpi && pm == margin_h
+        })
         .map(|i| (i + 1) % DISPLAY_PRESETS.len())
         .unwrap_or(0);
     DISPLAY_PRESETS[idx]
@@ -1241,9 +1251,9 @@ struct HudFonts {
 }
 
 #[derive(Clone, Copy)]
-struct FontPair<'a> {
-    primary: &'a FontRef<'static>,
-    fallback: &'a FontRef<'static>,
+pub(crate) struct FontPair<'a> {
+    pub primary: &'a FontRef<'static>,
+    pub fallback: &'a FontRef<'static>,
 }
 
 impl HudFonts {
@@ -1780,7 +1790,8 @@ fn draw_main_cards(
         pal.text_primary,
         &format!("{}x{}", snap.screen_w, snap.screen_h),
     );
-    let aa_sub = format!("{}fps · {}dpi", snap.fps, snap.aa_dpi);
+    let rail_tag = if snap.margin_px > 0 { "Right" } else { "Full" };
+    let aa_sub = format!("{}dpi · {rail_tag}", snap.aa_dpi);
     canvas.draw_text(regular, 11.5, 298, 366, pal.text_muted, &aa_sub);
     if let Some(secs) = ui.display_apply_countdown_secs(now) {
         let amber_bg = if ui.night_mode {
@@ -3473,19 +3484,19 @@ fn draw_pill_right(
     canvas.draw_text_centered(font, 11.0, x + w / 2, y + h / 2 + 4, fg, label);
 }
 
-const fn is_thai_combining_mark(ch: char) -> bool {
+pub(crate) const fn is_thai_combining_mark(ch: char) -> bool {
     matches!(ch as u32, 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E)
 }
 
-const fn is_thai_upper_mark(ch: char) -> bool {
+pub(crate) const fn is_thai_upper_mark(ch: char) -> bool {
     matches!(ch as u32, 0x0E31 | 0x0E34..=0x0E37 | 0x0E47 | 0x0E4D)
 }
 
-const fn is_thai_tone_mark(ch: char) -> bool {
+pub(crate) const fn is_thai_tone_mark(ch: char) -> bool {
     matches!(ch as u32, 0x0E48..=0x0E4C)
 }
 
-fn resolve_glyph(fonts: FontPair<'_>, ch: char) -> (&FontRef<'static>, GlyphId, bool) {
+pub(crate) fn resolve_glyph(fonts: FontPair<'_>, ch: char) -> (&FontRef<'static>, GlyphId, bool) {
     let p_gid = fonts.primary.glyph_id(ch);
     if p_gid.0 != 0 {
         return (fonts.primary, p_gid, false);
@@ -4106,7 +4117,7 @@ fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     ]
 }
 
-fn measure_text(fonts: FontPair<'_>, px_size: f32, text: &str) -> f32 {
+pub(crate) fn measure_text(fonts: FontPair<'_>, px_size: f32, text: &str) -> f32 {
     let scale = PxScale::from(px_size);
     let scaled_p = fonts.primary.as_scaled(scale);
     let scaled_f = fonts.fallback.as_scaled(scale);
@@ -4377,19 +4388,26 @@ impl HudHandle {
                 }
             }
             HudAction::CycleDisplayPreset => {
-                let (nw, nh, nfps, ndpi, cfg_snapshot, cfg_path) = {
+                let (nw, nh, nfps, ndpi, nmargin, cfg_snapshot, cfg_path) = {
                     let mut cfg = deps.config.blocking_lock();
-                    let next =
-                        cycle_display_preset(cfg.screen_w, cfg.screen_h, cfg.fps, cfg.aa_dpi);
+                    let next = cycle_display_preset(
+                        cfg.screen_w,
+                        cfg.screen_h,
+                        cfg.fps,
+                        cfg.aa_dpi,
+                        cfg.margin_px,
+                    );
                     cfg.screen_w = next.0;
                     cfg.screen_h = next.1;
                     cfg.fps = next.2;
                     cfg.aa_dpi = next.3;
+                    cfg.margin_px = next.4;
                     (
                         next.0,
                         next.1,
                         next.2,
                         next.3,
+                        next.4,
                         cfg.clone(),
                         deps.config_path.clone(),
                     )
@@ -4411,13 +4429,16 @@ impl HudHandle {
                     aac.height = nh;
                     aac.fps = nfps;
                     aac.density = ndpi;
+                    aac.margin_h = nmargin;
                 }
-                let is_connected = deps.aa.as_ref().is_some_and(|aa| aa.is_session_connected());
+                let can_reconnect = deps.aa.as_ref().is_some_and(|aa| {
+                    aa.is_session_connected() || aa.status().bt_connected_device.is_some()
+                });
                 let now = Instant::now();
                 {
                     let (m, cv) = &*self.state;
                     let mut ui = m.lock().unwrap();
-                    ui.display_apply_at = if is_connected {
+                    ui.display_apply_at = if can_reconnect {
                         Some(now + DISPLAY_APPLY_DEBOUNCE)
                     } else {
                         None
@@ -4425,20 +4446,22 @@ impl HudHandle {
                     cv.notify_all();
                 }
                 self.render_dirty.store(true, Ordering::Relaxed);
+                let tag = if nmargin > 0 { "Right Rail" } else { "Full" };
                 tracing::info!(
                     width = nw,
                     height = nh,
                     fps = nfps,
                     aa_dpi = ndpi,
-                    debounce_apply = is_connected,
+                    margin_px = nmargin,
+                    debounce_apply = can_reconnect,
                     "hud: cycled AA display preset"
                 );
-                if is_connected {
+                if can_reconnect {
                     self.set_feedback(format!(
-                        "Display: {nw}x{nh} @ {nfps}fps ({ndpi}dpi) — applying in 2.5s"
+                        "Display: {nw}x{nh} {tag} ({ndpi}dpi) — applying in 2.5s"
                     ));
                 } else {
-                    self.set_feedback(format!("Display: {nw}x{nh} @ {nfps}fps ({ndpi}dpi)"));
+                    self.set_feedback(format!("Display: {nw}x{nh} {tag} ({ndpi}dpi)"));
                 }
             }
             HudAction::SaveSnapshot => {
@@ -4538,6 +4561,9 @@ impl HudHandle {
                     if pending_apply && bridge.is_session_connected() {
                         bridge.send_input(AaInputCmd::RestartSession);
                         self.set_feedback("Applying display preset & returning to AA");
+                    } else if pending_apply && bridge.status().bt_connected_device.is_some() {
+                        bridge.trigger_wireless_reconnect();
+                        self.set_feedback("Applying display preset & reconnecting AA");
                     } else {
                         bridge.send_input(AaInputCmd::SetVideoFocus { projected: true });
                         self.set_feedback("Returning to Android Auto");
@@ -4685,6 +4711,7 @@ struct HudRenderSig {
     screen_w: u32,
     screen_h: u32,
     aa_dpi: u32,
+    margin_px: u32,
     fps: u32,
     night_mode: bool,
     qr_mode: QrMode,
@@ -4775,6 +4802,7 @@ impl HudRenderSig {
             screen_w: snap.screen_w,
             screen_h: snap.screen_h,
             aa_dpi: snap.aa_dpi,
+            margin_px: snap.margin_px,
             fps: snap.fps,
             night_mode: ui.night_mode,
             qr_mode: ui.qr_mode,
@@ -4985,11 +5013,11 @@ pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) ->
 
             while !stop.load(Ordering::Relaxed) {
                 let aa_streaming = deps.aa.as_ref().is_some_and(AaBridgeHandle::is_streaming);
-                let yt_fullscreen = deps
+                let yt_video_active = deps
                     .youtube
                     .as_ref()
-                    .is_some_and(YoutubeHandle::is_fullscreen_video);
-                if aa_streaming || yt_fullscreen {
+                    .is_some_and(YoutubeHandle::is_video_output_active);
+                if aa_streaming || yt_video_active {
                     was_paused = true;
                     let (m, cv) = &*hud_worker.state;
                     let g = m.lock().unwrap();
@@ -5067,6 +5095,9 @@ pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) ->
                         if aa.is_session_connected() {
                             aa.send_input(AaInputCmd::RestartSession);
                             hud_worker.set_feedback("Reconnecting AA with new display...");
+                        } else if aa.status().bt_connected_device.is_some() {
+                            aa.trigger_wireless_reconnect();
+                            hud_worker.set_feedback("Connecting AA with new display...");
                         }
                     }
                 }
@@ -5137,11 +5168,11 @@ fn collect_snapshot(deps: &HudActionDeps, hostapd_path: &Path) -> HudSnapshot {
     let zones = read_thermal_zones();
     let max_temp = zones.into_iter().map(|(_, c)| c).reduce(f32::max);
     let dpi = deps.aa_cfg.lock().map(|c| c.density).unwrap_or(140);
-    let (sw, sh) = deps
+    let (sw, sh, margin_px) = deps
         .aa_cfg
         .lock()
-        .map(|c| (c.width, c.height))
-        .unwrap_or((800, 480));
+        .map(|c| (c.width, c.height, c.margin_h))
+        .unwrap_or((800, 480, 80));
     let aa_live = deps.aa.as_ref().map(AaBridgeHandle::status);
     let (
         aa_cert_installed,
@@ -5207,6 +5238,7 @@ fn collect_snapshot(deps: &HudActionDeps, hostapd_path: &Path) -> HudSnapshot {
         screen_w: sw,
         screen_h: sh,
         aa_dpi: dpi,
+        margin_px,
         fps: telem.fps,
         ring_depth: telem.ring.depth,
         ring_dropped: telem.ring.dropped,
@@ -5322,18 +5354,21 @@ mod tests {
         let _ = ui.on_touch(true, 362, 350, 800, 480, t0 + Duration::from_secs(19));
         let (_, act) = ui.on_touch(false, 362, 350, 800, 480, t0 + Duration::from_secs(19));
         assert_eq!(act, Some(HudAction::CycleDisplayPreset));
-        assert_eq!(cycle_display_preset(800, 480, 30, 140), (800, 480, 30, 160));
         assert_eq!(
-            cycle_display_preset(800, 480, 30, 160),
-            (1280, 720, 30, 220)
+            cycle_display_preset(800, 480, 30, 140, 80),
+            (800, 480, 30, 140, 0)
         );
         assert_eq!(
-            cycle_display_preset(1280, 720, 30, 220),
-            (1280, 720, 30, 200)
+            cycle_display_preset(800, 480, 30, 140, 0),
+            (1280, 720, 30, 200, 100)
         );
         assert_eq!(
-            cycle_display_preset(1280, 720, 30, 200),
-            (800, 480, 30, 140)
+            cycle_display_preset(1280, 720, 30, 200, 100),
+            (1280, 720, 30, 220, 0)
+        );
+        assert_eq!(
+            cycle_display_preset(1280, 720, 30, 220, 0),
+            (800, 480, 30, 140, 80)
         );
 
         // Display apply debounce countdown + expiry
