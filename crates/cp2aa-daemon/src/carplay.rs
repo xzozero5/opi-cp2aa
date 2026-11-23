@@ -451,7 +451,7 @@ fn run(
                     }
                 }
             }
-            if let Some(frame) = ring.wait_pop_or_wake(Duration::from_millis(200)) {
+            if let Some(frame) = ring.wait_pop_or_wake(Duration::from_millis(100)) {
                 car.send_frame(&frame.data, frame.pts_90khz, frame.is_idr)?;
             }
         } else {

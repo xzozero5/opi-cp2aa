@@ -662,22 +662,11 @@ pub fn select_media_audio_format(info: &Value) -> (u64, u32) {
     }
 }
 
-/// Select the best bidirectional microphone stream (`speechRecognition` preferred, else
-/// `telephony`) from `/info.audioFormats` `audioInputFormats & audioOutputFormats`.
-pub fn select_input_audio_spec(info: &Value) -> Option<CarMicSpec> {
-    let Some(list) = info
+fn collect_input_audio_masks(info: &Value) -> Option<(u64, u64, u64)> {
+    let list = info
         .as_dictionary()
         .and_then(|d| d.get("audioFormats"))
-        .and_then(Value::as_array)
-    else {
-        return Some(CarMicSpec {
-            audio_type: "telephony",
-            fmt_bit: 1 << 4,
-            rate: 16_000,
-            channels: 1,
-            voice_state: VOICE_PHONE_CALL,
-        });
-    };
+        .and_then(Value::as_array)?;
 
     let mut speech_mask = 0u64;
     let mut telephony_mask = 0u64;
@@ -707,12 +696,11 @@ pub fn select_input_audio_spec(info: &Value) -> Option<CarMicSpec> {
             _ => {}
         }
     }
+    Some((speech_mask, telephony_mask, generic_in_mask))
+}
 
-    for (audio_type, voice_state, mask) in [
-        ("speechRecognition", VOICE_SPEECH_RECOGNIZING, speech_mask),
-        ("telephony", VOICE_PHONE_CALL, telephony_mask),
-        ("telephony", VOICE_PHONE_CALL, generic_in_mask),
-    ] {
+fn select_from_priority_masks(order: [(&'static str, u8, u64); 3]) -> Option<CarMicSpec> {
+    for (audio_type, voice_state, mask) in order {
         if mask == 0 {
             continue;
         }
@@ -730,6 +718,73 @@ pub fn select_input_audio_spec(info: &Value) -> Option<CarMicSpec> {
         }
     }
     None
+}
+
+fn default_telephony_mic_spec() -> CarMicSpec {
+    CarMicSpec {
+        audio_type: "telephony",
+        fmt_bit: 1 << 4,
+        rate: 16_000,
+        channels: 1,
+        voice_state: VOICE_PHONE_CALL,
+    }
+}
+
+/// Select the best bidirectional microphone stream (`speechRecognition` preferred, else
+/// `telephony`) from `/info.audioFormats` `audioInputFormats & audioOutputFormats`.
+pub fn select_input_audio_spec(info: &Value) -> Option<CarMicSpec> {
+    let Some((speech_mask, telephony_mask, generic_in_mask)) = collect_input_audio_masks(info)
+    else {
+        return Some(default_telephony_mic_spec());
+    };
+    select_from_priority_masks([
+        ("speechRecognition", VOICE_SPEECH_RECOGNIZING, speech_mask),
+        ("telephony", VOICE_PHONE_CALL, telephony_mask),
+        ("telephony", VOICE_PHONE_CALL, generic_in_mask),
+    ])
+}
+
+/// Select the best bidirectional full-duplex telephony stream (`telephony` preferred, else
+/// `speechRecognition`) for active voice calls (e.g. Discord/LINE/phone over HFP SCO).
+pub fn select_telephony_audio_spec(info: &Value) -> Option<CarMicSpec> {
+    let Some((speech_mask, telephony_mask, generic_in_mask)) = collect_input_audio_masks(info)
+    else {
+        return Some(default_telephony_mic_spec());
+    };
+    select_from_priority_masks([
+        ("telephony", VOICE_PHONE_CALL, telephony_mask),
+        ("telephony", VOICE_PHONE_CALL, generic_in_mask),
+        ("speechRecognition", VOICE_SPEECH_RECOGNIZING, speech_mask),
+    ])
+}
+
+pub fn desired_mic_spec(
+    speech: Option<CarMicSpec>,
+    telephony: Option<CarMicSpec>,
+    mic_requested: bool,
+    call_active: bool,
+) -> Option<CarMicSpec> {
+    if call_active {
+        telephony.or(speech)
+    } else if mic_requested {
+        speech.or(telephony)
+    } else {
+        None
+    }
+}
+
+fn same_mic_spec(a: Option<CarMicSpec>, b: Option<CarMicSpec>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.audio_type == y.audio_type
+                && x.fmt_bit == y.fmt_bit
+                && x.rate == y.rate
+                && x.channels == y.channels
+                && x.voice_state == y.voice_state
+        }
+        _ => false,
+    }
 }
 
 fn summarize_info(info: &Value) -> String {
@@ -2127,10 +2182,11 @@ pub struct Client {
     peer: SocketAddr,
     udp_bind: SocketAddr,
     media_audio_fmt: (u64, u32),
-    mic_spec: Option<CarMicSpec>,
+    speech_mic_spec: Option<CarMicSpec>,
+    telephony_mic_spec: Option<CarMicSpec>,
     claim_audio: bool,
     mic_enabled: bool,
-    mic_stream_active: bool,
+    active_mic_spec: Option<CarMicSpec>,
     events: Arc<EventState>,
     _discovery: Option<mdns::CarPlayDiscovery>,
     _dhcp: Option<DhcpHandle>,
@@ -2451,7 +2507,8 @@ impl Client {
         let screen_take = screen_take_constraint(&info);
         let initial_sync = needs_initial_screen_sync(&info);
         let media_audio_fmt = select_media_audio_format(&info);
-        let mic_spec = select_input_audio_spec(&info);
+        let speech_mic_spec = select_input_audio_spec(&info);
+        let telephony_mic_spec = select_telephony_audio_spec(&info);
         tracing::info!(
             width,
             height,
@@ -2460,11 +2517,12 @@ impl Client {
             ?screen_take,
             initial_sync,
             ?media_audio_fmt,
-            ?mic_spec,
+            ?speech_mic_spec,
+            ?telephony_mic_spec,
             "car display, media audio & mic negotiated"
         );
         carplog_deferred(format!(
-            "car /info display={width}x{height} uuid={display_id:?} statusFlags={status_flags:?} statsKeepAlive={stats_keepalive} screenTake={screen_take:?} initialSync={initial_sync} mediaAudio=0x{:x}@{} carMic={mic_spec:?}",
+            "car /info display={width}x{height} uuid={display_id:?} statusFlags={status_flags:?} statsKeepAlive={stats_keepalive} screenTake={screen_take:?} initialSync={initial_sync} mediaAudio=0x{:x}@{} carMicSpeech={speech_mic_spec:?} carMicTel={telephony_mic_spec:?}",
             media_audio_fmt.0, media_audio_fmt.1
         ));
         carplog_deferred(format!("car /info summary: {}", summarize_info(&info)));
@@ -2624,10 +2682,11 @@ impl Client {
             peer,
             udp_bind,
             media_audio_fmt,
-            mic_spec,
+            speech_mic_spec,
+            telephony_mic_spec,
             claim_audio,
             mic_enabled: cfg.mic,
-            mic_stream_active: false,
+            active_mic_spec: None,
             events: events_state,
             _discovery: discovery,
             _dhcp: dhcp,
@@ -2684,7 +2743,41 @@ impl Client {
 
     /// Seamlessly swap `MainAudio` (`type=100`) between output-only `media` (`48 kHz` stereo) and
     /// bidirectional `speechRecognition` / `telephony` (`input=true` car microphone RTP -> AA).
-    fn switch_audio_mode(&mut self, want_mic: bool) {
+    fn try_open_mic_stream(&mut self, spec: CarMicSpec) -> bool {
+        self.events
+            .voice_state
+            .store(spec.voice_state, Ordering::Relaxed);
+        let _ = self.control.request_with_timeout(
+            "POST",
+            "/command",
+            Some(build_modes_changed(
+                self.events.screen_owned_by_car.load(Ordering::Relaxed),
+                self.claim_audio,
+                spec.voice_state,
+                self.events.screen_borrowed.load(Ordering::Relaxed),
+                self.events.audio_borrowed.load(Ordering::Relaxed),
+                self.events.audio_deferred.load(Ordering::Relaxed),
+            )),
+            Duration::from_millis(1000),
+        );
+        if let Some(stop_tok) = open_main_audio_stream(
+            &mut self.control,
+            self.peer,
+            self.udp_bind,
+            Some(spec),
+            self.media_audio_fmt,
+            &self.audio_ring,
+            &self.events,
+            &self.workers.0,
+        ) {
+            self.audio_stream_stop = Some(stop_tok);
+            self.active_mic_spec = Some(spec);
+            return true;
+        }
+        false
+    }
+
+    fn switch_audio_mode(&mut self, want: Option<CarMicSpec>) {
         if let Some(old_stop) = self.audio_stream_stop.take() {
             old_stop.store(true, Ordering::Relaxed);
             let _ = self.control.request_with_timeout(
@@ -2695,38 +2788,23 @@ impl Client {
             );
         }
 
-        if want_mic {
-            if let Some(spec) = self.mic_spec {
-                self.events
-                    .voice_state
-                    .store(spec.voice_state, Ordering::Relaxed);
-                let _ = self.control.request_with_timeout(
-                    "POST",
-                    "/command",
-                    Some(build_modes_changed(
-                        self.events.screen_owned_by_car.load(Ordering::Relaxed),
-                        self.claim_audio,
-                        spec.voice_state,
-                        self.events.screen_borrowed.load(Ordering::Relaxed),
-                        self.events.audio_borrowed.load(Ordering::Relaxed),
-                        self.events.audio_deferred.load(Ordering::Relaxed),
-                    )),
-                    Duration::from_millis(1000),
+        if let Some(spec) = want {
+            if self.try_open_mic_stream(spec) {
+                return;
+            }
+            if spec.audio_type == "telephony" {
+                carplog_deferred(
+                    "WARN car refused telephony mic stream; falling back to speechRecognition/media"
+                        .to_string(),
                 );
-                if let Some(stop_tok) = open_main_audio_stream(
-                    &mut self.control,
-                    self.peer,
-                    self.udp_bind,
-                    Some(spec),
-                    self.media_audio_fmt,
-                    &self.audio_ring,
-                    &self.events,
-                    &self.workers.0,
-                ) {
-                    self.audio_stream_stop = Some(stop_tok);
-                    self.mic_stream_active = true;
-                    return;
+                self.telephony_mic_spec = None;
+                if let Some(speech) = self.speech_mic_spec {
+                    if !same_mic_spec(Some(speech), Some(spec)) && self.try_open_mic_stream(speech)
+                    {
+                        return;
+                    }
                 }
+            } else {
                 // Car rejected `input=true` -> disable CarPlay mic swap for the rest of this
                 // session and immediately restore `media` audio so sound never drops!
                 carplog_deferred(
@@ -2737,7 +2815,7 @@ impl Client {
         }
 
         self.events.voice_state.store(VOICE_NONE, Ordering::Relaxed);
-        self.mic_stream_active = false;
+        self.active_mic_spec = None;
         let _ = self.control.request_with_timeout(
             "POST",
             "/command",
@@ -3004,15 +3082,25 @@ impl Client {
             let _ = self.control.request("POST", "/command", Some(body));
         }
         let audio_active = !self.events.audio_deferred.load(Ordering::Relaxed)
-            && (self.audio_stream_stop.is_some() || self.mic_stream_active);
-        let want_mic = audio_active
+            && (self.audio_stream_stop.is_some() || self.active_mic_spec.is_some());
+        let call_active = self.audio_ring.is_call_active();
+        let mic_requested = self.audio_ring.is_mic_requested();
+        let want_spec = if audio_active
             && self.claim_audio
             && self.mic_enabled
-            && self.mic_spec.is_some()
             && !self.events.audio_borrowed.load(Ordering::Relaxed)
-            && self.audio_ring.is_mic_requested();
-        if audio_active && want_mic != self.mic_stream_active {
-            self.switch_audio_mode(want_mic);
+        {
+            desired_mic_spec(
+                self.speech_mic_spec,
+                self.telephony_mic_spec,
+                mic_requested,
+                call_active,
+            )
+        } else {
+            None
+        };
+        if audio_active && !same_mic_spec(want_spec, self.active_mic_spec) {
+            self.switch_audio_mode(want_spec);
         }
         if self.last_feedback.elapsed() >= Duration::from_secs(1) {
             let fb_reply = self.control.request("POST", "/feedback", None)?;
@@ -3767,10 +3855,11 @@ mod tests {
             peer: ctrl_addr,
             udp_bind: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
             media_audio_fmt: (AUDIO_FMT_PCM_48000_16BIT_STEREO, 48_000),
-            mic_spec: None,
+            speech_mic_spec: None,
+            telephony_mic_spec: None,
             claim_audio: true,
             mic_enabled: false,
-            mic_stream_active: false,
+            active_mic_spec: None,
             events,
             _discovery: None,
             _dhcp: None,
@@ -4396,5 +4485,45 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn mg3_telephony_and_speech_mic_selection() {
+        let speech_entry = dict([
+            ("audioType", text("speechRecognition")),
+            ("type", Value::Integer(100u64.into())),
+            ("audioInputFormats", Value::Integer(64u64.into())),
+            ("audioOutputFormats", Value::Integer(64u64.into())),
+        ]);
+        let telephony_entry = dict([
+            ("audioType", text("telephony")),
+            ("type", Value::Integer(100u64.into())),
+            ("audioInputFormats", Value::Integer(276u64.into())),
+            ("audioOutputFormats", Value::Integer(276u64.into())),
+        ]);
+        let info = dict([(
+            "audioFormats",
+            Value::Array(vec![telephony_entry, speech_entry]),
+        )]);
+
+        let speech = select_input_audio_spec(&info).expect("speech spec");
+        assert_eq!(speech.audio_type, "speechRecognition");
+        assert_eq!(speech.rate, 24_000);
+        assert_eq!(speech.voice_state, VOICE_SPEECH_RECOGNIZING);
+
+        let telephony = select_telephony_audio_spec(&info).expect("telephony spec");
+        assert_eq!(telephony.audio_type, "telephony");
+        assert_eq!(telephony.rate, 16_000);
+        assert_eq!(telephony.voice_state, VOICE_PHONE_CALL);
+
+        // Idle -> None; Call active -> telephony; Mic requested (no call) -> speechRecognition
+        assert!(desired_mic_spec(Some(speech), Some(telephony), false, false).is_none());
+        let call_want = desired_mic_spec(Some(speech), Some(telephony), true, true).unwrap();
+        assert_eq!(call_want.audio_type, "telephony");
+        let mic_want = desired_mic_spec(Some(speech), Some(telephony), true, false).unwrap();
+        assert_eq!(mic_want.audio_type, "speechRecognition");
+        // Fallback if telephony missing
+        let fallback_want = desired_mic_spec(Some(speech), None, false, true).unwrap();
+        assert_eq!(fallback_want.audio_type, "speechRecognition");
     }
 }

@@ -46,8 +46,29 @@ pub const BT_HFP_CONNECTED_SETTLE: Duration = Duration::from_secs(2);
 pub const BT_NAP_CONNECTED_SETTLE: Duration = Duration::from_secs(2);
 pub const BT_HFP_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 pub const BT_DBUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+use bridge_core::AudioRing;
+
 pub const BT_AA_RECONNECT_FALLBACK_DELAY: Duration = Duration::from_secs(4);
+pub const BT_AA_RECONNECT_MAX_RETRIES: u8 = 3;
+pub const BT_AA_RECONNECT_RETRY_DELAY: Duration = Duration::from_secs(12);
 pub const BT_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Clamp negotiated Bluetooth SCO MTU to an even `s16le` byte count inside `48..=240`.
+pub fn sanitize_sco_mtu(raw_mtu: u16) -> usize {
+    if raw_mtu < 48 {
+        48
+    } else {
+        usize::from(raw_mtu & !1).min(240)
+    }
+}
+
+/// Format a 6-byte little-endian BlueZ `bdaddr_t` as `AA:BB:CC:DD:EE:FF`.
+pub fn format_bdaddr_le(addr: &[u8; 6]) -> String {
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]
+    )
+}
 
 pub const AA_SDP_RECORD: &str = concat!(
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
@@ -482,8 +503,11 @@ impl HfpHfClient {
             {
                 let id = rest.trim();
                 if !id.is_empty() {
+                    tracing::debug!(codec_id = id, "bt: HFP codec negotiation AT+BCS");
                     out.extend_from_slice(format!("AT+BCS={id}\r").as_bytes());
                 }
+            } else if upper == "RING" {
+                tracing::info!("bt: HFP incoming call ring");
             } else if upper.starts_with("AT+") {
                 out.extend_from_slice(b"\r\nOK\r\n");
             } else if upper == "OK" {
@@ -898,12 +922,14 @@ pub fn detect_bt_pan_iface(sys_class_net: &Path) -> Option<String> {
 
 // ── Linux BlueZ D-Bus Coordinator & Poll-Based RFCOMM Workers ────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_bt_wireless(
     status: Arc<Mutex<AaStatus>>,
     streaming: Arc<AtomicBool>,
     session_connected: Arc<AtomicBool>,
     pan_retry_requested: Arc<AtomicBool>,
     aa_reconnect_requested: Arc<AtomicBool>,
+    audio_ring: AudioRing,
     #[cfg(target_os = "linux")] bt_notify: Arc<tokio::sync::Notify>,
     stop: Arc<AtomicBool>,
 ) {
@@ -915,6 +941,7 @@ pub fn spawn_bt_wireless(
             session_connected,
             pan_retry_requested,
             aa_reconnect_requested,
+            audio_ring,
             bt_notify,
             stop,
         );
@@ -927,6 +954,7 @@ pub fn spawn_bt_wireless(
             session_connected,
             pan_retry_requested,
             aa_reconnect_requested,
+            audio_ring,
             stop,
         );
     }
@@ -1285,15 +1313,23 @@ mod linux {
         format_bssid_upper(raw)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_bluez_worker(
         status: Arc<Mutex<AaStatus>>,
         streaming: Arc<AtomicBool>,
         session_connected: Arc<AtomicBool>,
         pan_retry_requested: Arc<AtomicBool>,
         aa_reconnect_requested: Arc<AtomicBool>,
+        audio_ring: AudioRing,
         bt_notify: Arc<tokio::sync::Notify>,
         stop: Arc<AtomicBool>,
     ) {
+        let sco_ring = audio_ring.clone();
+        let sco_stop = stop.clone();
+        let _ = std::thread::Builder::new()
+            .name("cp2aa-bt-sco".into())
+            .spawn(move || run_sco_audio_bridge(sco_ring, sco_stop));
+
         let _ = std::thread::Builder::new()
             .name("cp2aa-aa-bt".into())
             .spawn(move || {
@@ -1336,6 +1372,245 @@ mod linux {
             });
     }
 
+    #[repr(C)]
+    struct SockaddrSco {
+        sco_family: libc::sa_family_t,
+        sco_bdaddr: [u8; 6],
+    }
+
+    #[repr(C)]
+    struct BtVoice {
+        setting: u16,
+    }
+
+    #[repr(C)]
+    struct ScoOptions {
+        mtu: u16,
+    }
+
+    struct FdGuard(libc::c_int);
+
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                unsafe {
+                    libc::close(self.0);
+                }
+            }
+        }
+    }
+
+    struct CallActiveGuard(AudioRing);
+
+    impl Drop for CallActiveGuard {
+        fn drop(&mut self) {
+            self.0.set_call_active(false);
+        }
+    }
+
+    fn run_sco_audio_bridge(audio_ring: AudioRing, stop: Arc<AtomicBool>) {
+        const BTPROTO_SCO: libc::c_int = 2;
+        const SOL_BLUETOOTH: libc::c_int = 274;
+        const BT_VOICE: libc::c_int = 11;
+        const BT_VOICE_CVSD_16BIT: u16 = 0x0060;
+        const SOL_SCO: libc::c_int = 17;
+        const SCO_OPTIONS: libc::c_int = 1;
+
+        while !stop.load(Ordering::Relaxed) {
+            let listen_fd = unsafe {
+                libc::socket(
+                    libc::AF_BLUETOOTH,
+                    libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                    BTPROTO_SCO,
+                )
+            };
+            if listen_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EAFNOSUPPORT)
+                    || err.raw_os_error() == Some(libc::EPROTONOSUPPORT)
+                {
+                    tracing::warn!(
+                        "bt: kernel lacks BTPROTO_SCO support ({err}); HFP call audio disabled"
+                    );
+                    return;
+                }
+                tracing::debug!("bt: SCO socket open failed ({err}); retrying");
+                for _ in 0..8 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                continue;
+            }
+            let _listen_guard = FdGuard(listen_fd);
+
+            let bind_addr = SockaddrSco {
+                sco_family: libc::AF_BLUETOOTH as libc::sa_family_t,
+                sco_bdaddr: [0; 6],
+            };
+            let bind_rc = unsafe {
+                libc::bind(
+                    listen_fd,
+                    (&bind_addr as *const SockaddrSco).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<SockaddrSco>() as libc::socklen_t,
+                )
+            };
+            if bind_rc < 0 || unsafe { libc::listen(listen_fd, 2) } < 0 {
+                let err = std::io::Error::last_os_error();
+                tracing::debug!("bt: SCO bind/listen failed ({err}); retrying");
+                for _ in 0..8 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                continue;
+            }
+
+            tracing::info!("bt: listening for HFP SCO full-duplex voice sockets");
+            while !stop.load(Ordering::Relaxed) {
+                let mut pfd = libc::pollfd {
+                    fd: listen_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let prc = unsafe { libc::poll(&mut pfd, 1, 250) };
+                if prc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if prc == 0 || (pfd.revents & libc::POLLIN) == 0 {
+                    continue;
+                }
+
+                let mut peer = SockaddrSco {
+                    sco_family: 0,
+                    sco_bdaddr: [0; 6],
+                };
+                let mut peer_len = std::mem::size_of::<SockaddrSco>() as libc::socklen_t;
+                let conn_fd = unsafe {
+                    libc::accept4(
+                        listen_fd,
+                        (&mut peer as *mut SockaddrSco).cast::<libc::sockaddr>(),
+                        &mut peer_len,
+                        libc::SOCK_CLOEXEC,
+                    )
+                };
+                if conn_fd < 0 {
+                    continue;
+                }
+                let _conn_guard = FdGuard(conn_fd);
+
+                let voice = BtVoice {
+                    setting: BT_VOICE_CVSD_16BIT,
+                };
+                unsafe {
+                    let _ = libc::setsockopt(
+                        conn_fd,
+                        SOL_BLUETOOTH,
+                        BT_VOICE,
+                        (&voice as *const BtVoice).cast::<libc::c_void>(),
+                        std::mem::size_of::<BtVoice>() as libc::socklen_t,
+                    );
+                }
+
+                let mut opts = ScoOptions { mtu: 48 };
+                let mut opts_len = std::mem::size_of::<ScoOptions>() as libc::socklen_t;
+                let _ = unsafe {
+                    libc::getsockopt(
+                        conn_fd,
+                        SOL_SCO,
+                        SCO_OPTIONS,
+                        (&mut opts as *mut ScoOptions).cast::<libc::c_void>(),
+                        &mut opts_len,
+                    )
+                };
+                let mtu = sanitize_sco_mtu(opts.mtu);
+                let peer_mac = format_bdaddr_le(&peer.sco_bdaddr);
+
+                let _call_guard = CallActiveGuard(audio_ring.clone());
+                audio_ring.set_call_active(true);
+                tracing::info!(
+                    peer = %peer_mac,
+                    raw_mtu = opts.mtu,
+                    mtu,
+                    "bt: HFP SCO audio link connected — bridging car mic & speakers"
+                );
+
+                let mut rx_buf = vec![0u8; mtu];
+                while !stop.load(Ordering::Relaxed) {
+                    let mut cpfd = libc::pollfd {
+                        fd: conn_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut cpfd, 1, 20) };
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+                    if (cpfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                        && (cpfd.revents & libc::POLLIN) == 0
+                    {
+                        break;
+                    }
+                    if rc == 0 || (cpfd.revents & libc::POLLIN) == 0 {
+                        continue;
+                    }
+
+                    let n = unsafe {
+                        libc::recv(conn_fd, rx_buf.as_mut_ptr().cast::<libc::c_void>(), mtu, 0)
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    if n < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted
+                            || err.kind() == std::io::ErrorKind::WouldBlock
+                        {
+                            continue;
+                        }
+                        tracing::debug!("bt: SCO recv ended ({err})");
+                        break;
+                    }
+
+                    let rx_len = (n as usize) & !1;
+                    if rx_len > 0 {
+                        audio_ring.push_voice_8k_mono_s16le(&rx_buf[..rx_len]);
+                    }
+                    let tx_samples = (rx_len / 2).clamp(24, mtu / 2);
+                    let tx_pcm = audio_ring.pull_mic_8k_mono_s16le(tx_samples);
+                    let sent = unsafe {
+                        libc::send(
+                            conn_fd,
+                            tx_pcm.as_ptr().cast::<libc::c_void>(),
+                            tx_pcm.len(),
+                            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                        )
+                    };
+                    if sent < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() != std::io::ErrorKind::Interrupted
+                            && err.kind() != std::io::ErrorKind::WouldBlock
+                        {
+                            tracing::debug!("bt: SCO send ended ({err})");
+                            break;
+                        }
+                    }
+                }
+                tracing::info!(peer = %peer_mac, "bt: HFP SCO audio link closed");
+            }
+        }
+    }
+
     pub(super) struct BluezPollState {
         was_connected: HashMap<String, bool>,
         connected_since: HashMap<String, Instant>,
@@ -1349,6 +1624,8 @@ mod linux {
         last_hfp_offline_error: HashMap<String, String>,
         last_manual_pan_retry_at: Option<Instant>,
         pub(super) aa_reconnect_deadline: Option<Instant>,
+        pub(super) aa_reconnect_retries_left: u8,
+        pub(super) aa_reconnect_next_retry: Option<Instant>,
         was_aa_streaming: bool,
         startup_ticks: u8,
         any_adapter_powered: bool,
@@ -1376,6 +1653,8 @@ mod linux {
                 last_hfp_offline_error: HashMap::new(),
                 last_manual_pan_retry_at: None,
                 aa_reconnect_deadline: None,
+                aa_reconnect_retries_left: 0,
+                aa_reconnect_next_retry: None,
                 was_aa_streaming: false,
                 startup_ticks: 0,
                 any_adapter_powered: false,
@@ -1400,11 +1679,15 @@ mod linux {
             let reconnect_due = self
                 .aa_reconnect_deadline
                 .map(|deadline| deadline.saturating_duration_since(now));
+            let retry_due = self
+                .aa_reconnect_next_retry
+                .map(|next| next.saturating_duration_since(now));
             let min_due = [
                 self.hfp_offline_backoff.next_due_after(now),
                 self.hfp_conn_backoff.next_due_after(now),
                 nap_due,
                 reconnect_due,
+                retry_due,
             ]
             .into_iter()
             .flatten()
@@ -1414,6 +1697,28 @@ mod linux {
                 None => default_poll,
             };
             raw.clamp(Duration::from_millis(250), Duration::from_secs(5))
+        }
+    }
+
+    fn arm_aa_reconnect_cycle(state: &mut BluezPollState, shared: &BluezShared) {
+        let retriggered = {
+            let map = shared.aa_retriggers.lock().unwrap();
+            trigger_aa_rfcomm_retriggers(&map)
+        };
+        if retriggered > 0 {
+            state.aa_reconnect_deadline = Some(Instant::now() + BT_AA_RECONNECT_FALLBACK_DELAY);
+            tracing::info!(
+                retriggered,
+                retries_left = state.aa_reconnect_retries_left,
+                fallback_delay_s = BT_AA_RECONNECT_FALLBACK_DELAY.as_secs(),
+                "bt: Stage 1 AA reconnect triggered via open AA RFCOMM"
+            );
+        } else {
+            state.aa_reconnect_deadline = Some(Instant::now());
+            tracing::info!(
+                retries_left = state.aa_reconnect_retries_left,
+                "bt: no open AA RFCOMM channel; escalating directly to Stage 2 HFP reconnect"
+            );
         }
     }
 
@@ -1478,30 +1783,27 @@ mod linux {
 
         let mut was_paused_no_cert = false;
         while !stop.load(Ordering::Relaxed) {
-            if consume_aa_reconnect_request(&shared.aa_reconnect_requested) {
-                let retriggered = {
-                    let map = shared.aa_retriggers.lock().unwrap();
-                    trigger_aa_rfcomm_retriggers(&map)
-                };
-                if retriggered > 0 {
-                    poll_state.aa_reconnect_deadline =
-                        Some(Instant::now() + BT_AA_RECONNECT_FALLBACK_DELAY);
-                    tracing::info!(
-                        retriggered,
-                        fallback_delay_s = BT_AA_RECONNECT_FALLBACK_DELAY.as_secs(),
-                        "bt: Stage 1 AA reconnect triggered via open AA RFCOMM"
-                    );
-                } else {
-                    poll_state.aa_reconnect_deadline = Some(Instant::now());
-                    tracing::info!(
-                        "bt: no open AA RFCOMM channel; escalating directly to Stage 2 HFP reconnect"
-                    );
-                }
-            }
             let aa_streaming = streaming.load(Ordering::Relaxed);
             let aa_session_up = session_connected.load(Ordering::Relaxed);
             if aa_session_up || aa_streaming {
                 poll_state.aa_reconnect_deadline = None;
+                poll_state.aa_reconnect_retries_left = 0;
+                poll_state.aa_reconnect_next_retry = None;
+            }
+            if consume_aa_reconnect_request(&shared.aa_reconnect_requested) {
+                poll_state.aa_reconnect_retries_left = BT_AA_RECONNECT_MAX_RETRIES;
+                poll_state.aa_reconnect_next_retry = None;
+                arm_aa_reconnect_cycle(&mut poll_state, &shared);
+            } else if poll_state
+                .aa_reconnect_next_retry
+                .is_some_and(|t| Instant::now() >= t)
+            {
+                poll_state.aa_reconnect_next_retry = None;
+                if !aa_session_up && !aa_streaming && poll_state.aa_reconnect_retries_left > 0 {
+                    arm_aa_reconnect_cycle(&mut poll_state, &shared);
+                } else {
+                    poll_state.aa_reconnect_retries_left = 0;
+                }
             }
             let force_pan_retry = consume_pan_retry_request(
                 &shared.pan_retry_requested,
@@ -2171,7 +2473,24 @@ mod linux {
                         }
                     }
                 }
+                if state.aa_reconnect_retries_left > 0 {
+                    state.aa_reconnect_retries_left -= 1;
+                    if state.aa_reconnect_retries_left > 0 {
+                        state.aa_reconnect_next_retry =
+                            Some(Instant::now() + BT_AA_RECONNECT_RETRY_DELAY);
+                        tracing::info!(
+                            retries_left = state.aa_reconnect_retries_left,
+                            next_retry_s = BT_AA_RECONNECT_RETRY_DELAY.as_secs(),
+                            "bt: armed bounded AA reconnect retry"
+                        );
+                    } else {
+                        state.aa_reconnect_next_retry = None;
+                    }
+                }
                 return Ok(());
+            } else {
+                state.aa_reconnect_retries_left = 0;
+                state.aa_reconnect_next_retry = None;
             }
         }
 
@@ -3402,5 +3721,33 @@ bluetoothd: bnep0 final 7
         .is_empty());
         assert!(pending.is_empty());
         assert_eq!(nap_backoff.failure_count(&dev), 0);
+    }
+
+    #[test]
+    fn sanitize_sco_mtu_clamps_to_even_hci_range() {
+        assert_eq!(super::sanitize_sco_mtu(0), 48);
+        assert_eq!(super::sanitize_sco_mtu(24), 48);
+        assert_eq!(super::sanitize_sco_mtu(48), 48);
+        assert_eq!(super::sanitize_sco_mtu(121), 120);
+        assert_eq!(super::sanitize_sco_mtu(240), 240);
+        assert_eq!(super::sanitize_sco_mtu(512), 240);
+    }
+
+    #[test]
+    fn bdaddr_le_formats_big_endian_mac() {
+        assert_eq!(
+            super::format_bdaddr_le(&[0x03, 0x3C, 0xB8, 0x5A, 0xB7, 0xAC]),
+            "AC:B7:5A:B8:3C:03"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bluez_poll_state_wakes_for_retry_schedule() {
+        let mut state = super::linux::BluezPollState::default();
+        let now = Instant::now();
+        state.aa_reconnect_next_retry = Some(now + Duration::from_millis(900));
+        let wait = state.next_wakeup_delay(now, Duration::from_secs(5), false);
+        assert!(wait <= Duration::from_millis(900));
     }
 }

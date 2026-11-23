@@ -57,9 +57,22 @@ impl AaConfig {
         }
     }
 
-    pub fn touch_dimensions(&self) -> (u32, u32) {
+    /// Active content viewport `(active_w, active_h, off_x, off_y)` inside the full codec frame.
+    pub fn active_viewport(&self) -> (u32, u32, u32, u32) {
         let (_, w, h) = self.normalized_resolution();
-        (w.max(1), h.max(1))
+        let mw = self.margin_w.min(w.saturating_sub(64));
+        let mh = self.margin_h.min(h.saturating_sub(64));
+        (
+            w.saturating_sub(mw).max(1),
+            h.saturating_sub(mh).max(1),
+            mw / 2,
+            mh / 2,
+        )
+    }
+
+    pub fn touch_dimensions(&self) -> (u32, u32) {
+        let (aw, ah, _, _) = self.active_viewport();
+        (aw, ah)
     }
 }
 
@@ -75,6 +88,7 @@ fn scale_panel_coord(val: u32, max_val: u32, dim: u32) -> u16 {
 /// USB0/CarPlay (intentionally omits `ByeByeRequest`, since both `reason=1` and `reason=2`
 /// suppress phone auto-reconnect).
 pub const RESTART_SESSION_REASON: &str = "restarting AA session for display config";
+pub const PHONE_BYEBYE_PREFIX: &str = "phone ended AA session (";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AaEvent {
@@ -212,9 +226,12 @@ impl AaSession {
             }
             return Ok(out);
         }
-        let (tw, th) = self.cfg.touch_dimensions();
-        let mx = scale_panel_coord(x, max_x, tw);
-        let my = scale_panel_coord(y, max_y, th);
+        let (_, pw, ph) = self.cfg.normalized_resolution();
+        let (aw, ah, off_x, off_y) = self.cfg.active_viewport();
+        let px = scale_panel_coord(x, max_x, pw.max(1));
+        let py = scale_panel_coord(y, max_y, ph.max(1));
+        let mx = u32::from(px).saturating_sub(off_x).min(aw - 1) as u16;
+        let my = u32::from(py).saturating_sub(off_y).min(ah - 1) as u16;
         let Some(mapped) = self.touch_mapper.on_panel_touch(down, mx, my) else {
             return Ok(out);
         };
@@ -900,7 +917,7 @@ impl AaSession {
 }
 
 fn build_discovery_response(cfg: &AaConfig) -> ServiceDiscoveryResponse {
-    let (res_enum, w, h) = cfg.normalized_resolution();
+    let (res_enum, _w, _h) = cfg.normalized_resolution();
     let fps_enum = if cfg.fps >= 60 {
         VIDEO_FPS_60
     } else {
@@ -960,10 +977,13 @@ fn build_discovery_response(cfg: &AaConfig) -> ServiceDiscoveryResponse {
             id: i32::from(CH_INPUT),
             input_source_service: Some(InputSourceService {
                 keycodes_supported: KeyCode::SUPPORTED_ANDROID_KEYCODES.to_vec(),
-                touchscreen: vec![TouchScreen {
-                    width: w as i32,
-                    height: h as i32,
-                    r#type: Some(TOUCHSCREEN_CAPACITIVE),
+                touchscreen: vec![{
+                    let (active_w, active_h, _, _) = cfg.active_viewport();
+                    TouchScreen {
+                        width: active_w as i32,
+                        height: active_h as i32,
+                        r#type: Some(TOUCHSCREEN_CAPACITIVE),
+                    }
                 }],
             }),
             ..Default::default()
@@ -986,9 +1006,9 @@ fn build_discovery_response(cfg: &AaConfig) -> ServiceDiscoveryResponse {
         probe_for_support: Some(false),
         connection_configuration: Some(ConnectionConfiguration {
             ping_configuration: Some(PingConfiguration {
-                timeout_ms: Some(3000),
-                interval_ms: Some(1000),
-                high_latency_threshold_ms: Some(200),
+                timeout_ms: Some(12_000),
+                interval_ms: Some(4_000),
+                high_latency_threshold_ms: Some(1_000),
                 tracked_ping_count: Some(5),
             }),
         }),
@@ -1347,7 +1367,7 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        // Down -> max corner ignores margin_h/margin_w bug and hits full (799, 479)
+        // Down -> max corner respects active viewport (776x432 with margin_w=24, margin_h=48)
         let evs = s
             .on_car_touch(true, 32767, 32767, 32767, 32767, 1_500_000_000)
             .unwrap();
@@ -1358,8 +1378,8 @@ mod tests {
         assert_eq!(
             te.pointer_data,
             vec![Pointer {
-                x: 799,
-                y: 479,
+                x: 775,
+                y: 431,
                 pointer_id: 0
             }]
         );
@@ -1631,5 +1651,120 @@ mod tests {
             !evs5.iter().any(|e| matches!(e, AaEvent::Write(_))),
             "request_reload must not emit ByeByeRequest"
         );
+    }
+
+    #[test]
+    fn touch_viewport_offsets_margin_h_80_and_zero_margins() {
+        // 800x480 with margin_h=80 -> active viewport 800x400 with off_y=40
+        let cfg80 = AaConfig {
+            width: 800,
+            height: 480,
+            margin_w: 0,
+            margin_h: 80,
+            ..AaConfig::default()
+        };
+        assert_eq!(cfg80.active_viewport(), (800, 400, 0, 40));
+        assert_eq!(cfg80.touch_dimensions(), (800, 400));
+
+        let mut s = AaSession::new(cfg80, Box::new(XorTls { done: false }));
+        s.start().unwrap();
+        s.on_bytes(&phone_pkt(
+            0,
+            false,
+            false,
+            MSG_VERSION_RESPONSE,
+            &[0, 1, 0, 7, 0, 0],
+        ))
+        .unwrap();
+        s.on_bytes(&phone_pkt(0, false, false, MSG_ENCAPSULATED_SSL, b"SHLO"))
+            .unwrap();
+        let open = ChannelOpenRequest {
+            priority: 0,
+            service_id: i32::from(CH_INPUT),
+        }
+        .encode_to_vec();
+        s.on_bytes(&phone_pkt(
+            CH_INPUT,
+            true,
+            true,
+            MSG_CHANNEL_OPEN_REQUEST,
+            &open,
+        ))
+        .unwrap();
+
+        // Tap at y=40 on full 480p panel (top edge of active area) -> y=0
+        let evs = s
+            .on_car_touch(true, 16384, 2730, 32767, 32767, 1_000_000_000)
+            .unwrap();
+        let pt = decode_input_report(&evs).touch_event.unwrap().pointer_data[0].clone();
+        assert_eq!((pt.x, pt.y), (400, 0));
+
+        // Tap inside bottom dock around y=400 on 480p (raw 27306/32767) -> 400 - 40 = 360
+        let evs = s
+            .on_car_touch(true, 16384, 27306, 32767, 32767, 1_100_000_000)
+            .unwrap();
+        let pt = decode_input_report(&evs).touch_event.unwrap().pointer_data[0].clone();
+        assert!((359..=361).contains(&pt.y), "got y={}", pt.y);
+
+        // Tap inside top/bottom letterbox bars clamps cleanly to [0, 399]
+        let evs = s
+            .on_car_touch(true, 0, 0, 32767, 32767, 1_200_000_000)
+            .unwrap();
+        let pt = decode_input_report(&evs).touch_event.unwrap().pointer_data[0].clone();
+        assert_eq!((pt.x, pt.y), (0, 0));
+        let evs = s
+            .on_car_touch(false, 32767, 32767, 32767, 32767, 1_300_000_000)
+            .unwrap();
+        let pt = decode_input_report(&evs).touch_event.unwrap().pointer_data[0].clone();
+        assert_eq!((pt.x, pt.y), (799, 399));
+
+        // margin_h=0 keeps full 800x480
+        let cfg0 = AaConfig {
+            width: 800,
+            height: 480,
+            margin_w: 0,
+            margin_h: 0,
+            ..AaConfig::default()
+        };
+        assert_eq!(cfg0.active_viewport(), (800, 480, 0, 0));
+
+        // 1280x720 with margin_h=100 -> 1280x620, off_y=50
+        let cfg_hd = AaConfig {
+            width: 1280,
+            height: 720,
+            margin_w: 0,
+            margin_h: 100,
+            ..AaConfig::default()
+        };
+        assert_eq!(cfg_hd.active_viewport(), (1280, 620, 0, 50));
+    }
+
+    #[test]
+    fn service_discovery_reports_active_touchscreen_and_relaxed_pings() {
+        let cfg = AaConfig {
+            width: 800,
+            height: 480,
+            margin_w: 0,
+            margin_h: 80,
+            ..AaConfig::default()
+        };
+        let resp = build_discovery_response(&cfg);
+        let input = resp
+            .channels
+            .iter()
+            .find(|s| s.id == i32::from(CH_INPUT))
+            .and_then(|s| s.input_source_service.as_ref())
+            .expect("input service");
+        assert_eq!(input.touchscreen[0].width, 800);
+        assert_eq!(input.touchscreen[0].height, 400);
+
+        let ping = resp
+            .connection_configuration
+            .and_then(|c| c.ping_configuration)
+            .expect("ping config");
+        assert_eq!(ping.timeout_ms, Some(12_000));
+        assert_eq!(ping.interval_ms, Some(4_000));
+        assert_eq!(ping.high_latency_threshold_ms, Some(1_000));
+        assert_eq!(ping.tracked_ping_count, Some(5));
     }
 }

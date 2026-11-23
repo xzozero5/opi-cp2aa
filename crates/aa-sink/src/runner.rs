@@ -14,13 +14,15 @@ use bridge_core::ring::{VideoRing, VideoSource};
 use bridge_core::AudioRing;
 use serde::Serialize;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_WIRELESS_AA_PORT: u16 = 5288;
+const WIRELESS_AA_STALE_RX_TIMEOUT: Duration = Duration::from_secs(20);
+const WIRELESS_AA_RECONNECT_GRACE: Duration = Duration::from_millis(1_500);
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct AaStatus {
@@ -121,6 +123,55 @@ struct StampedInput {
 struct ActiveSessionTx {
     wake_tx: mpsc::SyncSender<ConnMsg>,
     input_tx: mpsc::Sender<StampedInput>,
+}
+
+struct ActiveTcpAbort {
+    preempted: Arc<AtomicBool>,
+    wake_tx: mpsc::SyncSender<ConnMsg>,
+    stream: TcpStream,
+}
+
+impl ActiveTcpAbort {
+    fn preempt(&self) {
+        self.preempted.store(true, Ordering::Release);
+        let _ = self.stream.shutdown(Shutdown::Both);
+        let _ = self.wake_tx.try_send(ConnMsg::RxClosed(Some(
+            "preempted by newer inbound wireless AA TCP connection".into(),
+        )));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionOutcome {
+    restart_requested: bool,
+    was_connected: bool,
+    clean_phone_byebye: bool,
+    was_native_paused: bool,
+}
+
+fn should_auto_reconnect_after_tcp_drop(
+    outcome: SessionOutcome,
+    preempted: bool,
+    pending_tcp: usize,
+    youtube_active: bool,
+    stop: bool,
+) -> bool {
+    if stop
+        || preempted
+        || pending_tcp > 0
+        || outcome.clean_phone_byebye
+        || outcome.was_native_paused
+        || youtube_active
+    {
+        return false;
+    }
+    outcome.restart_requested || outcome.was_connected
+}
+
+fn dec_pending_tcp(counter: &AtomicUsize) {
+    let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
+        Some(v.saturating_sub(1))
+    });
 }
 
 enum ConnMsg {
@@ -251,8 +302,10 @@ pub fn spawn_aa_bridge(
     let exited_to_native = Arc::new(AtomicBool::new(false));
     let youtube_audio_active = Arc::new(AtomicBool::new(false));
     let active_tx: Arc<Mutex<Option<ActiveSessionTx>>> = Arc::new(Mutex::new(None));
+    let active_tcp: Arc<Mutex<Option<ActiveTcpAbort>>> = Arc::new(Mutex::new(None));
     let (dial_tx, dial_rx) = mpsc::channel::<SocketAddr>();
     let (tcp_conn_tx, tcp_conn_rx) = mpsc::sync_channel::<(TcpStream, String)>(2);
+    let pending_tcp_count = Arc::new(AtomicUsize::new(0));
     let coord_wake = AaCoordinatorWake::default();
     let pan_retry_requested = Arc::new(AtomicBool::new(false));
     let aa_reconnect_requested = Arc::new(AtomicBool::new(false));
@@ -265,6 +318,7 @@ pub fn spawn_aa_bridge(
         session_connected.clone(),
         pan_retry_requested.clone(),
         aa_reconnect_requested.clone(),
+        audio_ring.clone(),
         #[cfg(target_os = "linux")]
         bt_notify.clone(),
         stop.clone(),
@@ -275,6 +329,8 @@ pub fn spawn_aa_bridge(
         let stop_tcp = stop.clone();
         let tx = tcp_conn_tx.clone();
         let tcp_wake = coord_wake.clone();
+        let tcp_abort_slot = active_tcp.clone();
+        let pending_counter = pending_tcp_count.clone();
         let _ = std::thread::Builder::new()
             .name("cp2aa-aa-tcp".into())
             .spawn(move || {
@@ -291,7 +347,16 @@ pub fn spawn_aa_bridge(
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_nodelay(true);
                             tune_wireless_aa_tcp_socket(&stream);
-                            let _ = tx.try_send((stream, format!("tcp:{peer}")));
+                            if let Some(prev) = tcp_abort_slot.lock().unwrap().as_ref() {
+                                tracing::info!(
+                                    "aa: incoming TCP {peer} preempting previous wireless session"
+                                );
+                                prev.preempt();
+                            }
+                            pending_counter.fetch_add(1, Ordering::AcqRel);
+                            if tx.try_send((stream, format!("tcp:{peer}"))).is_err() {
+                                dec_pending_tcp(&pending_counter);
+                            }
                             tcp_wake.notify();
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -351,7 +416,12 @@ pub fn spawn_aa_bridge(
                                 st.state = "waiting_for_cert".into();
                             }
                             for _ in 0..10 {
-                                drain_pending_without_cert(&dial_rx, &tcp_conn_rx, &status);
+                                drain_pending_without_cert(
+                                    &dial_rx,
+                                    &tcp_conn_rx,
+                                    &pending_tcp_count,
+                                    &status,
+                                );
                                 if stop.load(Ordering::Relaxed) {
                                     break;
                                 }
@@ -384,6 +454,9 @@ pub fn spawn_aa_bridge(
                                     &exited_to_native,
                                     &youtube_audio_active,
                                     &active_tx,
+                                    &active_tcp,
+                                    &pending_tcp_count,
+                                    &loop_wake,
                                     &loop_aa_reconnect,
                                     #[cfg(target_os = "linux")]
                                     Some(&loop_bt_notify),
@@ -400,6 +473,7 @@ pub fn spawn_aa_bridge(
 
                     // 2. Inbound Wireless AA TCP connection (:5288)
                     if let Ok((stream, label)) = tcp_conn_rx.try_recv() {
+                        dec_pending_tcp(&pending_tcp_count);
                         let cur_cfg = cfg.lock().unwrap().clone();
                         run_tcp_session(
                             stream,
@@ -414,6 +488,9 @@ pub fn spawn_aa_bridge(
                             &exited_to_native,
                             &youtube_audio_active,
                             &active_tx,
+                            &active_tcp,
+                            &pending_tcp_count,
+                            &loop_wake,
                             &loop_aa_reconnect,
                             #[cfg(target_os = "linux")]
                             Some(&loop_bt_notify),
@@ -518,7 +595,7 @@ fn run_usb_session(
             }
         });
 
-    drive_session(
+    let _ = drive_session(
         desc,
         identity,
         cfg,
@@ -556,6 +633,9 @@ fn run_tcp_session(
     exited_to_native: &Arc<AtomicBool>,
     youtube_audio_active: &Arc<AtomicBool>,
     active_tx: &Arc<Mutex<Option<ActiveSessionTx>>>,
+    active_tcp: &Arc<Mutex<Option<ActiveTcpAbort>>>,
+    pending_tcp_count: &Arc<AtomicUsize>,
+    coord_wake: &AaCoordinatorWake,
     aa_reconnect_requested: &Arc<AtomicBool>,
     #[cfg(target_os = "linux")] bt_notify: Option<&Arc<tokio::sync::Notify>>,
     stop: &Arc<AtomicBool>,
@@ -567,6 +647,14 @@ fn run_tcp_session(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let (tx, rx) = mpsc::sync_channel::<ConnMsg>(64);
     let (input_tx, input_rx) = mpsc::channel::<StampedInput>();
+    let preempted = Arc::new(AtomicBool::new(false));
+    if let Ok(abort_sock) = stream.try_clone() {
+        *active_tcp.lock().unwrap() = Some(ActiveTcpAbort {
+            preempted: preempted.clone(),
+            wake_tx: tx.clone(),
+            stream: abort_sock,
+        });
+    }
     let reader_stop = Arc::new(AtomicBool::new(false));
     let r_stop = reader_stop.clone();
     let r_tx = tx.clone();
@@ -593,7 +681,7 @@ fn run_tcp_session(
             }
         });
 
-    let restart_requested = drive_session(
+    let outcome = drive_session(
         label,
         identity,
         cfg,
@@ -614,13 +702,50 @@ fn run_tcp_session(
         input_rx,
         |wire| stream.write_all(wire).map_err(anyhow::Error::from),
     );
+    *active_tcp.lock().unwrap() = None;
     let _ = stream.flush();
-    let _ = stream.shutdown(std::net::Shutdown::Both);
+    let _ = stream.shutdown(Shutdown::Both);
     drop(stream);
     reader_stop.store(true, Ordering::Relaxed);
-    if restart_requested {
+
+    if outcome.restart_requested {
         std::thread::sleep(Duration::from_millis(250));
         aa_reconnect_requested.store(true, Ordering::Release);
+    } else if should_auto_reconnect_after_tcp_drop(
+        outcome,
+        preempted.load(Ordering::Acquire),
+        pending_tcp_count.load(Ordering::Acquire),
+        youtube_audio_active.load(Ordering::Relaxed),
+        stop.load(Ordering::Relaxed),
+    ) {
+        let deadline = Instant::now() + WIRELESS_AA_RECONNECT_GRACE;
+        while Instant::now() < deadline
+            && pending_tcp_count.load(Ordering::Acquire) == 0
+            && !stop.load(Ordering::Relaxed)
+        {
+            let wake_seq = coord_wake.snapshot();
+            if pending_tcp_count.load(Ordering::Acquire) > 0 || stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            coord_wake.wait_from(wake_seq, rem);
+        }
+        if should_auto_reconnect_after_tcp_drop(
+            outcome,
+            preempted.load(Ordering::Acquire),
+            pending_tcp_count.load(Ordering::Acquire),
+            youtube_audio_active.load(Ordering::Relaxed),
+            stop.load(Ordering::Relaxed),
+        ) {
+            tracing::info!(
+                "aa: wireless TCP dropped without phone re-dial within {}ms; triggering BT AA reconnect",
+                WIRELESS_AA_RECONNECT_GRACE.as_millis()
+            );
+            aa_reconnect_requested.store(true, Ordering::Release);
+        }
     }
     #[cfg(target_os = "linux")]
     if let Some(notify) = bt_notify {
@@ -648,7 +773,7 @@ fn drive_session(
     input_tx: mpsc::Sender<StampedInput>,
     input_rx: mpsc::Receiver<StampedInput>,
     mut write_fn: impl FnMut(&[u8]) -> anyhow::Result<()>,
-) -> bool {
+) -> SessionOutcome {
     if !youtube_audio_active.load(Ordering::Relaxed) {
         audio_ring.clear();
     }
@@ -656,12 +781,22 @@ fn drive_session(
         Ok(t) => t,
         Err(e) => {
             status.lock().unwrap().last_error = Some(format!("TLS init: {e}"));
-            return false;
+            return SessionOutcome {
+                restart_requested: false,
+                was_connected: false,
+                clean_phone_byebye: false,
+                was_native_paused: false,
+            };
         }
     };
     let mut session = AaSession::new(cfg, Box::new(tls));
     let mut converter = AaVideoConverter::default();
     let mut restart_requested = false;
+    let mut clean_phone_byebye = false;
+    let mut was_connected = false;
+    let mut was_native_paused = false;
+    let mut last_rx_at = Instant::now();
+    let is_tcp_transport = transport_label.starts_with("tcp:");
     session_connected.store(false, Ordering::Relaxed);
     exited_to_native.store(false, Ordering::Relaxed);
     {
@@ -807,6 +942,9 @@ fn drive_session(
                             "aa: closing session cleanly to reload updated display config"
                         );
                     } else {
+                        if reason.starts_with(crate::session::PHONE_BYEBYE_PREFIX) {
+                            clean_phone_byebye = true;
+                        }
                         status.lock().unwrap().last_error = Some(reason);
                     }
                     return Ok(false);
@@ -818,6 +956,8 @@ fn drive_session(
 
     if let Err(e) = session.start().and_then(&mut apply_events) {
         status.lock().unwrap().last_error = Some(format!("start: {e}"));
+        was_connected |= session_connected.load(Ordering::Relaxed);
+        was_native_paused |= exited_to_native.load(Ordering::Relaxed);
         session_connected.store(false, Ordering::Relaxed);
         exited_to_native.store(false, Ordering::Relaxed);
         streaming.store(false, Ordering::Relaxed);
@@ -826,7 +966,12 @@ fn drive_session(
         let mut st = status.lock().unwrap();
         st.session_connected = false;
         st.native_paused = false;
-        return restart_requested;
+        return SessionOutcome {
+            restart_requested,
+            was_connected,
+            clean_phone_byebye,
+            was_native_paused,
+        };
     }
 
     let mut last_mic_tx = Instant::now();
@@ -847,23 +992,42 @@ fn drive_session(
                     break;
                 }
             }
-            Ok(ConnMsg::Rx(bytes)) => match session.on_bytes(&bytes).and_then(&mut apply_events) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(e) => {
-                    tracing::warn!("aa: session error on {transport_label}: {e:#}");
-                    status.lock().unwrap().last_error = Some(e.to_string());
-                    break;
+            Ok(ConnMsg::Rx(bytes)) => {
+                last_rx_at = Instant::now();
+                match session.on_bytes(&bytes).and_then(&mut apply_events) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        tracing::warn!("aa: session error on {transport_label}: {e:#}");
+                        status.lock().unwrap().last_error = Some(e.to_string());
+                        break;
+                    }
                 }
-            },
+            }
             Ok(ConnMsg::RxClosed(err)) => {
-                if let Some(e) = err {
-                    tracing::info!("aa: link closed on {transport_label}: {e}");
+                match err {
+                    Some(e) => tracing::info!("aa: link closed on {transport_label}: {e}"),
+                    None => tracing::info!("aa: link closed cleanly (EOF) on {transport_label}"),
                 }
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        was_connected |= session_connected.load(Ordering::Relaxed);
+        was_native_paused |= exited_to_native.load(Ordering::Relaxed);
+        if is_tcp_transport
+            && session_connected.load(Ordering::Relaxed)
+            && last_rx_at.elapsed() >= WIRELESS_AA_STALE_RX_TIMEOUT
+        {
+            let msg = format!(
+                "no RX from phone for {}s on {transport_label}; resetting stale TCP session",
+                WIRELESS_AA_STALE_RX_TIMEOUT.as_secs()
+            );
+            tracing::warn!("aa: {msg}");
+            status.lock().unwrap().last_error = Some(msg);
+            break;
         }
 
         if audio_ring.is_mic_requested() {
@@ -905,6 +1069,8 @@ fn drive_session(
         ring.set_active_source(VideoSource::TestPattern);
     }
 
+    was_connected |= session_connected.load(Ordering::Relaxed);
+    was_native_paused |= exited_to_native.load(Ordering::Relaxed);
     streaming.store(false, Ordering::Relaxed);
     session_connected.store(false, Ordering::Relaxed);
     exited_to_native.store(false, Ordering::Relaxed);
@@ -916,12 +1082,18 @@ fn drive_session(
     st.wireless_stage = None;
     st.session_connected = false;
     st.native_paused = false;
-    restart_requested
+    SessionOutcome {
+        restart_requested,
+        was_connected,
+        clean_phone_byebye,
+        was_native_paused,
+    }
 }
 
 fn drain_pending_without_cert(
     dial_rx: &mpsc::Receiver<SocketAddr>,
     tcp_conn_rx: &mpsc::Receiver<(TcpStream, String)>,
+    pending_tcp_count: &AtomicUsize,
     status: &Arc<Mutex<AaStatus>>,
 ) {
     while let Ok(addr) = dial_rx.try_recv() {
@@ -930,6 +1102,7 @@ fn drain_pending_without_cert(
             Some(format!("dial {addr}: missing headunit.crt + headunit.key"));
     }
     while let Ok((stream, label)) = tcp_conn_rx.try_recv() {
+        dec_pending_tcp(pending_tcp_count);
         drop(stream);
         tracing::warn!(
             "aa: rejected inbound AA TCP {label}: waiting for headunit.crt + headunit.key"
@@ -1027,6 +1200,8 @@ fn tune_wireless_aa_tcp_socket(stream: &TcpStream) {
         let keepidle: libc::c_int = 5;
         let keepintvl: libc::c_int = 2;
         let keepcnt: libc::c_int = 3;
+        const TCP_USER_TIMEOUT: libc::c_int = 18;
+        let user_timeout: libc::c_int = 8_000;
         unsafe {
             let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
             let _ = libc::setsockopt(
@@ -1062,6 +1237,13 @@ fn tune_wireless_aa_tcp_socket(stream: &TcpStream) {
                 libc::IPPROTO_TCP,
                 libc::TCP_KEEPCNT,
                 (&keepcnt as *const libc::c_int).cast::<libc::c_void>(),
+                len,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                TCP_USER_TIMEOUT,
+                (&user_timeout as *const libc::c_int).cast::<libc::c_void>(),
                 len,
             );
         }
@@ -1121,16 +1303,19 @@ mod tests {
             ..Default::default()
         }));
 
+        let pending_tcp = AtomicUsize::new(0);
         let dial_addr: SocketAddr = "192.168.50.35:5277".parse().unwrap();
         dial_tx.send(dial_addr).unwrap();
-        drain_pending_without_cert(&dial_rx, &tcp_rx, &status);
+        drain_pending_without_cert(&dial_rx, &tcp_rx, &pending_tcp, &status);
         assert_eq!(
             status.lock().unwrap().last_error.as_deref(),
             Some("dial 192.168.50.35:5277: missing headunit.crt + headunit.key")
         );
 
+        pending_tcp.store(1, Ordering::Relaxed);
         tcp_tx.send((server_stream, format!("tcp:{peer}"))).unwrap();
-        drain_pending_without_cert(&dial_rx, &tcp_rx, &status);
+        drain_pending_without_cert(&dial_rx, &tcp_rx, &pending_tcp, &status);
+        assert_eq!(pending_tcp.load(Ordering::Relaxed), 0);
         let err = status.lock().unwrap().last_error.clone().unwrap();
         assert!(err.contains("missing headunit.crt + headunit.key"));
 
@@ -1564,5 +1749,65 @@ mod tests {
 
         h.trigger_wireless_reconnect();
         assert!(aa_reconnect_requested.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn tcp_drop_auto_reconnect_and_preempt_policy() {
+        let unexpected = SessionOutcome {
+            restart_requested: false,
+            was_connected: true,
+            clean_phone_byebye: false,
+            was_native_paused: false,
+        };
+        assert!(should_auto_reconnect_after_tcp_drop(
+            unexpected, false, 0, false, false
+        ));
+        // Suppressed if preempted by newer TCP socket or another pending socket exists
+        assert!(!should_auto_reconnect_after_tcp_drop(
+            unexpected, true, 0, false, false
+        ));
+        assert!(!should_auto_reconnect_after_tcp_drop(
+            unexpected, false, 1, false, false
+        ));
+        // Suppressed on clean phone ByeBye, native exit, YouTube mode, or shutdown
+        assert!(!should_auto_reconnect_after_tcp_drop(
+            SessionOutcome {
+                clean_phone_byebye: true,
+                ..unexpected
+            },
+            false,
+            0,
+            false,
+            false
+        ));
+        assert!(!should_auto_reconnect_after_tcp_drop(
+            SessionOutcome {
+                was_native_paused: true,
+                ..unexpected
+            },
+            false,
+            0,
+            false,
+            false
+        ));
+        assert!(!should_auto_reconnect_after_tcp_drop(
+            unexpected, false, 0, true, false
+        ));
+        assert!(!should_auto_reconnect_after_tcp_drop(
+            unexpected, false, 0, false, true
+        ));
+        // Handshake-only failure without restart does not spam BT cycling
+        assert!(!should_auto_reconnect_after_tcp_drop(
+            SessionOutcome {
+                restart_requested: false,
+                was_connected: false,
+                clean_phone_byebye: false,
+                was_native_paused: false,
+            },
+            false,
+            0,
+            false,
+            false
+        ));
     }
 }

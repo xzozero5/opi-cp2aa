@@ -35,6 +35,7 @@ struct Inner {
     voice_48k: VecDeque<i16>,
     mic_16k: VecDeque<i16>,
     last_voice_sample: i16,
+    last_sco_rx_sample: i16,
     resample_pos_q16: u64,
     prev_pair: [i16; 2],
     curr_pair: [i16; 2],
@@ -57,6 +58,7 @@ impl Default for Inner {
             voice_48k: VecDeque::with_capacity(MAX_SAMPLES_48K_STEREO),
             mic_16k: VecDeque::with_capacity(MAX_MIC_SAMPLES_16K),
             last_voice_sample: 0,
+            last_sco_rx_sample: 0,
             resample_pos_q16: 0,
             prev_pair: [0, 0],
             curr_pair: [0, 0],
@@ -78,6 +80,7 @@ impl Default for Inner {
 pub struct AudioRing {
     inner: Arc<Mutex<Inner>>,
     mic_requested: Arc<AtomicBool>,
+    call_active: Arc<AtomicBool>,
 }
 
 impl AudioRing {
@@ -98,6 +101,22 @@ impl AudioRing {
 
     pub fn is_mic_requested(&self) -> bool {
         self.mic_requested.load(Ordering::Relaxed)
+    }
+
+    /// Set whether a Bluetooth HFP SCO VoIP/phone call (e.g. Discord, LINE, GSM) is active.
+    pub fn set_call_active(&self, active: bool) {
+        let prev = self.call_active.swap(active, Ordering::Relaxed);
+        if prev != active {
+            let mut g = self.inner.lock().unwrap();
+            g.mic_16k.clear();
+            g.mic_pos_q16 = 0;
+            g.mic_has_prev = false;
+            g.last_sco_rx_sample = 0;
+        }
+    }
+
+    pub fn is_call_active(&self) -> bool {
+        self.call_active.load(Ordering::Relaxed)
     }
 
     /// Push 48 kHz stereo signed 16-bit little-endian (`s16le`) PCM from Android Auto `CH_MEDIA_AUDIO`.
@@ -123,6 +142,15 @@ impl AudioRing {
         }
     }
 
+    fn push_voice_upsampled(g: &mut Inner, incoming_stereo_samples: usize) {
+        if g.voice_48k.len() + incoming_stereo_samples > MAX_SAMPLES_48K_STEREO {
+            let drop_n = (g.voice_48k.len() + incoming_stereo_samples - MAX_SAMPLES_48K_STEREO)
+                .min(g.voice_48k.len())
+                & !1;
+            g.voice_48k.drain(..drop_n);
+        }
+    }
+
     /// Push 16 kHz mono signed 16-bit little-endian (`s16le`) PCM from Android Auto
     /// `CH_GUIDANCE_AUDIO` / `CH_SYSTEM_AUDIO`, linearly upsampled 3× to 48 kHz stereo.
     pub fn push_voice_16k_mono_s16le(&self, pcm_le: &[u8]) {
@@ -132,13 +160,7 @@ impl AudioRing {
         }
         let mut g = self.inner.lock().unwrap();
         g.voice_chunks_in += 1;
-        let out_samples = samples * 6;
-        if g.voice_48k.len() + out_samples > MAX_SAMPLES_48K_STEREO {
-            let drop_n = (g.voice_48k.len() + out_samples - MAX_SAMPLES_48K_STEREO)
-                .min(g.voice_48k.len())
-                & !1;
-            g.voice_48k.drain(..drop_n);
-        }
+        Self::push_voice_upsampled(&mut g, samples * 6);
         let mut prev = i32::from(g.last_voice_sample);
         for chunk in pcm_le[..samples * 2].chunks_exact(2) {
             let cur = i32::from(i16::from_le_bytes([chunk[0], chunk[1]]));
@@ -152,6 +174,29 @@ impl AudioRing {
             prev = cur;
         }
         g.last_voice_sample = prev as i16;
+    }
+
+    /// Push 8 kHz mono signed 16-bit little-endian (`s16le`) PCM from Bluetooth HFP SCO VoIP/calls
+    /// (e.g. Discord, LINE, phone calls), linearly upsampled 6× to 48 kHz stereo.
+    pub fn push_voice_8k_mono_s16le(&self, pcm_le: &[u8]) {
+        let samples = pcm_le.len() / 2;
+        if samples == 0 {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap();
+        g.voice_chunks_in += 1;
+        Self::push_voice_upsampled(&mut g, samples * 12);
+        let mut prev = i32::from(g.last_sco_rx_sample);
+        for chunk in pcm_le[..samples * 2].chunks_exact(2) {
+            let cur = i32::from(i16::from_le_bytes([chunk[0], chunk[1]]));
+            for step in 1..=6 {
+                let s = ((prev * (6 - step) + cur * step) / 6) as i16;
+                g.voice_48k.push_back(s);
+                g.voice_48k.push_back(s);
+            }
+            prev = cur;
+        }
+        g.last_sco_rx_sample = prev as i16;
     }
 
     /// Push incoming CarPlay microphone PCM (`S16BE`, `in_rate` Hz, `in_channels` 1 or 2),
@@ -233,6 +278,33 @@ impl AudioRing {
         Some(out)
     }
 
+    /// Pull exactly `samples_8k` of `8_000 Hz` mono `s16le` bytes (`samples_8k * 2` bytes) for
+    /// Bluetooth HFP SCO TX by 2× decimating the 16 kHz car microphone queue, padding any
+    /// underrun tail with zeros so SCO packets always match the negotiated MTU.
+    pub fn pull_mic_8k_mono_s16le(&self, samples_8k: usize) -> Vec<u8> {
+        let count = samples_8k.max(1);
+        let mut out = Vec::with_capacity(count * 2);
+        let mut g = self.inner.lock().unwrap();
+        let mut pulled = 0usize;
+        while pulled < count && g.mic_16k.len() >= 2 {
+            let s0 = i32::from(g.mic_16k.pop_front().unwrap_or(0));
+            let s1 = i32::from(g.mic_16k.pop_front().unwrap_or(0));
+            let avg = ((s0 + s1) / 2) as i16;
+            out.extend_from_slice(&avg.to_le_bytes());
+            pulled += 1;
+        }
+        if pulled < count && g.mic_16k.len() == 1 {
+            let s0 = g.mic_16k.pop_front().unwrap_or(0);
+            out.extend_from_slice(&s0.to_le_bytes());
+            pulled += 1;
+        }
+        if pulled > 0 {
+            g.mic_chunks_out += 1;
+        }
+        out.resize(count * 2, 0);
+        out
+    }
+
     pub fn clear(&self) {
         self.mic_requested.store(false, Ordering::Relaxed);
         let mut g = self.inner.lock().unwrap();
@@ -240,6 +312,7 @@ impl AudioRing {
         g.voice_48k.clear();
         g.mic_16k.clear();
         g.last_voice_sample = 0;
+        g.last_sco_rx_sample = 0;
         g.has_curr = false;
         g.mic_has_prev = false;
     }
@@ -473,5 +546,53 @@ mod tests {
             assert_eq!(out.len(), 960 * 4);
         }
         assert_eq!(ring.stats().media_frames_buffered, 0);
+    }
+
+    #[test]
+    fn call_active_toggle_and_clear_preservation() {
+        let ring = AudioRing::new();
+        assert!(!ring.is_call_active());
+
+        ring.set_call_active(true);
+        ring.set_mic_requested(true);
+        ring.push_mic_s16be(&500i16.to_be_bytes(), 16_000, 1);
+        ring.push_voice_8k_mono_s16le(&400i16.to_le_bytes());
+
+        // clear() resets AA mic_requested and PCM buffers but keeps active SCO call intact.
+        ring.clear();
+        assert!(!ring.is_mic_requested());
+        assert!(ring.is_call_active());
+        assert_eq!(ring.stats().mic_samples_buffered, 0);
+
+        ring.set_call_active(false);
+        assert!(!ring.is_call_active());
+    }
+
+    #[test]
+    fn voice_8k_upsample_and_mic_8k_decimation() {
+        let ring = AudioRing::new();
+        let mut sco_in = Vec::new();
+        for s in [600i16, 1200i16] {
+            sco_in.extend_from_slice(&s.to_le_bytes());
+        }
+        ring.push_voice_8k_mono_s16le(&sco_in);
+        let mut out = Vec::new();
+        assert!(ring.pull_s16be(12, 48_000, &mut out));
+        assert_eq!(out.len(), 12 * 4);
+        assert_eq!(i16::from_be_bytes([out[0], out[1]]), 100);
+        assert_eq!(i16::from_be_bytes([out[20], out[21]]), 600);
+        assert_eq!(i16::from_be_bytes([out[44], out[45]]), 1200);
+
+        let mut mic_be = Vec::new();
+        for s in [1000i16, 2000i16, -400i16, -800i16] {
+            mic_be.extend_from_slice(&s.to_be_bytes());
+        }
+        ring.push_mic_s16be(&mic_be, 16_000, 1);
+        let sco_tx = ring.pull_mic_8k_mono_s16le(4);
+        assert_eq!(sco_tx.len(), 8);
+        assert_eq!(i16::from_le_bytes([sco_tx[0], sco_tx[1]]), 1500);
+        assert_eq!(i16::from_le_bytes([sco_tx[2], sco_tx[3]]), -600);
+        assert_eq!(i16::from_le_bytes([sco_tx[4], sco_tx[5]]), 0);
+        assert_eq!(i16::from_le_bytes([sco_tx[6], sco_tx[7]]), 0);
     }
 }

@@ -7,7 +7,28 @@
 > - [`handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md`](./handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md) — Complete 53-boot matrix (`v0.3.2`–`v0.5.2`) & 8 hypotheses definitively refuted by hardware logs
 > - [`handoff/03-NEXT-ROOT-CAUSE-LEADS.md`](./handoff/03-NEXT-ROOT-CAUSE-LEADS.md) — Ranked next leads (ungated iAP2 `0x4E0E` `usbTransportIdentifier` matching `05ac:12a8` USB serial; isolated 5V power + `usbmon` on `bus 1`)
 
-## Active continuation: OPi-CP2AA v0.8.8 — 2-Stage Wireless AA Display Auto-Reconnect, Right-Rail `margin_h` Presets & Live Translucent YouTube Player Overlay (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-22)
+## Active continuation: OPi-CP2AA v0.8.9 — Wireless AA Self-Healing TCP/BT Reconnect, Viewport Touch Offset Fix & Bluetooth HFP SCO Discord Mic/Speaker Bridge (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-23)
+
+- **Branches:** `main` (`v0.8.9`; prior `v0.8.8`, `v0.8.7` `2d2f249`, `v0.8.6` `13ddd37`, `v0.8.5` `b6ea0ab`), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).
+- **Rust Verification Gates (`opi-cp2aa-cross:v087-gcc`, `debian:bookworm-slim` + native `gcc-aarch64-linux-gnu` / `g++-aarch64-linux-gnu` Bookworm glibc 2.36 + `rustc 1.85.1`):**
+  - `cargo fmt --all -- --check`: passed (`0` diffs).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: passed (`0` warnings).
+  - **`cargo test --workspace`: `245 passed; 0 failed`** (`aa_sink` `44`, `bridge_core` `12`, `carplay_target` `124`, `cp2aa_daemon` lib `63` + bin `2`).
+- **ARM64 ELFs & `v0.8.9` ROM (`dist/`):**
+  - `dist/cp2aa-daemon` & `dist/cp2aa-daemon-v0.8.9`: `7,809,808` B, SHA-256 `d1d89222a00be7f3d4f34c33e007da74d031f201e15057229bf8abe5b9c28f7b` (`AArch64`, QEMU `cp2aa-daemon 0.8.9`; highest dynamic symbol `GLIBC_2.35`).
+  - `dist/cp2aa-ctl` & `dist/cp2aa-ctl-v0.8.9`: `723,408` B, SHA-256 `6df76110d9c3b0710505f09fb9c9069bda523dda78df57c29bc78c2c74fb5afd` (`AArch64`, highest dynamic symbol `GLIBC_2.34`).
+  - `dist/OPi-CP2AA-v0.8.9-orangepizero2.img` (patched from `v0.8.8`): `3,221,225,472` B, SHA-256 `fe0705d66fe530c71c7d822e03c227ce86ef63009b91ff9439106c9d0b202bf5`.
+  - `dist/OPi-CP2AA-v0.8.9-orangepizero2.img.xz`: `515,017,132` B, SHA-256 `84931c71ad9a91878e55f13b715455f05858c383904f89f6f2b17d666b4d5ab7` (`OPi-CP2AA-v0.8.9-orangepizero2.img.xz.sha256` written, `xz -t` OK, `sha256sum -c` OK).
+  - `scripts/verify-rom.sh /mnt/d/Works/carplay/dist/OPi-CP2AA-v0.8.9-orangepizero2.img /mnt/d/Works/carplay 0.8.9`: **`PASS: image partitions, binaries, test profile, persistent-log startup, Wi-Fi/UAC1 modules and boot files`** (`deno 2.9.8`, `yt-dlp 2026.10.26`, `/` `1021M` avail `63%`).
+- **4 Real-Car Fixes Implemented in `v0.8.9` (`v0.8.8` SD-Card Forensics: 2019 MG3 Desay SV `AS22` + OPPO Find N6):**
+  1. **Eliminated 10–15 s Stale-TCP Reconnect Freezes & Tight Ping False-Drops (`session.rs`, `runner.rs`, `carplay.rs`):** Relaxed GAL `PingConfiguration` (`timeout_ms = 12_000`, `interval_ms = 4_000`, `high_latency_threshold_ms = 1_000`, `tracked_ping_count = 5`) for shared `UWE5622` 5 GHz AP + 2.4 GHz BT radio; set `TCP_USER_TIMEOUT = 8_000 ms` on `:5288` sockets; added `ActiveTcpAbort` instant preemption in `cp2aa-aa-tcp` so a re-dialing phone immediately terminates any stale session instead of blocking 10–15 s; added `20 s` stale-RX watchdog in `drive_session`; reduced `carplay.rs` `wait_pop_or_wake` timeout `200 ms -> 100 ms`.
+  2. **Automatic Recovery From Unexpected Wireless AA Drops (`runner.rs`, `bt_wireless.rs`, `session.rs`):** `drive_session` returns structured `SessionOutcome` (`restart_requested`, `was_connected`, `clean_phone_byebye`, `was_native_paused`). Unexpected TCP closes (`ECONNRESET` / EOF without `MSG_BYEBYE_REQUEST` or `VIDEO_FOCUS_NATIVE`) wait `1.5 s` (`WIRELESS_AA_RECONNECT_GRACE`) for the phone to re-dial `:5288`, then set `aa_reconnect_requested` automatically; `bt_wireless.rs` runs up to `BT_AA_RECONNECT_MAX_RETRIES = 3` bounded Stage-1/Stage-2 attempts every `12 s` (`BT_AA_RECONNECT_RETRY_DELAY`), clearing retries once AA streams.
+  3. **Margin-Aligned AA Viewport Touch Mapping (`session.rs`):** Added `AaConfig::active_viewport()` returning `(active_w, active_h, mw/2, mh/2)` (`800×400` offset `(0, 40)` for default `800×480 margin_h = 80`), advertised active dimensions in `ServiceDiscoveryResponse.channels` `TouchScreen`, and updated `on_car_touch()` to scale panel HID coords onto full `(pw, ph)` before subtracting `(off_x, off_y)` clamped to `[0, active - 1]` — eliminating the ~27–31 px vertical offset on dock/top-bar taps.
+  4. **Bluetooth HFP SCO Full-Duplex Call Audio Bridge for Discord / VoIP (`bt_wireless.rs`, `audio.rs`, `airplay/client.rs`):** Added `run_sco_audio_bridge` listening on Linux `BTPROTO_SCO` (`BT_VOICE_CVSD_16BIT`), toggling `AudioRing::set_call_active(true/false)` on SCO connect/close and bridging `8 kHz` SCO PCM <-> `48 kHz` voice / `16 kHz` car mic queues (`push_voice_8k_mono_s16le` / `pull_mic_8k_mono_s16le`). `CarPlay` (`airplay/client.rs`) dynamically switches main audio to MG3's bidirectional `telephony` (`0x114`, `16 kHz mono`, `VOICE_PHONE_CALL`) during active calls with automatic `speechRecognition` / media fallback.
+
+---
+
+## Previous continuation: OPi-CP2AA v0.8.8 — 2-Stage Wireless AA Display Auto-Reconnect, Right-Rail `margin_h` Presets & Live Translucent YouTube Player Overlay (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-22)
 
 - **Branches:** `main` (`v0.8.8`; prior `v0.8.7` `2d2f249`, `v0.8.6` `13ddd37`, `v0.8.5` `b6ea0ab`), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).
 - **Rust Verification Gates (`opi-cp2aa-cross:v087-gcc`, `debian:bookworm-slim` + native `gcc-aarch64-linux-gnu` / `g++-aarch64-linux-gnu` Bookworm glibc 2.36 + `rustc 1.85.1`):**
