@@ -1,5 +1,5 @@
 # GUARDRAIL 4: keep the H616 below 75 C in a closed cabin without a fan
 ENABLE=true
 GOVERNOR=schedutil
-MIN_SPEED=480000
+MIN_SPEED=816000
 MAX_SPEED=1200000

@@ -305,6 +305,17 @@ impl AudioRing {
         out
     }
 
+    /// Clear voice/microphone resampler queues at the start or end of a call without disturbing
+    /// buffered stereo media PCM or `call_active` state.
+    pub fn clear_call_buffers(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.voice_48k.clear();
+        g.mic_16k.clear();
+        g.last_voice_sample = 0;
+        g.last_sco_rx_sample = 0;
+        g.mic_has_prev = false;
+    }
+
     pub fn clear(&self) {
         self.mic_requested.store(false, Ordering::Relaxed);
         let mut g = self.inner.lock().unwrap();
@@ -594,5 +605,28 @@ mod tests {
         assert_eq!(i16::from_le_bytes([sco_tx[2], sco_tx[3]]), -600);
         assert_eq!(i16::from_le_bytes([sco_tx[4], sco_tx[5]]), 0);
         assert_eq!(i16::from_le_bytes([sco_tx[6], sco_tx[7]]), 0);
+    }
+
+    #[test]
+    fn clear_call_buffers_preserves_media_and_call_active() {
+        let ring = AudioRing::new();
+        ring.set_call_active(true);
+        let mut media = Vec::new();
+        for _ in 0..4 {
+            media.extend_from_slice(&500i16.to_le_bytes());
+            media.extend_from_slice(&(-500i16).to_le_bytes());
+        }
+        ring.push_media_48k_stereo_s16le(&media);
+        ring.push_voice_8k_mono_s16le(&[100, 0, 200, 0]);
+        ring.push_mic_s16be(&[0x12, 0x34, 0x56, 0x78], 16_000, 1);
+
+        ring.clear_call_buffers();
+        assert!(ring.is_call_active());
+
+        let mut out = Vec::new();
+        assert!(ring.pull_s16be(4, 48_000, &mut out));
+        assert_eq!(i16::from_be_bytes([out[0], out[1]]), 500);
+        let sco_tx = ring.pull_mic_8k_mono_s16le(2);
+        assert_eq!(sco_tx, vec![0, 0, 0, 0]);
     }
 }

@@ -451,8 +451,29 @@ fn run(
                     }
                 }
             }
+            if ring.take_idr_resync_requested() {
+                tracing::info!("carplay: video ring overflowed; requesting immediate IDR resync");
+                if yt_video_active {
+                    if let Some(yt) = youtube {
+                        yt.request_idr();
+                    }
+                } else if aa_streaming {
+                    if let Some(bridge) = aa {
+                        bridge.send_input(AaInputCmd::RequestKeyframe);
+                    }
+                } else if let Some((hud_h, _)) = hud {
+                    hud_h.request_idr();
+                }
+            }
             if let Some(frame) = ring.wait_pop_or_wake(Duration::from_millis(100)) {
                 car.send_frame(&frame.data, frame.pts_90khz, frame.is_idr)?;
+                for _ in 0..7 {
+                    dispatch_car_inputs(&car, sinks, &mut touch, &mut yt_wake_suppress_up);
+                    let Some(next_frame) = ring.try_pop() else {
+                        break;
+                    };
+                    car.send_frame(&next_frame.data, next_frame.pts_90khz, next_frame.is_idr)?;
+                }
             }
         } else {
             touch.clear_if_down();

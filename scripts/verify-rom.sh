@@ -222,6 +222,8 @@ case "$expected_version" in
         test "$(stat -c %a "$root/etc/modules-load.d/cp2aa-bt.conf")" = 644
         grep -qx 'rfcomm' "$root/etc/modules-load.d/cp2aa-bt.conf"
         grep -qx 'bnep' "$root/etc/modules-load.d/cp2aa-bt.conf"
+        grep -Eq '^g_sys_sco_transmit_mode[[:space:]]*=[[:space:]]*1$' "$root/lib/firmware/bt_configure_pskey.ini"
+        grep -q 'scaling_min_freq' "$root/etc/systemd/system/cp2aa-cpufreq.service"
         awk '$1 == "hosts:" { ok = ($2 == "files" && $3 == "dns" && NF == 3) } END { exit(ok ? 0 : 1) }' "$root/etc/nsswitch.conf"
         test -x "$root/usr/sbin/wpa_supplicant" || test -x "$root/sbin/wpa_supplicant"
         test -x "$root/usr/share/cp2aa/yt-dlp"

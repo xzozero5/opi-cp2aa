@@ -2557,6 +2557,10 @@ impl Client {
             width,
             height,
         )?;
+        if let Some(night) = parse_night_mode_flag(&info) {
+            carplog_deferred(format!("car /info initial nightMode={night}"));
+            events_state.push_input(CarInputEvent::NightMode(night));
+        }
 
         if !peer.ip().is_loopback() {
             let wait = Instant::now();

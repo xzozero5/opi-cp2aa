@@ -104,6 +104,7 @@ pub struct AaBridgeHandle {
     session_connected: Arc<AtomicBool>,
     exited_to_native: Arc<AtomicBool>,
     youtube_audio_active: Arc<AtomicBool>,
+    night_mode: Arc<AtomicBool>,
     active_tx: Arc<Mutex<Option<ActiveSessionTx>>>,
     dial_tx: mpsc::Sender<SocketAddr>,
     dial_wake: AaCoordinatorWake,
@@ -251,6 +252,9 @@ impl AaBridgeHandle {
             self.dial_wake.notify();
             return;
         }
+        if let AaInputCmd::NightMode(night) = cmd {
+            self.night_mode.store(night, Ordering::Release);
+        }
         let ts_ns = monotonic_ns();
         if let Some(ref target) = *self.active_tx.lock().unwrap() {
             if let Err(e) = target.input_tx.send(StampedInput { cmd, ts_ns }) {
@@ -301,6 +305,7 @@ pub fn spawn_aa_bridge(
     let session_connected = Arc::new(AtomicBool::new(false));
     let exited_to_native = Arc::new(AtomicBool::new(false));
     let youtube_audio_active = Arc::new(AtomicBool::new(false));
+    let night_mode = Arc::new(AtomicBool::new(false));
     let active_tx: Arc<Mutex<Option<ActiveSessionTx>>> = Arc::new(Mutex::new(None));
     let active_tcp: Arc<Mutex<Option<ActiveTcpAbort>>> = Arc::new(Mutex::new(None));
     let (dial_tx, dial_rx) = mpsc::channel::<SocketAddr>();
@@ -375,6 +380,7 @@ pub fn spawn_aa_bridge(
         let session_connected = session_connected.clone();
         let exited_to_native = exited_to_native.clone();
         let youtube_audio_active = youtube_audio_active.clone();
+        let night_mode = night_mode.clone();
         let active_tx = active_tx.clone();
         let cert_dir = cert_dir.clone();
         let loop_wake = coord_wake.clone();
@@ -453,6 +459,7 @@ pub fn spawn_aa_bridge(
                                     &session_connected,
                                     &exited_to_native,
                                     &youtube_audio_active,
+                                    &night_mode,
                                     &active_tx,
                                     &active_tcp,
                                     &pending_tcp_count,
@@ -487,6 +494,7 @@ pub fn spawn_aa_bridge(
                             &session_connected,
                             &exited_to_native,
                             &youtube_audio_active,
+                            &night_mode,
                             &active_tx,
                             &active_tcp,
                             &pending_tcp_count,
@@ -514,6 +522,7 @@ pub fn spawn_aa_bridge(
                                 &session_connected,
                                 &exited_to_native,
                                 &youtube_audio_active,
+                                &night_mode,
                                 &active_tx,
                                 &stop,
                             );
@@ -541,6 +550,7 @@ pub fn spawn_aa_bridge(
         session_connected,
         exited_to_native,
         youtube_audio_active,
+        night_mode,
         active_tx,
         dial_tx,
         dial_wake: coord_wake,
@@ -564,12 +574,13 @@ fn run_usb_session(
     session_connected: &Arc<AtomicBool>,
     exited_to_native: &Arc<AtomicBool>,
     youtube_audio_active: &Arc<AtomicBool>,
+    night_mode: &Arc<AtomicBool>,
     active_tx: &Arc<Mutex<Option<ActiveSessionTx>>>,
     stop: &Arc<AtomicBool>,
 ) {
     let desc = acc.describe().to_string();
     tracing::info!("aa: opened Android accessory {desc}");
-    let (tx, rx) = mpsc::sync_channel::<ConnMsg>(64);
+    let (tx, rx) = mpsc::sync_channel::<ConnMsg>(256);
     let (input_tx, input_rx) = mpsc::channel::<StampedInput>();
     let reader_acc = acc.clone();
     let reader_stop = Arc::new(AtomicBool::new(false));
@@ -606,6 +617,7 @@ fn run_usb_session(
         session_connected,
         exited_to_native,
         youtube_audio_active,
+        night_mode,
         active_tx,
         #[cfg(target_os = "linux")]
         None,
@@ -632,6 +644,7 @@ fn run_tcp_session(
     session_connected: &Arc<AtomicBool>,
     exited_to_native: &Arc<AtomicBool>,
     youtube_audio_active: &Arc<AtomicBool>,
+    night_mode: &Arc<AtomicBool>,
     active_tx: &Arc<Mutex<Option<ActiveSessionTx>>>,
     active_tcp: &Arc<Mutex<Option<ActiveTcpAbort>>>,
     pending_tcp_count: &Arc<AtomicUsize>,
@@ -645,7 +658,7 @@ fn run_tcp_session(
         return;
     };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let (tx, rx) = mpsc::sync_channel::<ConnMsg>(64);
+    let (tx, rx) = mpsc::sync_channel::<ConnMsg>(256);
     let (input_tx, input_rx) = mpsc::channel::<StampedInput>();
     let preempted = Arc::new(AtomicBool::new(false));
     if let Ok(abort_sock) = stream.try_clone() {
@@ -692,6 +705,7 @@ fn run_tcp_session(
         session_connected,
         exited_to_native,
         youtube_audio_active,
+        night_mode,
         active_tx,
         #[cfg(target_os = "linux")]
         bt_notify,
@@ -765,6 +779,7 @@ fn drive_session(
     session_connected: &Arc<AtomicBool>,
     exited_to_native: &Arc<AtomicBool>,
     youtube_audio_active: &Arc<AtomicBool>,
+    night_mode: &Arc<AtomicBool>,
     active_tx: &Arc<Mutex<Option<ActiveSessionTx>>>,
     #[cfg(target_os = "linux")] bt_notify: Option<&Arc<tokio::sync::Notify>>,
     stop: &Arc<AtomicBool>,
@@ -790,6 +805,7 @@ fn drive_session(
         }
     };
     let mut session = AaSession::new(cfg, Box::new(tls));
+    session.set_initial_night_mode(night_mode.load(Ordering::Acquire));
     let mut converter = AaVideoConverter::default();
     let mut restart_requested = false;
     let mut clean_phone_byebye = false;
@@ -992,16 +1008,62 @@ fn drive_session(
                     break;
                 }
             }
-            Ok(ConnMsg::Rx(bytes)) => {
-                last_rx_at = Instant::now();
-                match session.on_bytes(&bytes).and_then(&mut apply_events) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(e) => {
-                        tracing::warn!("aa: session error on {transport_label}: {e:#}");
-                        status.lock().unwrap().last_error = Some(e.to_string());
+            Ok(ConnMsg::Rx(first)) => {
+                let mut pending = Some(first);
+                let mut drained = 0usize;
+                let mut should_break = false;
+                while let Some(bytes) = pending.take() {
+                    last_rx_at = Instant::now();
+                    match session.on_bytes(&bytes).and_then(&mut apply_events) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            should_break = true;
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::warn!("aa: session error on {transport_label}: {e:#}");
+                            status.lock().unwrap().last_error = Some(e.to_string());
+                            should_break = true;
+                            break;
+                        }
+                    }
+                    if drained >= 15 {
                         break;
                     }
+                    if !drain_pending_inputs(&mut session, &input_rx, &mut apply_events) {
+                        should_break = true;
+                        break;
+                    }
+                    match rx.try_recv() {
+                        Ok(ConnMsg::Rx(more)) => {
+                            drained += 1;
+                            pending = Some(more);
+                        }
+                        Ok(ConnMsg::Wake) => {
+                            if !drain_pending_inputs(&mut session, &input_rx, &mut apply_events) {
+                                should_break = true;
+                                break;
+                            }
+                        }
+                        Ok(ConnMsg::RxClosed(err)) => {
+                            match err {
+                                Some(e) => {
+                                    tracing::info!("aa: link closed on {transport_label}: {e}");
+                                }
+                                None => {
+                                    tracing::info!(
+                                        "aa: link closed cleanly (EOF) on {transport_label}"
+                                    );
+                                }
+                            }
+                            should_break = true;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if should_break {
+                    break;
                 }
             }
             Ok(ConnMsg::RxClosed(err)) => {
@@ -1372,6 +1434,7 @@ mod tests {
             session_connected: Arc::new(AtomicBool::new(true)),
             exited_to_native: Arc::new(AtomicBool::new(true)),
             youtube_audio_active: Arc::new(AtomicBool::new(false)),
+            night_mode: Arc::new(AtomicBool::new(false)),
             active_tx: Arc::new(Mutex::new(None)),
             dial_tx,
             dial_wake: AaCoordinatorWake::default(),
@@ -1411,6 +1474,7 @@ mod tests {
             session_connected: Arc::new(AtomicBool::new(false)),
             exited_to_native: Arc::new(AtomicBool::new(false)),
             youtube_audio_active: Arc::new(AtomicBool::new(false)),
+            night_mode: Arc::new(AtomicBool::new(false)),
             active_tx: Arc::new(Mutex::new(None)),
             dial_tx,
             dial_wake: AaCoordinatorWake::default(),
@@ -1519,6 +1583,7 @@ mod tests {
             session_connected: Arc::new(AtomicBool::new(true)),
             exited_to_native: Arc::new(AtomicBool::new(false)),
             youtube_audio_active: Arc::new(AtomicBool::new(false)),
+            night_mode: Arc::new(AtomicBool::new(false)),
             active_tx: Arc::new(Mutex::new(Some(ActiveSessionTx { wake_tx, input_tx }))),
             dial_tx,
             dial_wake: AaCoordinatorWake::default(),
@@ -1709,6 +1774,7 @@ mod tests {
             session_connected: Arc::new(AtomicBool::new(true)),
             exited_to_native: Arc::new(AtomicBool::new(false)),
             youtube_audio_active: Arc::new(AtomicBool::new(false)),
+            night_mode: Arc::new(AtomicBool::new(false)),
             active_tx: Arc::new(Mutex::new(Some(ActiveSessionTx { wake_tx, input_tx }))),
             dial_tx,
             dial_wake: AaCoordinatorWake::default(),
@@ -1809,5 +1875,33 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn night_mode_persists_without_active_session_before_connect() {
+        let (dial_tx, _dial_rx) = mpsc::channel();
+        let night_mode = Arc::new(AtomicBool::new(false));
+        let h = AaBridgeHandle {
+            status: Arc::new(Mutex::new(AaStatus::default())),
+            streaming: Arc::new(AtomicBool::new(false)),
+            session_connected: Arc::new(AtomicBool::new(false)),
+            exited_to_native: Arc::new(AtomicBool::new(false)),
+            youtube_audio_active: Arc::new(AtomicBool::new(false)),
+            night_mode: night_mode.clone(),
+            active_tx: Arc::new(Mutex::new(None)),
+            dial_tx,
+            dial_wake: AaCoordinatorWake::default(),
+            pan_retry_requested: Arc::new(AtomicBool::new(false)),
+            aa_reconnect_requested: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            bt_notify: Arc::new(tokio::sync::Notify::new()),
+            cert_dir: PathBuf::from("/nonexistent"),
+        };
+
+        h.send_input(AaInputCmd::NightMode(true));
+        assert!(night_mode.load(Ordering::Acquire));
+
+        h.send_input(AaInputCmd::NightMode(false));
+        assert!(!night_mode.load(Ordering::Acquire));
     }
 }

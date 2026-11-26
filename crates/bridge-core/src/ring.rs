@@ -37,6 +37,7 @@ struct Inner {
     woken: bool,
     last_idr: Option<Frame>,
     needs_idr_sync: bool,
+    idr_resync_requested: bool,
     active_source: VideoSource,
 }
 
@@ -65,6 +66,7 @@ impl VideoRing {
                     woken: false,
                     last_idr: None,
                     needs_idr_sync: true,
+                    idr_resync_requested: false,
                     active_source: VideoSource::TestPattern,
                 }),
                 Condvar::new(),
@@ -85,6 +87,7 @@ impl VideoRing {
         g.dropped += flushed;
         g.last_idr = None;
         g.needs_idr_sync = true;
+        g.idr_resync_requested = false;
         g.active_source = source;
     }
 
@@ -92,6 +95,7 @@ impl VideoRing {
         if frame.is_idr {
             g.last_idr = Some(frame.clone());
             g.needs_idr_sync = false;
+            g.idr_resync_requested = false;
         } else if g.needs_idr_sync {
             g.dropped += 1;
             return;
@@ -105,6 +109,7 @@ impl VideoRing {
             }
             if g.queue.is_empty() && !frame.is_idr {
                 g.needs_idr_sync = true;
+                g.idr_resync_requested = true;
                 g.dropped += 1;
                 return;
             }
@@ -230,7 +235,13 @@ impl VideoRing {
         g.queue.clear();
         g.dropped += flushed;
         g.needs_idr_sync = true;
+        g.idr_resync_requested = false;
         g.last_idr.clone()
+    }
+
+    /// Returns `true` once if overflow forced an IDR resync wait before another IDR arrived.
+    pub fn take_idr_resync_requested(&self) -> bool {
+        std::mem::take(&mut self.inner.0.lock().unwrap().idr_resync_requested)
     }
 
     pub fn close(&self) {
@@ -420,5 +431,36 @@ mod tests {
             "wait_pop_or_wake wake took {:?}",
             t_wake.elapsed()
         );
+    }
+
+    #[test]
+    fn overflow_without_idr_requests_idr_resync_until_idr_arrives() {
+        let r = VideoRing::new(2);
+        r.push(Frame {
+            data: Bytes::from_static(b"I0"),
+            is_idr: true,
+            pts_90khz: 1,
+        });
+        r.push(Frame {
+            data: Bytes::from_static(b"P1"),
+            is_idr: false,
+            pts_90khz: 2,
+        });
+        // Overflow with another P-frame evicts the sole IDR -> sets idr_resync_requested once
+        r.push(Frame {
+            data: Bytes::from_static(b"P2"),
+            is_idr: false,
+            pts_90khz: 3,
+        });
+        assert!(r.take_idr_resync_requested());
+        assert!(!r.take_idr_resync_requested());
+
+        // Subsequent P-frame also overflows into wait, re-arming until an IDR clears it
+        r.push(Frame {
+            data: Bytes::from_static(b"I3"),
+            is_idr: true,
+            pts_90khz: 4,
+        });
+        assert!(!r.take_idr_resync_requested());
     }
 }

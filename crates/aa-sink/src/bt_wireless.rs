@@ -70,6 +70,11 @@ pub fn format_bdaddr_le(addr: &[u8; 6]) -> String {
     )
 }
 
+/// Number of 8 kHz mono samples per timed SCO TX packet when clocking independently of RX.
+pub fn sco_fallback_tx_samples(mtu: usize) -> usize {
+    (mtu / 2).clamp(24, 120)
+}
+
 pub const AA_SDP_RECORD: &str = concat!(
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
     "<record>\n",
@@ -1445,6 +1450,19 @@ mod linux {
             }
             let _listen_guard = FdGuard(listen_fd);
 
+            let listen_voice = BtVoice {
+                setting: BT_VOICE_CVSD_16BIT,
+            };
+            unsafe {
+                let _ = libc::setsockopt(
+                    listen_fd,
+                    SOL_BLUETOOTH,
+                    BT_VOICE,
+                    (&listen_voice as *const BtVoice).cast::<libc::c_void>(),
+                    std::mem::size_of::<BtVoice>() as libc::socklen_t,
+                );
+            }
+
             let bind_addr = SockaddrSco {
                 sco_family: libc::AF_BLUETOOTH as libc::sa_family_t,
                 sco_bdaddr: [0; 6],
@@ -1533,6 +1551,7 @@ mod linux {
                 let peer_mac = format_bdaddr_le(&peer.sco_bdaddr);
 
                 let _call_guard = CallActiveGuard(audio_ring.clone());
+                audio_ring.clear_call_buffers();
                 audio_ring.set_call_active(true);
                 tracing::info!(
                     peer = %peer_mac,
@@ -1542,6 +1561,51 @@ mod linux {
                 );
 
                 let mut rx_buf = vec![0u8; mtu];
+                let mut rx_pkts = 0u64;
+                let mut rx_bytes = 0u64;
+                let mut tx_pkts = 0u64;
+                let mut tx_bytes = 0u64;
+                let mut last_tx_at = Instant::now();
+                let send_sco_tx = |samples: usize,
+                                   tx_pkts: &mut u64,
+                                   tx_bytes: &mut u64,
+                                   last_tx_at: &mut Instant|
+                 -> bool {
+                    let tx_pcm = audio_ring.pull_mic_8k_mono_s16le(samples);
+                    let sent = unsafe {
+                        libc::send(
+                            conn_fd,
+                            tx_pcm.as_ptr().cast::<libc::c_void>(),
+                            tx_pcm.len(),
+                            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                        )
+                    };
+                    match sent.cmp(&0) {
+                        std::cmp::Ordering::Greater => {
+                            *tx_pkts += 1;
+                            *tx_bytes += sent as u64;
+                            *last_tx_at = Instant::now();
+                            true
+                        }
+                        std::cmp::Ordering::Equal => {
+                            *last_tx_at = Instant::now();
+                            true
+                        }
+                        std::cmp::Ordering::Less => {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() == std::io::ErrorKind::Interrupted
+                                || err.kind() == std::io::ErrorKind::WouldBlock
+                            {
+                                *last_tx_at = Instant::now();
+                                true
+                            } else {
+                                tracing::debug!("bt: SCO send ended ({err})");
+                                false
+                            }
+                        }
+                    }
+                };
+
                 while !stop.load(Ordering::Relaxed) {
                     let mut cpfd = libc::pollfd {
                         fd: conn_fd,
@@ -1561,52 +1625,68 @@ mod linux {
                     {
                         break;
                     }
-                    if rc == 0 || (cpfd.revents & libc::POLLIN) == 0 {
-                        continue;
-                    }
-
-                    let n = unsafe {
-                        libc::recv(conn_fd, rx_buf.as_mut_ptr().cast::<libc::c_void>(), mtu, 0)
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    if n < 0 {
-                        let err = std::io::Error::last_os_error();
-                        if err.kind() == std::io::ErrorKind::Interrupted
-                            || err.kind() == std::io::ErrorKind::WouldBlock
-                        {
-                            continue;
-                        }
-                        tracing::debug!("bt: SCO recv ended ({err})");
-                        break;
-                    }
-
-                    let rx_len = (n as usize) & !1;
-                    if rx_len > 0 {
-                        audio_ring.push_voice_8k_mono_s16le(&rx_buf[..rx_len]);
-                    }
-                    let tx_samples = (rx_len / 2).clamp(24, mtu / 2);
-                    let tx_pcm = audio_ring.pull_mic_8k_mono_s16le(tx_samples);
-                    let sent = unsafe {
-                        libc::send(
-                            conn_fd,
-                            tx_pcm.as_ptr().cast::<libc::c_void>(),
-                            tx_pcm.len(),
-                            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-                        )
-                    };
-                    if sent < 0 {
-                        let err = std::io::Error::last_os_error();
-                        if err.kind() != std::io::ErrorKind::Interrupted
-                            && err.kind() != std::io::ErrorKind::WouldBlock
-                        {
-                            tracing::debug!("bt: SCO send ended ({err})");
+                    let mut tx_sent_this_iter = false;
+                    if rc > 0 && (cpfd.revents & libc::POLLIN) != 0 {
+                        let n = unsafe {
+                            libc::recv(conn_fd, rx_buf.as_mut_ptr().cast::<libc::c_void>(), mtu, 0)
+                        };
+                        if n == 0 {
                             break;
                         }
+                        if n < 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() != std::io::ErrorKind::Interrupted
+                                && err.kind() != std::io::ErrorKind::WouldBlock
+                            {
+                                tracing::debug!("bt: SCO recv ended ({err})");
+                                break;
+                            }
+                        } else {
+                            let rx_len = (n as usize) & !1;
+                            if rx_len > 0 {
+                                rx_pkts += 1;
+                                rx_bytes += rx_len as u64;
+                                if rx_pkts == 1 {
+                                    tracing::info!(
+                                        peer = %peer_mac,
+                                        bytes = rx_len,
+                                        "bt: HFP SCO first RX packet"
+                                    );
+                                }
+                                audio_ring.push_voice_8k_mono_s16le(&rx_buf[..rx_len]);
+                            }
+                            let tx_samples = (rx_len / 2).clamp(24, mtu / 2);
+                            if !send_sco_tx(
+                                tx_samples,
+                                &mut tx_pkts,
+                                &mut tx_bytes,
+                                &mut last_tx_at,
+                            ) {
+                                break;
+                            }
+                            tx_sent_this_iter = true;
+                        }
+                    }
+                    if !tx_sent_this_iter
+                        && last_tx_at.elapsed() >= Duration::from_millis(20)
+                        && !send_sco_tx(
+                            sco_fallback_tx_samples(mtu),
+                            &mut tx_pkts,
+                            &mut tx_bytes,
+                            &mut last_tx_at,
+                        )
+                    {
+                        break;
                     }
                 }
-                tracing::info!(peer = %peer_mac, "bt: HFP SCO audio link closed");
+                tracing::info!(
+                    peer = %peer_mac,
+                    rx_pkts,
+                    rx_bytes,
+                    tx_pkts,
+                    tx_bytes,
+                    "bt: HFP SCO audio link closed"
+                );
             }
         }
     }
@@ -1952,7 +2032,7 @@ mod linux {
         hfp_opts.insert("Name", Value::from("Hands-Free unit"));
         hfp_opts.insert("AutoConnect", Value::from(true));
         hfp_opts.insert("Version", Value::from(0x0107u16));
-        hfp_opts.insert("Features", Value::from(0x0020u16));
+        hfp_opts.insert("Features", Value::from(0x0010u16));
         hfp_opts.insert("RequireAuthentication", Value::from(false));
         hfp_opts.insert("RequireAuthorization", Value::from(false));
         let _ = conn
@@ -3749,5 +3829,14 @@ bluetoothd: bnep0 final 7
         state.aa_reconnect_next_retry = Some(now + Duration::from_millis(900));
         let wait = state.next_wakeup_delay(now, Duration::from_secs(5), false);
         assert!(wait <= Duration::from_millis(900));
+    }
+
+    #[test]
+    fn sco_fallback_tx_samples_respects_mtu_bounds() {
+        assert_eq!(super::sco_fallback_tx_samples(0), 24);
+        assert_eq!(super::sco_fallback_tx_samples(48), 24);
+        assert_eq!(super::sco_fallback_tx_samples(120), 60);
+        assert_eq!(super::sco_fallback_tx_samples(240), 120);
+        assert_eq!(super::sco_fallback_tx_samples(480), 120);
     }
 }

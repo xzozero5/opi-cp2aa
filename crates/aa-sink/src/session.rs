@@ -167,6 +167,10 @@ impl AaSession {
         self.phase
     }
 
+    pub fn set_initial_night_mode(&mut self, night: bool) {
+        self.night_mode = night;
+    }
+
     pub fn start(&mut self) -> Result<Vec<AaEvent>> {
         let mut out = vec![AaEvent::Phase(AaPhase::Version)];
         let mut ver = Vec::with_capacity(4);
@@ -371,8 +375,10 @@ impl AaSession {
 
     pub fn on_car_night_mode(&mut self, night: bool) -> Result<Vec<AaEvent>> {
         self.night_mode = night;
+        let sent = self.tls_ready && self.opened.contains(&CH_SENSOR);
+        tracing::info!(night, sent, "aa: car night mode updated");
         let mut out = Vec::new();
-        if self.tls_ready && self.opened.contains(&CH_SENSOR) {
+        if sent {
             let batch = SensorBatch {
                 night_mode_data: vec![NightModeData {
                     night_mode: Some(night),
@@ -841,7 +847,7 @@ impl AaSession {
             MEDIA_CONFIG,
             &MediaConfig {
                 status: CONFIG_STATUS_READY,
-                max_unacked: Some(4),
+                max_unacked: Some(8),
                 configuration_indices: vec![0],
             },
         )
@@ -1520,7 +1526,7 @@ mod tests {
         let cfg_msg = def.next_message(Some(&mut cipher)).unwrap().unwrap();
         assert_eq!(cfg_msg.message_id(), Some(MEDIA_CONFIG));
         let mc = MediaConfig::decode(cfg_msg.body()).unwrap();
-        assert_eq!(mc.max_unacked, Some(4));
+        assert_eq!(mc.max_unacked, Some(8));
     }
 
     #[test]
@@ -1766,5 +1772,77 @@ mod tests {
         assert_eq!(ping.interval_ms, Some(4_000));
         assert_eq!(ping.high_latency_threshold_ms, Some(1_000));
         assert_eq!(ping.tracked_ping_count, Some(5));
+    }
+
+    #[test]
+    fn initial_night_mode_sent_on_sensor_start_and_updated_live() {
+        let mut s = AaSession::new(AaConfig::default(), Box::new(XorTls { done: false }));
+        s.set_initial_night_mode(true);
+        s.start().unwrap();
+        s.on_bytes(&phone_pkt(
+            0,
+            false,
+            false,
+            MSG_VERSION_RESPONSE,
+            &[0, 1, 0, 7, 0, 0],
+        ))
+        .unwrap();
+        s.on_bytes(&phone_pkt(0, false, false, MSG_ENCAPSULATED_SSL, b"SHLO"))
+            .unwrap();
+
+        let open_sensor = ChannelOpenRequest {
+            priority: 0,
+            service_id: i32::from(CH_SENSOR),
+        }
+        .encode_to_vec();
+        s.on_bytes(&phone_pkt(
+            CH_SENSOR,
+            true,
+            true,
+            MSG_CHANNEL_OPEN_REQUEST,
+            &open_sensor,
+        ))
+        .unwrap();
+
+        // Phone subscribes to SENSOR_NIGHT_MODE -> immediately receives cached night=true
+        let sensor_req = SensorRequest {
+            r#type: SENSOR_NIGHT_MODE,
+            min_update_period: 0,
+        }
+        .encode_to_vec();
+        let evs = s
+            .on_bytes(&phone_pkt(
+                CH_SENSOR,
+                false,
+                true,
+                SENSOR_REQUEST,
+                &sensor_req,
+            ))
+            .unwrap();
+        let mut def = EncryptedDeframer::new();
+        for e in &evs {
+            if let AaEvent::Write(w) = e {
+                def.push(w);
+            }
+        }
+        let mut cipher = XorTls { done: true };
+        let m1 = def.next_message(Some(&mut cipher)).unwrap().unwrap();
+        assert_eq!(m1.message_id(), Some(SENSOR_RESPONSE));
+        let m2 = def.next_message(Some(&mut cipher)).unwrap().unwrap();
+        assert_eq!(m2.message_id(), Some(SENSOR_BATCH));
+        let b1 = SensorBatch::decode(m2.body()).unwrap();
+        assert_eq!(b1.night_mode_data[0].night_mode, Some(true));
+
+        // Live toggle emits SENSOR_BATCH night=false
+        let evs2 = s.on_car_night_mode(false).unwrap();
+        for e in &evs2 {
+            if let AaEvent::Write(w) = e {
+                def.push(w);
+            }
+        }
+        let m3 = def.next_message(Some(&mut cipher)).unwrap().unwrap();
+        assert_eq!(m3.message_id(), Some(SENSOR_BATCH));
+        let b2 = SensorBatch::decode(m3.body()).unwrap();
+        assert_eq!(b2.night_mode_data[0].night_mode, Some(false));
     }
 }

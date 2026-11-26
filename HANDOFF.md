@@ -7,6 +7,26 @@
 > - [`handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md`](./handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md) — Complete 53-boot matrix (`v0.3.2`–`v0.5.2`) & 8 hypotheses definitively refuted by hardware logs
 > - [`handoff/03-NEXT-ROOT-CAUSE-LEADS.md`](./handoff/03-NEXT-ROOT-CAUSE-LEADS.md) — Ranked next leads (ungated iAP2 `0x4E0E` `usbTransportIdentifier` matching `05ac:12a8` USB serial; isolated 5V power + `usbmon` on `bus 1`)
 
+## Active continuation: OPi-CP2AA v0.8.10 — Latched Early Headlight NightMode, CPU Floor & Multi-Frame Smoothness, and UWE5622 SCO-over-HCI Discord Mic/Speaker Fix (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-27)
+
+- **Branches:** `main` (`v0.8.10`; prior `v0.8.9` `775892f`, `v0.8.8`, `v0.8.7` `2d2f249`, `v0.8.6` `13ddd37`, `v0.8.5` `b6ea0ab`), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).
+- **Rust Verification Gates (`opi-cp2aa-cross:v087-gcc`, `debian:bookworm-slim` + native `gcc-aarch64-linux-gnu` / `g++-aarch64-linux-gnu` Bookworm glibc 2.36 + `rustc 1.85.1`):**
+  - `cargo fmt --all -- --check`: passed (`0` diffs).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: passed (`0` warnings).
+  - **`cargo test --workspace`: `250 passed; 0 failed`** (`aa_sink` `47`, `bridge_core` `13`, `carplay_target` `125`, `cp2aa_daemon` lib `63` + bin `2`).
+- **ARM64 ELFs & `v0.8.10` ROM (`dist/`):**
+  - `dist/cp2aa-daemon` & `dist/cp2aa-daemon-v0.8.10`: `7,809,928` B, SHA-256 `1edd11e40eda0838bfadad87c818f49eefddc95638a76250af5d88d6a4ca56ec` (`AArch64`, QEMU `cp2aa-daemon 0.8.10`; highest dynamic symbol `GLIBC_2.35`).
+  - `dist/cp2aa-ctl` & `dist/cp2aa-ctl-v0.8.10`: `723,408` B, SHA-256 `1fdb2c94a628167526ae40799689d4de8d727611c9ca1b10d11d202507947b0f` (`AArch64`, highest dynamic symbol `GLIBC_2.34`).
+  - `dist/OPi-CP2AA-v0.8.10-orangepizero2.img` (patched from `v0.8.9`): `3,221,225,472` B, SHA-256 `0edc652c0067f7e6f9c50e2d7bc7753f01db913c5729a15a6af1b3df7f6e48b0`.
+  - `dist/OPi-CP2AA-v0.8.10-orangepizero2.img.xz`: `515,010,592` B, SHA-256 `3325cd38d935a760537cac50ccded144c3c9179163e084f1a50b7b90f405a501` (`OPi-CP2AA-v0.8.10-orangepizero2.img.xz.sha256` written, `xz -t` OK, `sha256sum -c` OK).
+  - `scripts/verify-rom.sh /mnt/d/Works/carplay/dist/OPi-CP2AA-v0.8.10-orangepizero2.img /mnt/d/Works/carplay 0.8.10`: **`PASS: image partitions, binaries, test profile, persistent-log startup, Wi-Fi/UAC1 modules and boot files`** (`deno 2.9.8`, `yt-dlp 2026.10.26`, `/` `1021M` avail `63%`).
+- **3 Real-Car Fixes Implemented in `v0.8.10` (`v0.8.9` SD-Card Forensics: 2019 MG3 Desay SV `AS22` + OPPO Find N6):**
+  1. **Latched CarPlay -> AA Headlight NightMode (`runner.rs`, `session.rs`, `airplay/client.rs`):** MG3 sends `setNightMode night=true` during initial CarPlay bring-up (`0.78–1.0 s`), 6–12 s before Wireless AA connects on `:5288`; `AaBridgeHandle` dropped `AaInputCmd::NightMode` while `active_tx` was `None`, and AirPlay `/info` `nightMode` was not seeded at handshake. Added `Arc<AtomicBool>` latched state in `AaBridgeHandle::send_input`, `AaSession::set_initial_night_mode(bool)` applied before `SENSOR_NIGHT_MODE` subscription, `Client::handshake` initial `/info` `parse_night_mode_flag` push, and `on_car_night_mode` tracing.
+  2. **Eliminated Occasional Stutter & Frame Freezes (`cp2aa-cpufreq.service`, `cpufrequtils`, `session.rs`, `runner.rs`, `ring.rs`, `carplay.rs`):** Raised H616 `policy0` `scaling_min_freq` from `480 MHz` to `816 MHz` (`schedutil` up to `1200 MHz`) via rootfs systemd/cpufrequtils units; increased AA `max_unacked` (`4 -> 8`) and `ConnMsg` `sync_channel` (`64 -> 256`); added up-to-15 `try_recv()` batch draining per `drive_session` tick; added `VideoRing::idr_resync_requested` / `take_idr_resync_requested()` so orphaned P-frame drops trigger immediate CarPlay IDR requests; and drained up to 7 additional queued frames per `carplay.rs` tick.
+  3. **Fixed Discord / VoIP BT HFP SCO Silent Mic & Speaker (`customize-image.sh` + ROM rootfs + `bt_wireless.rs`, `audio.rs`):** Patched `g_sys_sco_transmit_mode = 0 -> 1` in both `/lib/firmware/bt_configure_pskey.ini` and `/lib/firmware/uwe5621ds/bt_configure_pskey.ini` on rootfs so `UWE5622`/`Marlin3` routes SCO audio over HCI/UART (`BTPROTO_SCO`) instead of unconnected PCM pins (**requires flashing the `v0.8.10` image**, not just daemon OTA); switched HFP HF SDP `Features` from `0x0020` (mSBC) to `0x0010` (CVSD) matching `BT_VOICE_CVSD_16BIT`; added `AudioRing::clear_call_buffers()` at SCO start, timed `20 ms` (`sco_fallback_tx_samples`) TX pacing independent of RX arrival, and first-RX / packet telemetry (`bt: HFP SCO first RX packet`).
+
+---
+
 ## Active continuation: OPi-CP2AA v0.8.9 — Wireless AA Self-Healing TCP/BT Reconnect, Viewport Touch Offset Fix & Bluetooth HFP SCO Discord Mic/Speaker Bridge (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-23)
 
 - **Branches:** `main` (`v0.8.9`; prior `v0.8.8`, `v0.8.7` `2d2f249`, `v0.8.6` `13ddd37`, `v0.8.5` `b6ea0ab`), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).

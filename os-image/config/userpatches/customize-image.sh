@@ -139,6 +139,13 @@ if [ -f /etc/nsswitch.conf ]; then
     chmod 0644 /etc/nsswitch.conf
 fi
 
+# 3g. Enable UWE5622/Marlin3 Bluetooth SCO over HCI (UART) instead of unconnected PCM pins
+for pskey in /lib/firmware/bt_configure_pskey.ini /lib/firmware/uwe5621ds/bt_configure_pskey.ini; do
+    if [ -f "$pskey" ]; then
+        sed -i -E 's/^(g_sys_sco_transmit_mode[[:space:]]*=[[:space:]]*)0/\11/' "$pskey"
+    fi
+done
+
 # 4. Default root password & ensure non-empty SSH host keys without runtime armbian-firstrun
 echo 'root:cp2aa' | chpasswd
 rm -f /root/.not_logged_in_yet

@@ -1,12 +1,12 @@
-# OPi-CP2AA (`v0.8.9`)
+# OPi-CP2AA (`v0.8.10`)
 
 Open-source, **zero-phone-app CarPlay-in to Wired & Wireless Android Auto + Built-in YouTube bridge** (`MIT OR Apache-2.0`) for **Orange Pi Zero 2 (Allwinner H616)** and wired-CarPlay head units (CarPlay/AA pipeline hardware-proven on **2019 MG3 Desay SV `AS22`** + **OPPO Find N6**).
 
-Running on a power-cut-safe **Armbian `6.12.58` read-only rootfs** (`overlayroot=tmpfs` with BusyBox initramfs, read-only `/boot`, and `256 MiB` journaled `/data`), `OPi-CP2AA` (`v0.8.9`) pairs with your phone over standard **Classic BR/EDR Bluetooth (`Class = 0x260420` Car Audio + Networking + `HFP` Full-Duplex SCO Call Bridge + Unicast-fixed BT PAN `br-pan`/`bnep0` + Wireless AA over `5 GHz ch 149`)** with **zero companion Android app**, defaults to **`800×480` `140 DPI` `margin_h=80` (`800×400` `2.00:1` widescreen Right-Rail RHD layout with viewport-accurate touch mapping)** and **self-healing Wireless AA TCP + bounded BT reconnect**, serves a bilingual **Thai + English `800×480` Standby HUD**, and streams a **board-native YouTube player** featuring a **live translucent player overlay directly over playing/paused video** (`-15s`, `Play/Pause`, `+15s`, draggable YouTube Red progress scrubber).
+Running on a power-cut-safe **Armbian `6.12.58` read-only rootfs** (`overlayroot=tmpfs` with BusyBox initramfs, read-only `/boot`, and `256 MiB` journaled `/data`), `OPi-CP2AA` (`v0.8.10`) pairs with your phone over standard **Classic BR/EDR Bluetooth (`Class = 0x260420` Car Audio + Networking + `HFP` `CVSD` Full-Duplex SCO-over-HCI Call Bridge + Unicast-fixed BT PAN `br-pan`/`bnep0` + Wireless AA over `5 GHz ch 149`)** with **zero companion Android app**, defaults to **`800×480` `140 DPI` `margin_h=80` (`800×400` `2.00:1` widescreen Right-Rail RHD layout with viewport-accurate touch mapping)**, **816 MHz CPU floor**, **latched early CarPlay NightMode + stutter-free AA/CarPlay video drain & IDR resync**, and **self-healing Wireless AA TCP + bounded BT reconnect**, serves a bilingual **Thai + English `800×480` Standby HUD**, and streams a **board-native YouTube player** featuring a **live translucent player overlay directly over playing/paused video** (`-15s`, `Play/Pause`, `+15s`, draggable YouTube Red progress scrubber).
 
 ---
 
-## Hardware & Features (`v0.8.9`)
+## Hardware & Features (`v0.8.10`)
 
 - **SBC:** Orange Pi Zero 2 (`Allwinner H616` Quad-A53, `1 GB` DDR3, `UWE5622` / `AW859A` Wi-Fi + Bluetooth)
 - **Head-Unit Side (`carplay-target`):**
@@ -38,7 +38,7 @@ make lint
 make test
 make build-daemon
 
-# Build complete v0.8.9 Armbian SD card image (3072 MiB with yt-dlp, deno, ffmpeg, wpa_supplicant)
+# Build complete v0.8.10 Armbian SD card image (3072 MiB with yt-dlp, deno, ffmpeg, wpa_supplicant)
 make build-image
 
 # Push daemon OTA over Wi-Fi AP (192.168.50.1, Wi-Fi password default: 88888888)
@@ -63,7 +63,7 @@ On Windows PowerShell (no `make` required for Rust/OTA/certs):
 
 | Branch | Release | Target Use Case |
 |---|---|---|
-| **`main`** | **`v0.8.9`** | **Zero-App `5 GHz` Wireless AA Stability + Self-Healing TCP/BT Reconnect (`TCP_USER_TIMEOUT` + Preemption), Margin-Aligned Touch Mapping, HFP SCO Discord/Call Mic & Speaker Bridge + Translucent YouTube Overlay** |
+| **`main`** | **`v0.8.10`** | **Zero-App `5 GHz` Wireless AA Stability + Latched NightMode, 816 MHz CPU Floor & Smooth Frame Drain, HFP CVSD SCO-over-HCI Discord Mic & Speaker Bridge + Self-Healing Reconnect + Translucent YouTube Overlay** |
 | `release/v0.7` | `v0.7.0` | Companion APK (`0xC2AA` `:5290` Direct Cast + Screen Mirror Blackout) + Wireless AA |
 | `release/v0.6` | `v0.6.1` | Lean Phase 1 CarPlay <-> Wired/TCP AA + Standby HUD (`overlayroot` + `/boot ro` + `SoftUsbReset` fixed) |
 

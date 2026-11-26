@@ -6,7 +6,7 @@ After=sysinit.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'for p in /sys/devices/system/cpu/cpufreq/policy*; do echo schedutil > $p/scaling_governor; echo 1200000 > $p/scaling_max_freq; done'
+ExecStart=/bin/sh -c 'for p in /sys/devices/system/cpu/cpufreq/policy*; do echo schedutil > $p/scaling_governor; echo 1200000 > $p/scaling_max_freq; echo 816000 > $p/scaling_min_freq 2>/dev/null || true; done'
 
 [Install]
 WantedBy=sysinit.target
