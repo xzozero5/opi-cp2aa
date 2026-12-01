@@ -7,6 +7,27 @@
 > - [`handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md`](./handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md) — Complete 53-boot matrix (`v0.3.2`–`v0.5.2`) & 8 hypotheses definitively refuted by hardware logs
 > - [`handoff/03-NEXT-ROOT-CAUSE-LEADS.md`](./handoff/03-NEXT-ROOT-CAUSE-LEADS.md) — Ranked next leads (ungated iAP2 `0x4E0E` `usbTransportIdentifier` matching `05ac:12a8` USB serial; isolated 5V power + `usbmon` on `bus 1`)
 
+## Active continuation: OPi-CP2AA v0.8.11 — Bidirectional Same-Port CarPlay `telephony` `20 ms` RTP, HFP `AT+BRSF=48` / `AT+VGS=15` / `AT+VGM=15` Gain & Call PCM Telemetry (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-12-01)
+
+- **Branches:** `main` (`v0.8.11`; prior `v0.8.10` `d8b884f`, `v0.8.9` `775892f`, `v0.8.8`, `v0.8.7` `2d2f249`, `v0.8.6` `13ddd37`, `v0.8.5` `b6ea0ab`), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).
+- **Rust Verification Gates (`opi-cp2aa-cross:v087-gcc`, `debian:bookworm-slim` + native `gcc-aarch64-linux-gnu` / `g++-aarch64-linux-gnu` Bookworm glibc 2.36 + `rustc 1.85.1`):**
+  - `cargo fmt --all -- --check`: passed (`0` diffs).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: passed (`0` warnings).
+  - **`cargo test --workspace`: `254 passed; 0 failed`** (`aa_sink` `48`, `bridge_core` `13`, `carplay_target` `128`, `cp2aa_daemon` lib `63` + bin `2`).
+- **ARM64 ELFs & `v0.8.11` ROM (`dist/`):**
+  - `dist/cp2aa-daemon` & `dist/cp2aa-daemon-v0.8.11`: `7,810,072` B, SHA-256 `3eec4ca1d9d64f6ed7d1f4da69670e7d88189c485c1d2b1613d28e7edbf6a4f7` (`AArch64`, QEMU `cp2aa-daemon 0.8.11`; highest dynamic symbol `GLIBC_2.35`).
+  - `dist/cp2aa-ctl` & `dist/cp2aa-ctl-v0.8.11`: `723,408` B, SHA-256 `416a592c70fc62a86ff9e8b88cca8d685f49448733a2624b33cd72ca04f9d2bb` (`AArch64`, highest dynamic symbol `GLIBC_2.34`).
+  - `dist/OPi-CP2AA-v0.8.11-orangepizero2.img` (patched from `v0.8.10`, inherits rootfs `g_sys_sco_transmit_mode = 1` and `cp2aa-cpufreq.service`): `3,221,225,472` B, SHA-256 `10b09ace87ffc955337586d86468f3878762b2e005c51f073f0065bb1e5d65a6`.
+  - `dist/OPi-CP2AA-v0.8.11-orangepizero2.img.xz`: `515,013,564` B, SHA-256 `5b72ce7ad578017fbe7c750a75d1ce42863e860b29dfbbab3e6cc7df746c533a` (`OPi-CP2AA-v0.8.11-orangepizero2.img.xz.sha256` written, `xz -t` OK, `sha256sum -c` OK).
+  - `scripts/verify-rom.sh /mnt/d/Works/carplay/dist/OPi-CP2AA-v0.8.11-orangepizero2.img /mnt/d/Works/carplay 0.8.11`: **`PASS: image partitions, binaries, test profile, persistent-log startup, Wi-Fi/UAC1 modules and boot files`** (`deno 2.9.8`, `yt-dlp 2026.10.26`, `/` `1021M` avail `63%`).
+- **Fixes & Diagnostics Implemented in `v0.8.11` (`v0.8.10` SD-Card Forensics: 2019 MG3 Desay SV `AS22` + OPPO Find N6):**
+  - *Confirmed from `v0.8.10` logs:* `g_sys_sco_transmit_mode = 1` fixed UWE5622 SCO RX (`1,031`–`2,497` `120 B` RX packets vs `0` in `v0.8.9`), NightMode followed MG3 headlights (`sent=true`), and CPU freq ran at `936 MHz`.
+  1. **Bidirectional Same-Port CarPlay `telephony` UDP Socket (`airplay/client.rs`):** `open_main_audio_stream` previously bound separate `rtp_sock` and `mic_sock` sockets when `mic_mode` was `Some(...)`, advertising `mic_sock` as `dataPort` in `SETUP /` while transmitting speaker RTP from `rtp_sock` on an unmatched port; cloned `rtp_sock` via `try_clone()` so TX and RX share the exact advertised `dataPort` UDP socket.
+  2. **`20 ms` Voice RTP Framing & Dynamic PT Mirroring (`airplay/client.rs`):** Added `audio_frames_per_packet(rate, input)` (`320` samples / `640 B` for `16 kHz` `telephony`, `480` / `960 B` for `24 kHz` `speechRecognition`, keeping `media` at `352` samples / `PT=100` unchanged), `build_audio_rtp_packet_with_pt`, dynamic payload-type mirroring (`96..=127`) from MG3's incoming MIC RTP header, and `pcm_s16_endian_stats` / `hex_preview` logging on first + every 250th MIC RTP packet.
+  3. **HFP HF Gain Commands & SCO PCM Telemetry (`bt_wireless.rs`):** Updated `HfpHfClient::initial_command()` to `AT+BRSF=48\r` (Remote Volume Control + Enhanced Call Status, matching SDP `Features = 0x0010`), appended `AT+VGS=15\rAT+VGM=15\r` upon HFP SLC completion, added `tracing::info!` logging for `+BRSF:`, `+BCS:`, `+VGS:`, `+VGM:`, `+BSIR:`, `+CIEV:`, and `ERROR`/`+CME ERROR`, and added `BT_VOICE` `setsockopt`/`getsockopt` checks plus `pcm_s16le_peak` nonzero/peak counts & hex preview in `run_sco_audio_bridge`.
+
+---
+
 ## Active continuation: OPi-CP2AA v0.8.10 — Latched Early Headlight NightMode, CPU Floor & Multi-Frame Smoothness, and UWE5622 SCO-over-HCI Discord Mic/Speaker Fix (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-11-27)
 
 - **Branches:** `main` (`v0.8.10`; prior `v0.8.9` `775892f`, `v0.8.8`, `v0.8.7` `2d2f249`, `v0.8.6` `13ddd37`, `v0.8.5` `b6ea0ab`), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).

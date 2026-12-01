@@ -942,17 +942,89 @@ pub fn extract_rtp_payload(pkt: &[u8]) -> Option<&[u8]> {
     (offset < end).then_some(&pkt[offset..end])
 }
 
-/// Build one 12-byte RTP header (`PT=100`, marker bit set on `seq == 0`) + `S16BE` PCM payload.
-pub fn build_audio_rtp_packet(seq: u16, timestamp: u32, ssrc: u32, pcm_s16be: &[u8]) -> Vec<u8> {
+/// Choose RTP samples per packet: `20 ms` (`rate / 50`) for bidirectional `input=true` voice
+/// streams (`320` for `16 kHz telephony`, `480` for `24 kHz speechRecognition`), while preserving
+/// `AUDIO_FRAMES_PER_PACKET` (`352`) for output-only `media` audio.
+pub fn audio_frames_per_packet(rate: u32, input: bool) -> u32 {
+    if input {
+        (rate / 50).clamp(160, 960)
+    } else {
+        AUDIO_FRAMES_PER_PACKET
+    }
+}
+
+/// Inspect raw 16-bit PCM bytes as both big-endian (`S16BE`) and little-endian (`S16LE`),
+/// returning `(be_peak, le_peak, be_mean_abs_diff, le_mean_abs_diff)` to diagnose endianness
+/// and microphone signal level.
+pub fn pcm_s16_endian_stats(pcm: &[u8]) -> (u16, u16, u32, u32) {
+    let pairs = pcm.len() / 2;
+    if pairs == 0 {
+        return (0, 0, 0, 0);
+    }
+    let mut be_peak = 0u16;
+    let mut le_peak = 0u16;
+    let mut prev_be = 0i32;
+    let mut prev_le = 0i32;
+    let mut be_diff_sum = 0u64;
+    let mut le_diff_sum = 0u64;
+    for (idx, c) in pcm[..pairs * 2].chunks_exact(2).enumerate() {
+        let be = i16::from_be_bytes([c[0], c[1]]);
+        let le = i16::from_le_bytes([c[0], c[1]]);
+        be_peak = be_peak.max(be.unsigned_abs());
+        le_peak = le_peak.max(le.unsigned_abs());
+        let be_i = i32::from(be);
+        let le_i = i32::from(le);
+        if idx > 0 {
+            be_diff_sum += u64::from(be_i.abs_diff(prev_be));
+            le_diff_sum += u64::from(le_i.abs_diff(prev_le));
+        }
+        prev_be = be_i;
+        prev_le = le_i;
+    }
+    if pairs < 2 {
+        return (be_peak, le_peak, 0, 0);
+    }
+    let steps = (pairs - 1) as u64;
+    (
+        be_peak,
+        le_peak,
+        (be_diff_sum / steps) as u32,
+        (le_diff_sum / steps) as u32,
+    )
+}
+
+fn hex_preview(bytes: &[u8], max_len: usize) -> String {
+    use std::fmt::Write as _;
+    let take = bytes.len().min(max_len);
+    let mut out = String::with_capacity(take * 2);
+    for b in &bytes[..take] {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Build one 12-byte RTP header with explicit `payload_type` (marker bit set on `seq == 0`) + PCM payload.
+pub fn build_audio_rtp_packet_with_pt(
+    seq: u16,
+    timestamp: u32,
+    ssrc: u32,
+    payload_type: u8,
+    pcm_s16be: &[u8],
+) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(12 + pcm_s16be.len());
     pkt.push(0x80);
     let marker = if seq == 0 { 0x80 } else { 0x00 };
-    pkt.push(marker | AUDIO_RTP_PAYLOAD_TYPE);
+    pkt.push(marker | (payload_type & 0x7f));
     pkt.extend_from_slice(&seq.to_be_bytes());
     pkt.extend_from_slice(&timestamp.to_be_bytes());
     pkt.extend_from_slice(&ssrc.to_be_bytes());
     pkt.extend_from_slice(pcm_s16be);
     pkt
+}
+
+/// Build one 12-byte RTP header (`PT=100`, marker bit set on `seq == 0`) + `S16BE` PCM payload.
+pub fn build_audio_rtp_packet(seq: u16, timestamp: u32, ssrc: u32, pcm_s16be: &[u8]) -> Vec<u8> {
+    build_audio_rtp_packet_with_pt(seq, timestamp, ssrc, AUDIO_RTP_PAYLOAD_TYPE, pcm_s16be)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -968,6 +1040,10 @@ fn spawn_audio_rtp_workers(
     session_stop: Arc<AtomicBool>,
     stream_stop: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
+    let is_input = mic_rx_sock.is_some();
+    let frames_per_packet = audio_frames_per_packet(out_rate.max(8_000), is_input);
+    let tx_pt = Arc::new(AtomicU8::new(AUDIO_RTP_PAYLOAD_TYPE));
+
     let stop_rtcp_sess = session_stop.clone();
     let stop_rtcp_str = stream_stop.clone();
     let _ = std::thread::Builder::new()
@@ -985,28 +1061,44 @@ fn spawn_audio_rtp_workers(
         let stop_mic_sess = session_stop.clone();
         let stop_mic_str = stream_stop.clone();
         let mic_ring = audio_ring.clone();
+        let tx_pt_rx = tx_pt.clone();
         let _ = std::thread::Builder::new()
             .name("cp2aa-car-mic".into())
             .spawn(move || {
                 let _ = mic_sock.set_read_timeout(Some(Duration::from_millis(100)));
                 let mut b = [0u8; 2048];
                 let mut rx_count = 0u64;
+                let mut win_be_peak = 0u16;
+                let mut win_le_peak = 0u16;
                 while !stop_mic_sess.load(Ordering::Relaxed)
                     && !stop_mic_str.load(Ordering::Relaxed)
                 {
                     if let Ok((n, from)) = mic_sock.recv_from(&mut b) {
-                        if let Some(pcm_be) = extract_rtp_payload(&b[..n]) {
-                            mic_ring.push_mic_s16be(pcm_be, mic_rate, mic_ch);
-                            rx_count += 1;
-                            if rx_count == 1 {
-                                carplog_deferred(format!(
-                                    "MIC first RTP packet from car {from} ({}B PCM @ {mic_rate}Hz/{mic_ch}ch)",
-                                    pcm_be.len()
-                                ));
-                            } else if rx_count % 250 == 0 {
-                                carplog_deferred(format!(
-                                    "MIC received {rx_count} RTP packets from car"
-                                ));
+                        if n >= 12 {
+                            if let Some(pcm_be) = extract_rtp_payload(&b[..n]) {
+                                let pkt_pt = b[1] & 0x7f;
+                                if rx_count == 0 && (96..=127).contains(&pkt_pt) {
+                                    tx_pt_rx.store(pkt_pt, Ordering::Relaxed);
+                                }
+                                let (be_peak, le_peak, be_diff, le_diff) =
+                                    pcm_s16_endian_stats(pcm_be);
+                                win_be_peak = win_be_peak.max(be_peak);
+                                win_le_peak = win_le_peak.max(le_peak);
+                                mic_ring.push_mic_s16be(pcm_be, mic_rate, mic_ch);
+                                rx_count += 1;
+                                if rx_count == 1 {
+                                    carplog_deferred(format!(
+                                        "MIC first RTP packet from car {from} ({}B PCM @ {mic_rate}Hz/{mic_ch}ch pt={pkt_pt} be_peak={be_peak} le_peak={le_peak} be_diff={be_diff} le_diff={le_diff} hex={})",
+                                        pcm_be.len(),
+                                        hex_preview(pcm_be, 12)
+                                    ));
+                                } else if rx_count % 250 == 0 {
+                                    carplog_deferred(format!(
+                                        "MIC received {rx_count} RTP packets from car (pt={pkt_pt} be_peak={win_be_peak} le_peak={win_le_peak} be_diff={be_diff} le_diff={le_diff})"
+                                    ));
+                                    win_be_peak = 0;
+                                    win_le_peak = 0;
+                                }
                             }
                         }
                     }
@@ -1019,14 +1111,13 @@ fn spawn_audio_rtp_workers(
         .spawn(move || {
             let rate = out_rate.max(8_000);
             let ch = out_channels.clamp(1, 2);
-            let period_ns =
-                u64::from(AUDIO_FRAMES_PER_PACKET) * 1_000_000_000 / u64::from(rate);
+            let period_ns = u64::from(frames_per_packet) * 1_000_000_000 / u64::from(rate);
             let period = Duration::from_nanos(period_ns);
             let rnd = sys::random32();
             let ssrc = u32::from_ne_bytes([rnd[4], rnd[5], rnd[6], rnd[7]]).max(1);
             let mut seq = 0u16;
             let mut ts = 0u32;
-            let frame_bytes = AUDIO_FRAMES_PER_PACKET as usize * ch as usize * 2;
+            let frame_bytes = frames_per_packet as usize * ch as usize * 2;
             let mut pcm_be = Vec::with_capacity(frame_bytes);
             let silence = vec![0u8; frame_bytes];
             let mut sent = 0u64;
@@ -1036,25 +1127,21 @@ fn spawn_audio_rtp_workers(
                 let payload: &[u8] = if events.audio_borrowed.load(Ordering::Relaxed) {
                     &silence
                 } else {
-                    audio_ring.pull_pcm_s16be(
-                        AUDIO_FRAMES_PER_PACKET as usize,
-                        rate,
-                        ch,
-                        &mut pcm_be,
-                    );
+                    audio_ring.pull_pcm_s16be(frames_per_packet as usize, rate, ch, &mut pcm_be);
                     &pcm_be
                 };
-                let pkt = build_audio_rtp_packet(seq, ts, ssrc, payload);
+                let cur_pt = tx_pt.load(Ordering::Relaxed);
+                let pkt = build_audio_rtp_packet_with_pt(seq, ts, ssrc, cur_pt, payload);
                 if let Err(e) = rtp_sock.send_to(&pkt, data_dst) {
                     carplog_deferred(format!("WARN audio RTP send_to {data_dst} ended: {e}"));
                     break;
                 }
                 seq = seq.wrapping_add(1);
-                ts = ts.wrapping_add(AUDIO_FRAMES_PER_PACKET);
+                ts = ts.wrapping_add(frames_per_packet);
                 sent += 1;
                 if sent == 1 {
                     carplog_deferred(format!(
-                        "AUDIO first S16BE RTP packet sent -> {data_dst} ({rate} Hz / {ch}ch)"
+                        "AUDIO first S16BE RTP packet sent -> {data_dst} ({rate} Hz / {ch}ch frames={frames_per_packet} pt={cur_pt})"
                     ));
                 } else if sent == 200 || sent % 2000 == 0 {
                     let st = audio_ring.stats();
@@ -2008,14 +2095,14 @@ fn open_main_audio_stream(
     let our_rtcp_port = rtcp_sock.local_addr().map(|a| a.port()).unwrap_or(0);
 
     let (req_plist, mic_rx_sock, out_rate, out_ch, label) = if let Some(spec) = mic_mode {
-        let Ok(mic_sock) = UdpSocket::bind(udp_bind) else {
-            carplog_deferred("WARN car mic UDP socket bind failed".into());
-            return None;
-        };
-        let our_mic_port = mic_sock.local_addr().map(|a| a.port()).unwrap_or(0);
+        let our_mic_port = rtp_sock.local_addr().map(|a| a.port()).unwrap_or(0);
         if our_mic_port == 0 {
             return None;
         }
+        let Ok(mic_sock) = rtp_sock.try_clone() else {
+            carplog_deferred("WARN car mic UDP socket clone failed".into());
+            return None;
+        };
         let plist = build_audio_setup_plist(
             spec.audio_type,
             spec.fmt_bit,
@@ -3422,6 +3509,7 @@ mod tests {
             let mut connection = 0;
             let mut events = None;
             let mut setup_count = 0usize;
+            let mut our_mic_port = 0u16;
             for (method, path) in [
                 ("POST", "/auth-setup"),
                 ("SETUP", "/setup"),
@@ -3515,12 +3603,18 @@ mod tests {
                     } else {
                         assert_eq!(stream["audioType"].as_string(), Some("speechRecognition"));
                         assert_eq!(stream["input"].as_boolean(), Some(true));
-                        let our_mic_port = port(&Value::Dictionary(stream.clone()), "dataPort")
+                        our_mic_port = port(&Value::Dictionary(stream.clone()), "dataPort")
                             .expect("client advertised mic dataPort");
-                        // Simulate MG3 sending one 16 kHz mono S16BE RTP packet from its mic!
+                        // Simulate MG3 sending one 16 kHz mono S16BE RTP packet from its mic
+                        // using a dynamic payload type (99) so speaker TX mirrors PT=99!
                         let car_mic_tx = UdpSocket::bind("127.0.0.1:0").unwrap();
-                        let mic_rtp =
-                            build_audio_rtp_packet(1, 320, 0x1122_3344, &[0x12, 0x34, 0xff, 0xfe]);
+                        let mic_rtp = build_audio_rtp_packet_with_pt(
+                            1,
+                            320,
+                            0x1122_3344,
+                            99,
+                            &[0x12, 0x34, 0xff, 0xfe],
+                        );
                         std::thread::spawn(move || {
                             std::thread::sleep(Duration::from_millis(25));
                             let _ = car_mic_tx.send_to(&mic_rtp, ("127.0.0.1", our_mic_port));
@@ -3569,6 +3663,26 @@ mod tests {
             let (key, iv) = stream_key(connection);
             Cipher::new(&key.into(), &iv.into()).apply_keystream(&mut encrypted);
             assert!(parse_avcc(&Bytes::from(encrypted)).unwrap().is_idr());
+
+            // Verify outgoing speaker RTP on the bidirectional `input=true` stream uses the SAME
+            // UDP source port (`our_mic_port`), 20 ms framing (`12 + 320*2 = 652` B), and mirrored PT=99.
+            let _ = audio_udp.set_read_timeout(Some(Duration::from_millis(100)));
+            let rtp_deadline = Instant::now() + Duration::from_secs(2);
+            let mut rtp_buf = [0u8; 2048];
+            let mut saw_matched_20ms_pt99 = false;
+            while Instant::now() < rtp_deadline {
+                if let Ok((n, src)) = audio_udp.recv_from(&mut rtp_buf) {
+                    if src.port() == our_mic_port && n == 12 + 320 * 2 && (rtp_buf[1] & 0x7f) == 99
+                    {
+                        saw_matched_20ms_pt99 = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                saw_matched_20ms_pt99,
+                "expected outgoing 20ms PT=99 RTP packet from shared dataPort={our_mic_port}"
+            );
             drop(events);
         });
 
@@ -4529,5 +4643,48 @@ mod tests {
         // Fallback if telephony missing
         let fallback_want = desired_mic_spec(Some(speech), None, false, true).unwrap();
         assert_eq!(fallback_want.audio_type, "speechRecognition");
+    }
+
+    #[test]
+    fn audio_frames_per_packet_uses_20ms_for_input_and_352_for_media() {
+        assert_eq!(audio_frames_per_packet(16_000, true), 320);
+        assert_eq!(audio_frames_per_packet(24_000, true), 480);
+        assert_eq!(audio_frames_per_packet(8_000, true), 160);
+        assert_eq!(audio_frames_per_packet(48_000, false), 352);
+        assert_eq!(audio_frames_per_packet(44_100, false), 352);
+    }
+
+    #[test]
+    fn build_audio_rtp_packet_with_pt_sets_dynamic_pt_and_marker() {
+        let first = build_audio_rtp_packet_with_pt(0, 0, 0x0102_0304, 99, &[0xaa, 0xbb]);
+        assert_eq!(first[0], 0x80);
+        assert_eq!(first[1], 0x80 | 99);
+        let next = build_audio_rtp_packet_with_pt(1, 320, 0x0102_0304, 99, &[0xcc, 0xdd]);
+        assert_eq!(next[1], 99);
+        assert_eq!(&next[12..], &[0xcc, 0xdd]);
+    }
+
+    #[test]
+    fn pcm_s16_endian_stats_distinguishes_big_vs_little_endian_ramps() {
+        assert_eq!(pcm_s16_endian_stats(&[]), (0, 0, 0, 0));
+        assert_eq!(pcm_s16_endian_stats(&[0x12]), (0, 0, 0, 0));
+
+        // Smooth big-endian linear ramp -> small be_diff, huge byte-swapped le_diff
+        let mut be_ramp = Vec::new();
+        let mut le_ramp = Vec::new();
+        for i in 0i16..64 {
+            let s = i * 200;
+            be_ramp.extend_from_slice(&s.to_be_bytes());
+            le_ramp.extend_from_slice(&s.to_le_bytes());
+        }
+        let (be_pk, _le_pk, be_diff, le_diff) = pcm_s16_endian_stats(&be_ramp);
+        assert_eq!(be_pk, 63 * 200);
+        assert_eq!(be_diff, 200);
+        assert!(le_diff > be_diff * 5);
+
+        let (_be_pk2, le_pk2, be_diff2, le_diff2) = pcm_s16_endian_stats(&le_ramp);
+        assert_eq!(le_pk2, 63 * 200);
+        assert_eq!(le_diff2, 200);
+        assert!(be_diff2 > le_diff2 * 5);
     }
 }

@@ -7,8 +7,8 @@
 //!   `WifiInfoResponse` (3) -> `WifiConnectStatus` (6) with live `wlan0` hostapd credentials.
 //! - Hands-Free Profile HF (`0000111e-0000-1000-8000-00805f9b34fb`): registers the Car Hands-Free
 //!   Unit profile so Android sees a car kit, connects HFP, and completes the Service Level
-//!   Connection (`AT+BRSF=32` -> `AT+CIND=?` -> `AT+CIND?` -> `AT+CMER=3,0,0,1` [-> `AT+CHLD=?`])
-//!   required before AA launches wireless Wi-Fi projection onto TCP `:5288`.
+//!   Connection (`AT+BRSF=48` -> `AT+CIND=?` -> `AT+CIND?` -> `AT+CMER=3,0,0,1` [-> `AT+CHLD=?`] ->
+//!   `AT+VGS=15` + `AT+VGM=15`) required before AA launches wireless Wi-Fi projection onto TCP `:5288`.
 
 use crate::runner::{AaStatus, DEFAULT_WIRELESS_AA_PORT};
 use anyhow::{anyhow, Result};
@@ -73,6 +73,25 @@ pub fn format_bdaddr_le(addr: &[u8; 6]) -> String {
 /// Number of 8 kHz mono samples per timed SCO TX packet when clocking independently of RX.
 pub fn sco_fallback_tx_samples(mtu: usize) -> usize {
     (mtu / 2).clamp(24, 120)
+}
+
+/// Peak absolute sample amplitude in an even-length `s16le` PCM buffer (`0..=32768`).
+pub fn pcm_s16le_peak(bytes: &[u8]) -> u16 {
+    bytes
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+        .max()
+        .unwrap_or(0)
+}
+
+fn sco_hex_preview(bytes: &[u8], max_len: usize) -> String {
+    use std::fmt::Write as _;
+    let take = bytes.len().min(max_len);
+    let mut out = String::with_capacity(take * 2);
+    for b in &bytes[..take] {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 pub const AA_SDP_RECORD: &str = concat!(
@@ -468,7 +487,7 @@ impl Default for HfpHfClient {
 
 impl HfpHfClient {
     pub fn initial_command(&self) -> &'static [u8] {
-        b"AT+BRSF=32\r"
+        b"AT+BRSF=48\r"
     }
 
     pub fn is_ready(&self) -> bool {
@@ -501,6 +520,7 @@ impl HfpHfClient {
                 if let Ok(mask) = rest.trim().parse::<u32>() {
                     self.ag_features = mask;
                     self.three_way = (mask & 1) != 0;
+                    tracing::info!(ag_features = mask, "bt: HFP AG +BRSF features");
                 }
             } else if let Some(rest) = line
                 .strip_prefix("+BCS:")
@@ -508,11 +528,17 @@ impl HfpHfClient {
             {
                 let id = rest.trim();
                 if !id.is_empty() {
-                    tracing::debug!(codec_id = id, "bt: HFP codec negotiation AT+BCS");
+                    tracing::info!(codec_id = id, "bt: HFP codec negotiation AT+BCS");
                     out.extend_from_slice(format!("AT+BCS={id}\r").as_bytes());
                 }
             } else if upper == "RING" {
                 tracing::info!("bt: HFP incoming call ring");
+            } else if upper.starts_with("+VGS:")
+                || upper.starts_with("+VGM:")
+                || upper.starts_with("+BSIR:")
+                || upper.starts_with("+CIEV:")
+            {
+                tracing::info!(line = %line, "bt: HFP AG event");
             } else if upper.starts_with("AT+") {
                 out.extend_from_slice(b"\r\nOK\r\n");
             } else if upper == "OK" {
@@ -536,19 +562,23 @@ impl HfpHfClient {
                         } else {
                             self.stage = HfpSlcStage::Ready;
                             established = true;
+                            out.extend_from_slice(b"AT+VGS=15\rAT+VGM=15\r");
                         }
                     }
                     HfpSlcStage::WaitChldOk => {
                         self.stage = HfpSlcStage::Ready;
                         established = true;
+                        out.extend_from_slice(b"AT+VGS=15\rAT+VGM=15\r");
                     }
                     HfpSlcStage::Ready => {}
                 }
-            } else if self.stage == HfpSlcStage::WaitChldOk
-                && (upper == "ERROR" || upper.starts_with("+CME ERROR"))
-            {
-                self.stage = HfpSlcStage::Ready;
-                established = true;
+            } else if upper == "ERROR" || upper.starts_with("+CME ERROR") {
+                tracing::info!(stage = ?self.stage, line = %line, "bt: HFP AG error");
+                if self.stage == HfpSlcStage::WaitChldOk {
+                    self.stage = HfpSlcStage::Ready;
+                    established = true;
+                    out.extend_from_slice(b"AT+VGS=15\rAT+VGM=15\r");
+                }
             }
         }
 
@@ -1453,13 +1483,19 @@ mod linux {
             let listen_voice = BtVoice {
                 setting: BT_VOICE_CVSD_16BIT,
             };
-            unsafe {
-                let _ = libc::setsockopt(
+            let listen_voice_rc = unsafe {
+                libc::setsockopt(
                     listen_fd,
                     SOL_BLUETOOTH,
                     BT_VOICE,
                     (&listen_voice as *const BtVoice).cast::<libc::c_void>(),
                     std::mem::size_of::<BtVoice>() as libc::socklen_t,
+                )
+            };
+            if listen_voice_rc < 0 {
+                tracing::warn!(
+                    err = %std::io::Error::last_os_error(),
+                    "bt: setsockopt listen BT_VOICE CVSD failed"
                 );
             }
 
@@ -1526,13 +1562,37 @@ mod linux {
                 let voice = BtVoice {
                     setting: BT_VOICE_CVSD_16BIT,
                 };
-                unsafe {
-                    let _ = libc::setsockopt(
+                let conn_voice_rc = unsafe {
+                    libc::setsockopt(
                         conn_fd,
                         SOL_BLUETOOTH,
                         BT_VOICE,
                         (&voice as *const BtVoice).cast::<libc::c_void>(),
                         std::mem::size_of::<BtVoice>() as libc::socklen_t,
+                    )
+                };
+                if conn_voice_rc < 0 {
+                    tracing::warn!(
+                        err = %std::io::Error::last_os_error(),
+                        "bt: setsockopt conn BT_VOICE CVSD failed"
+                    );
+                }
+
+                let mut actual_voice = BtVoice { setting: 0xffff };
+                let mut voice_len = std::mem::size_of::<BtVoice>() as libc::socklen_t;
+                if unsafe {
+                    libc::getsockopt(
+                        conn_fd,
+                        SOL_BLUETOOTH,
+                        BT_VOICE,
+                        (&mut actual_voice as *mut BtVoice).cast::<libc::c_void>(),
+                        &mut voice_len,
+                    )
+                } < 0
+                {
+                    tracing::warn!(
+                        err = %std::io::Error::last_os_error(),
+                        "bt: getsockopt conn BT_VOICE failed"
                     );
                 }
 
@@ -1557,21 +1617,29 @@ mod linux {
                     peer = %peer_mac,
                     raw_mtu = opts.mtu,
                     mtu,
+                    voice_setting = %format_args!("0x{:04x}", actual_voice.setting),
                     "bt: HFP SCO audio link connected — bridging car mic & speakers"
                 );
 
                 let mut rx_buf = vec![0u8; mtu];
                 let mut rx_pkts = 0u64;
                 let mut rx_bytes = 0u64;
+                let mut rx_nonzero_pkts = 0u64;
+                let mut rx_peak = 0u16;
                 let mut tx_pkts = 0u64;
                 let mut tx_bytes = 0u64;
+                let mut tx_nonzero_pkts = 0u64;
+                let mut tx_peak = 0u16;
                 let mut last_tx_at = Instant::now();
                 let send_sco_tx = |samples: usize,
                                    tx_pkts: &mut u64,
                                    tx_bytes: &mut u64,
+                                   tx_nonzero_pkts: &mut u64,
+                                   tx_peak: &mut u16,
                                    last_tx_at: &mut Instant|
                  -> bool {
                     let tx_pcm = audio_ring.pull_mic_8k_mono_s16le(samples);
+                    let pk = pcm_s16le_peak(&tx_pcm);
                     let sent = unsafe {
                         libc::send(
                             conn_fd,
@@ -1584,6 +1652,10 @@ mod linux {
                         std::cmp::Ordering::Greater => {
                             *tx_pkts += 1;
                             *tx_bytes += sent as u64;
+                            if pk > 0 {
+                                *tx_nonzero_pkts += 1;
+                                *tx_peak = (*tx_peak).max(pk);
+                            }
                             *last_tx_at = Instant::now();
                             true
                         }
@@ -1646,10 +1718,17 @@ mod linux {
                             if rx_len > 0 {
                                 rx_pkts += 1;
                                 rx_bytes += rx_len as u64;
+                                let pk = pcm_s16le_peak(&rx_buf[..rx_len]);
+                                if pk > 0 {
+                                    rx_nonzero_pkts += 1;
+                                    rx_peak = rx_peak.max(pk);
+                                }
                                 if rx_pkts == 1 {
                                     tracing::info!(
                                         peer = %peer_mac,
                                         bytes = rx_len,
+                                        peak = pk,
+                                        hex = %sco_hex_preview(&rx_buf[..rx_len], 12),
                                         "bt: HFP SCO first RX packet"
                                     );
                                 }
@@ -1660,6 +1739,8 @@ mod linux {
                                 tx_samples,
                                 &mut tx_pkts,
                                 &mut tx_bytes,
+                                &mut tx_nonzero_pkts,
+                                &mut tx_peak,
                                 &mut last_tx_at,
                             ) {
                                 break;
@@ -1673,6 +1754,8 @@ mod linux {
                             sco_fallback_tx_samples(mtu),
                             &mut tx_pkts,
                             &mut tx_bytes,
+                            &mut tx_nonzero_pkts,
+                            &mut tx_peak,
                             &mut last_tx_at,
                         )
                     {
@@ -1683,8 +1766,13 @@ mod linux {
                     peer = %peer_mac,
                     rx_pkts,
                     rx_bytes,
+                    rx_nonzero_pkts,
+                    rx_peak,
                     tx_pkts,
                     tx_bytes,
+                    tx_nonzero_pkts,
+                    tx_peak,
+                    voice_setting = %format_args!("0x{:04x}", actual_voice.setting),
                     "bt: HFP SCO audio link closed"
                 );
             }
@@ -2982,7 +3070,7 @@ mod tests {
     fn hfp_hf_client_completes_slc_with_and_without_three_way_and_codec() {
         // Case 1: AG advertises 3-way calling (bit 0 = 1 in +BRSF: 1023) -> runs AT+CHLD=?
         let mut hfp = HfpHfClient::default();
-        assert_eq!(hfp.initial_command(), b"AT+BRSF=32\r");
+        assert_eq!(hfp.initial_command(), b"AT+BRSF=48\r");
         assert!(!hfp.is_ready());
 
         let (reply, done) = hfp.feed(b"\r\n+BRSF: 1023\r\n\r\nOK\r\n");
@@ -3006,7 +3094,7 @@ mod tests {
         let (reply, done) = hfp.feed(b"\r\n+CHLD: (0,1,2)\r\n\r\nOK\r\n");
         assert!(done);
         assert!(hfp.is_ready());
-        assert!(reply.is_empty());
+        assert_eq!(reply, b"AT+VGS=15\rAT+VGM=15\r");
 
         // Post-SLC codec negotiation (+BCS) & defensive AT+ handling
         let (reply, done) = hfp.feed(b"\r\n+BCS: 2\r\n");
@@ -3025,7 +3113,7 @@ mod tests {
         let (r3, d3) = hfp2.feed(b"OK\r\n");
         assert!(!d3 && r3 == b"AT+CMER=3,0,0,1\r");
         let (r4, d4) = hfp2.feed(b"OK\r\n");
-        assert!(d4 && hfp2.is_ready() && r4.is_empty());
+        assert!(d4 && hfp2.is_ready() && r4 == b"AT+VGS=15\rAT+VGM=15\r");
     }
 
     #[test]
@@ -3838,5 +3926,16 @@ bluetoothd: bnep0 final 7
         assert_eq!(super::sco_fallback_tx_samples(120), 60);
         assert_eq!(super::sco_fallback_tx_samples(240), 120);
         assert_eq!(super::sco_fallback_tx_samples(480), 120);
+    }
+
+    #[test]
+    fn pcm_s16le_peak_handles_silence_positive_and_i16_min() {
+        assert_eq!(super::pcm_s16le_peak(&[]), 0);
+        assert_eq!(super::pcm_s16le_peak(&[0, 0, 0, 0]), 0);
+        assert_eq!(super::pcm_s16le_peak(&[0x34, 0x12, 0x00, 0x80]), 32768);
+        assert_eq!(
+            super::pcm_s16le_peak(&[0x00, 0x01, 0xff, 0x7f, 0x55]),
+            32767
+        );
     }
 }
