@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aa-sink"
-version = "0.8.11"
+version = "0.8.12"
 dependencies = [
  "anyhow",
  "bridge-core",
@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-core"
-version = "0.8.11"
+version = "0.8.12"
 dependencies = [
  "bytes",
  "carplay-target",
@@ -372,7 +372,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "carplay-target"
-version = "0.8.11"
+version = "0.8.12"
 dependencies = [
  "aes",
  "anyhow",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "cp2aa-daemon"
-version = "0.8.11"
+version = "0.8.12"
 dependencies = [
  "aa-sink",
  "ab_glyph",

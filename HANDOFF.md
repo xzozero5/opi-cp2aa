@@ -7,6 +7,30 @@
 > - [`handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md`](./handoff/02-EXPERIMENTS-AND-TIMING-MATRIX.md) — Complete 53-boot matrix (`v0.3.2`–`v0.5.2`) & 8 hypotheses definitively refuted by hardware logs
 > - [`handoff/03-NEXT-ROOT-CAUSE-LEADS.md`](./handoff/03-NEXT-ROOT-CAUSE-LEADS.md) — Ranked next leads (ungated iAP2 `0x4E0E` `usbTransportIdentifier` matching `05ac:12a8` USB serial; isolated 5V power + `usbmon` on `bus 1`)
 
+## Active continuation: OPi-CP2AA v0.8.12 — Call/Discord HFP & SCO Fix, YouTube Scrub A/V Sync, and Wireless AA/BT Coex Hardening (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-12-06)
+
+### User issues investigated (`v0.8.11` & `v0.8.10` real-car logs)
+1. **Phone calls & Discord still unusable (no RX/TX voice through car speakers/mic)**:
+   - Linux `6.12` BlueZ SCO socket rejected `setsockopt(listen_fd, SOL_BLUETOOTH, BT_VOICE)` before `bind()` (`os error 77 / EBADFD`) and on already-connected `conn_fd` (`os error 22 / EINVAL`). Moved `BT_VOICE` `setsockopt` after `bind()` / before `listen()`, removed invalid post-accept `setsockopt`.
+   - `HfpHfClient` concatenated `AT+VGS=15\rAT+VGM=15\r` in one write without waiting for `OK` and never sent `AT+NREC=0\r`; switched to sequential SLC stages (`AT+VGS=15\r` -> `OK` -> `AT+VGM=15\r` -> `OK` -> `AT+NREC=0\r`) plus AT event logging.
+   - Real-car `v0.8.11` UWE5622 SCO capture showed non-zero SCO RX (`377/778` packets, peak `32767`) with suspected byte-order (`S16BE` vs `S16LE`) mismatch; added `ScoEndianDetector` with RX/TX byte-swapping in `crates/aa-sink/src/bt_wireless.rs`, added `call_active` media suppression in `crates/carplay-target/src/audio.rs` (`AudioRing::pop_mixed_48k_pair` / `pull_pcm_s16be`), and added telephony X-ray telemetry in `crates/carplay-target/src/airplay/client.rs` (`/info audioLatencies`, full `audio_entry` when `mic_mode.is_some()`, MIC RTP `hdr_hex`/`ts_delta`, and `tx_be_peak`).
+2. **YouTube A/V desync after timeline scrubbing**:
+   - Fast input `-ss` before `-i` with `-c:v copy` snapped FLV video to a prior keyframe while raw `s16le` PCM started at exact `seek_ms`, and dual-input DASH lacked `-copyts`; added `-noaccurate_seek` before `-ss`, `-copyts` for dual-input zero-copy seek, `-avoid_negative_ts make_zero` for non-copyts VOD, `-af aresample=async=1[:first_pts=0]`, `read_flv_stream(..., use_copyts)`, and continuous `audio_consumed_bytes` / `audio_origin_ms` tracking + `AudioRing::clear()` on rebuffer in `crates/cp2aa-daemon/src/youtube.rs`.
+3. **Occasional Wireless AA disconnects during calls / BT coex**:
+   - Real-car `v0.8.10` logs hit `Connection timed out (os error 110)` during UWE5622 Wi-Fi + BT SCO traffic spikes and post-call BT ACL reconnects re-sending AA RFCOMM `WifiStartRequest`; relaxed `WIRELESS_AA_STALE_RX_TIMEOUT` (`20s -> 25s`), write timeout (`3s -> 8s`), keepalive (`keepidle=8, keepintvl=3, keepcnt=4`), and `TCP_USER_TIMEOUT` (`15_000 ms`) in `crates/aa-sink/src/runner.rs`, added `last_aa_rx_ms` + `BT_RFCOMM_HEALTHY_TCP_GUARD_MS` (`8_000 ms`) so AA RFCOMM parks passively while TCP AA is healthy, and bounded `!aa_active` BT reconnect retry deadline to `<= 1s` in `crates/aa-sink/src/bt_wireless.rs`.
+
+### Verification & Release Artifacts (`v0.8.12`)
+- `cargo fmt --all -- --check`: passed (`0` diffs) in `opi-cp2aa-cross:v087-gcc`.
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed (`0` warnings).
+- `cargo test --workspace`: **258 passed; 0 failed** (`aa_sink` 50, `bridge_core` 13, `carplay_target` 129, `cp2aa_daemon` lib 64 + bin 2).
+- `qemu-aarch64-static -L "$MNT_R" "$MNT_R/usr/local/bin/cp2aa-daemon" --version`: `cp2aa-daemon 0.8.12` (highest symbol `GLIBC_2.35`).
+- `scripts/verify-rom.sh dist/OPi-CP2AA-v0.8.12-orangepizero2.img . 0.8.12`: **PASS: image partitions, binaries, test profile, persistent-log startup, Wi-Fi/UAC1 modules and boot files**.
+- Artifacts (rootfs/kernel/firmware unchanged from `v0.8.11`, so Web UI OTA of `cp2aa-daemon-v0.8.12` suffices):
+  - `dist/cp2aa-daemon-v0.8.12` (`7,810,144` bytes, SHA-256 `be6242f6ebfd36b57f9f1b3713d3853597b77550ee3b98156ca2dd6faad7abf9`)
+  - `dist/cp2aa-ctl-v0.8.12` (`723,408` bytes, SHA-256 `4d93e29402aee26f88db460880ae94fd9de924c8dc70464cf587ea4b3bd0d8b9`)
+  - `dist/OPi-CP2AA-v0.8.12-orangepizero2.img` (`3,221,225,472` bytes, SHA-256 `9a890b7b29db03af97bbace5841f2df9cddf32f5a84570336a98ed064508e0f8`)
+  - `dist/OPi-CP2AA-v0.8.12-orangepizero2.img.xz` (`565,756,156` bytes, SHA-256 `31a5a41d3b2b808957622f159072404dfe5e14e09a54a1e3f8409b7e47e63250`, `xz -t` & `sha256sum -c` OK)
+
 ## Active continuation: OPi-CP2AA v0.8.11 — Bidirectional Same-Port CarPlay `telephony` `20 ms` RTP, HFP `AT+BRSF=48` / `AT+VGS=15` / `AT+VGM=15` Gain & Call PCM Telemetry (`main`, `AUTO_STEP_SCHEMA = 56`) (2026-12-01)
 
 - **Branches:** `main` (`v0.8.11`; prior `v0.8.10` `d8b884f`, `v0.8.9` `775892f`, `v0.8.8`, `v0.8.7` `2d2f249`, `v0.8.6` `13ddd37`, `v0.8.5` `b6ea0ab`), `release/v0.7` (`60a2677`, `v0.7.0`), `release/v0.6` (`bae1630`, `v0.6.1`).

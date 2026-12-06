@@ -313,6 +313,8 @@ impl AudioRing {
         g.mic_16k.clear();
         g.last_voice_sample = 0;
         g.last_sco_rx_sample = 0;
+        g.has_curr = false;
+        g.resample_pos_q16 = 0;
         g.mic_has_prev = false;
     }
 
@@ -328,12 +330,11 @@ impl AudioRing {
         g.mic_has_prev = false;
     }
 
-    fn pop_mixed_48k_pair(g: &mut Inner) -> ([i16; 2], bool) {
+    fn pop_mixed_48k_pair(g: &mut Inner, suppress_media: bool) -> ([i16; 2], bool) {
         let m = if g.media_48k.len() >= 2 {
-            Some([
-                g.media_48k.pop_front().unwrap_or(0),
-                g.media_48k.pop_front().unwrap_or(0),
-            ])
+            let l = g.media_48k.pop_front().unwrap_or(0);
+            let r = g.media_48k.pop_front().unwrap_or(0);
+            (!suppress_media).then_some([l, r])
         } else {
             None
         };
@@ -374,6 +375,7 @@ impl AudioRing {
         out.clear();
         out.reserve(frames * ch * 2);
         let rate = out_rate.max(8_000);
+        let suppress_media = self.call_active.load(Ordering::Relaxed);
         let mut g = self.inner.lock().unwrap();
         g.rtp_packets_out += 1;
         let mut had_any = false;
@@ -390,15 +392,15 @@ impl AudioRing {
 
         if rate == 48_000 {
             for _ in 0..frames {
-                let ([l, r], active) = Self::pop_mixed_48k_pair(&mut g);
+                let ([l, r], active) = Self::pop_mixed_48k_pair(&mut g, suppress_media);
                 had_any |= active;
                 write_frame(out, l, r);
             }
         } else {
             let step_q16 = ((48_000u64 << 16) / u64::from(rate)).max(1);
             if !g.has_curr {
-                let (p0, a0) = Self::pop_mixed_48k_pair(&mut g);
-                let (p1, a1) = Self::pop_mixed_48k_pair(&mut g);
+                let (p0, a0) = Self::pop_mixed_48k_pair(&mut g, suppress_media);
+                let (p1, a1) = Self::pop_mixed_48k_pair(&mut g, suppress_media);
                 g.prev_pair = p0;
                 g.curr_pair = p1;
                 g.has_curr = true;
@@ -417,7 +419,7 @@ impl AudioRing {
                 while g.resample_pos_q16 >= 65536 {
                     g.resample_pos_q16 -= 65536;
                     g.prev_pair = g.curr_pair;
-                    let (next, active) = Self::pop_mixed_48k_pair(&mut g);
+                    let (next, active) = Self::pop_mixed_48k_pair(&mut g, suppress_media);
                     g.curr_pair = next;
                     had_any |= active;
                 }
@@ -622,11 +624,43 @@ mod tests {
 
         ring.clear_call_buffers();
         assert!(ring.is_call_active());
+        assert_eq!(ring.stats().media_frames_buffered, 4);
+        assert_eq!(ring.stats().voice_frames_buffered, 0);
+        let sco_tx = ring.pull_mic_8k_mono_s16le(2);
+        assert_eq!(sco_tx, vec![0, 0, 0, 0]);
 
+        ring.set_call_active(false);
         let mut out = Vec::new();
         assert!(ring.pull_s16be(4, 48_000, &mut out));
         assert_eq!(i16::from_be_bytes([out[0], out[1]]), 500);
-        let sco_tx = ring.pull_mic_8k_mono_s16le(2);
-        assert_eq!(sco_tx, vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn call_active_suppresses_media_during_telephony_output() {
+        let ring = AudioRing::new();
+        let mut media = Vec::new();
+        for _ in 0..12 {
+            media.extend_from_slice(&2000i16.to_le_bytes());
+            media.extend_from_slice(&2000i16.to_le_bytes());
+        }
+        ring.push_media_48k_stereo_s16le(&media);
+        ring.push_voice_8k_mono_s16le(&600i16.to_le_bytes());
+
+        // Without call_active, media and voice mix together (2000/2 + 600 = 1600).
+        let mut out = Vec::new();
+        assert!(ring.pull_pcm_s16be(6, 48_000, 1, &mut out));
+        assert_eq!(i16::from_be_bytes([out[10], out[11]]), 1600);
+
+        // With call_active, media is suppressed & drained while voice plays cleanly.
+        ring.clear();
+        ring.set_call_active(true);
+        ring.push_media_48k_stereo_s16le(&media);
+        ring.push_voice_8k_mono_s16le(&600i16.to_le_bytes());
+        assert!(ring.pull_pcm_s16be(6, 48_000, 1, &mut out));
+        // 6th sample of 6x linear upsample from prev=0 -> cur=600 is exact 600.
+        assert_eq!(i16::from_be_bytes([out[10], out[11]]), 600);
+        assert_eq!(ring.stats().media_frames_buffered, 6);
+        assert!(!ring.pull_pcm_s16be(6, 48_000, 1, &mut out));
+        assert_eq!(ring.stats().media_frames_buffered, 0);
     }
 }

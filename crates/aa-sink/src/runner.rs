@@ -16,12 +16,12 @@ use serde::Serialize;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_WIRELESS_AA_PORT: u16 = 5288;
-const WIRELESS_AA_STALE_RX_TIMEOUT: Duration = Duration::from_secs(20);
+const WIRELESS_AA_STALE_RX_TIMEOUT: Duration = Duration::from_secs(25);
 const WIRELESS_AA_RECONNECT_GRACE: Duration = Duration::from_millis(1_500);
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -303,6 +303,7 @@ pub fn spawn_aa_bridge(
     }));
     let streaming = Arc::new(AtomicBool::new(false));
     let session_connected = Arc::new(AtomicBool::new(false));
+    let last_aa_rx_ms = Arc::new(AtomicU64::new(0));
     let exited_to_native = Arc::new(AtomicBool::new(false));
     let youtube_audio_active = Arc::new(AtomicBool::new(false));
     let night_mode = Arc::new(AtomicBool::new(false));
@@ -321,6 +322,7 @@ pub fn spawn_aa_bridge(
         status.clone(),
         streaming.clone(),
         session_connected.clone(),
+        last_aa_rx_ms.clone(),
         pan_retry_requested.clone(),
         aa_reconnect_requested.clone(),
         audio_ring.clone(),
@@ -378,6 +380,7 @@ pub fn spawn_aa_bridge(
         let status = status.clone();
         let streaming = streaming.clone();
         let session_connected = session_connected.clone();
+        let last_aa_rx_ms = last_aa_rx_ms.clone();
         let exited_to_native = exited_to_native.clone();
         let youtube_audio_active = youtube_audio_active.clone();
         let night_mode = night_mode.clone();
@@ -457,6 +460,7 @@ pub fn spawn_aa_bridge(
                                     &status,
                                     &streaming,
                                     &session_connected,
+                                    &last_aa_rx_ms,
                                     &exited_to_native,
                                     &youtube_audio_active,
                                     &night_mode,
@@ -492,6 +496,7 @@ pub fn spawn_aa_bridge(
                             &status,
                             &streaming,
                             &session_connected,
+                            &last_aa_rx_ms,
                             &exited_to_native,
                             &youtube_audio_active,
                             &night_mode,
@@ -606,6 +611,7 @@ fn run_usb_session(
             }
         });
 
+    let no_rx_ts = AtomicU64::new(0);
     let _ = drive_session(
         desc,
         identity,
@@ -615,6 +621,7 @@ fn run_usb_session(
         status,
         streaming,
         session_connected,
+        &no_rx_ts,
         exited_to_native,
         youtube_audio_active,
         night_mode,
@@ -642,6 +649,7 @@ fn run_tcp_session(
     status: &Arc<Mutex<AaStatus>>,
     streaming: &Arc<AtomicBool>,
     session_connected: &Arc<AtomicBool>,
+    last_aa_rx_ms: &Arc<AtomicU64>,
     exited_to_native: &Arc<AtomicBool>,
     youtube_audio_active: &Arc<AtomicBool>,
     night_mode: &Arc<AtomicBool>,
@@ -657,7 +665,7 @@ fn run_tcp_session(
     let Ok(mut reader_sock) = stream.try_clone() else {
         return;
     };
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
     let (tx, rx) = mpsc::sync_channel::<ConnMsg>(256);
     let (input_tx, input_rx) = mpsc::channel::<StampedInput>();
     let preempted = Arc::new(AtomicBool::new(false));
@@ -703,6 +711,7 @@ fn run_tcp_session(
         status,
         streaming,
         session_connected,
+        last_aa_rx_ms,
         exited_to_native,
         youtube_audio_active,
         night_mode,
@@ -777,6 +786,7 @@ fn drive_session(
     status: &Arc<Mutex<AaStatus>>,
     streaming: &Arc<AtomicBool>,
     session_connected: &Arc<AtomicBool>,
+    last_aa_rx_ms: &AtomicU64,
     exited_to_native: &Arc<AtomicBool>,
     youtube_audio_active: &Arc<AtomicBool>,
     night_mode: &Arc<AtomicBool>,
@@ -813,6 +823,9 @@ fn drive_session(
     let mut was_native_paused = false;
     let mut last_rx_at = Instant::now();
     let is_tcp_transport = transport_label.starts_with("tcp:");
+    if is_tcp_transport {
+        last_aa_rx_ms.store(0, Ordering::Release);
+    }
     session_connected.store(false, Ordering::Relaxed);
     exited_to_native.store(false, Ordering::Relaxed);
     {
@@ -1014,6 +1027,9 @@ fn drive_session(
                 let mut should_break = false;
                 while let Some(bytes) = pending.take() {
                     last_rx_at = Instant::now();
+                    if is_tcp_transport {
+                        last_aa_rx_ms.store(monotonic_ms().max(1), Ordering::Release);
+                    }
                     match session.on_bytes(&bytes).and_then(&mut apply_events) {
                         Ok(true) => {}
                         Ok(false) => {
@@ -1135,6 +1151,9 @@ fn drive_session(
     was_native_paused |= exited_to_native.load(Ordering::Relaxed);
     streaming.store(false, Ordering::Relaxed);
     session_connected.store(false, Ordering::Relaxed);
+    if is_tcp_transport {
+        last_aa_rx_ms.store(0, Ordering::Release);
+    }
     exited_to_native.store(false, Ordering::Relaxed);
     *active_tx.lock().unwrap() = None;
     let mut st = status.lock().unwrap();
@@ -1259,11 +1278,11 @@ fn tune_wireless_aa_tcp_socket(stream: &TcpStream) {
         let fd = stream.as_raw_fd();
         let rcvbuf: libc::c_int = 262_144;
         let keepalive: libc::c_int = 1;
-        let keepidle: libc::c_int = 5;
-        let keepintvl: libc::c_int = 2;
-        let keepcnt: libc::c_int = 3;
+        let keepidle: libc::c_int = 8;
+        let keepintvl: libc::c_int = 3;
+        let keepcnt: libc::c_int = 4;
         const TCP_USER_TIMEOUT: libc::c_int = 18;
-        let user_timeout: libc::c_int = 8_000;
+        let user_timeout: libc::c_int = 15_000;
         unsafe {
             let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
             let _ = libc::setsockopt(
@@ -1324,6 +1343,10 @@ fn now_us() -> u64 {
 fn monotonic_ns() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     1_000_000_000u64.saturating_add(EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64)
+}
+
+pub(crate) fn monotonic_ms() -> u64 {
+    monotonic_ns() / 1_000_000
 }
 
 #[cfg(test)]
@@ -1702,9 +1725,9 @@ mod tests {
             val
         };
         assert_eq!(get_opt(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 1);
-        assert_eq!(get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE), 5);
-        assert_eq!(get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL), 2);
-        assert_eq!(get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPCNT), 3);
+        assert_eq!(get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE), 8);
+        assert_eq!(get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL), 3);
+        assert_eq!(get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPCNT), 4);
         assert!(get_opt(libc::SOL_SOCKET, libc::SO_RCVBUF) > 0);
     }
 

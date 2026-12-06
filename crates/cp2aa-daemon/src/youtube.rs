@@ -1915,7 +1915,12 @@ fn run_playback_worker_with_net(
         }
     };
 
-    let pacer = Arc::new(AvPacer::default());
+    let dual_copyts = uses_copyts_dual_seek(&extracted.stream, start_ms);
+    let pacer = Arc::new(AvPacer::with_audio_origin(if dual_copyts {
+        start_ms
+    } else {
+        0
+    }));
     {
         let mut slot = core.active_pacer.lock().unwrap();
         if !is_gen_current(&core, my_gen) {
@@ -1976,6 +1981,8 @@ fn run_playback_worker_with_net(
     #[cfg(not(unix))]
     let audio_join: Option<std::thread::JoinHandle<()>> = None;
 
+    core.audio_ring.clear();
+
     let pacer_join = {
         let pacer_core = core.clone();
         let pacer_copy = pacer.clone();
@@ -1993,7 +2000,7 @@ fn run_playback_worker_with_net(
         })
     });
 
-    let stream_res = read_flv_stream(&core, &pacer, my_gen, stdout, start_ms);
+    let stream_res = read_flv_stream(&core, &pacer, my_gen, stdout, start_ms, dual_copyts);
     if let Err(ref e) = stream_res {
         pacer.cancel();
         if is_gen_current(&core, my_gen) {
@@ -2121,6 +2128,7 @@ fn read_flv_stream<R: Read>(
     my_gen: u64,
     reader: R,
     seek_start_ms: u64,
+    use_copyts: bool,
 ) -> Result<()> {
     let mut br = BufReader::with_capacity(64 * 1024, reader);
     read_flv_header(&mut br)?;
@@ -2148,7 +2156,11 @@ fn read_flv_stream<R: Read>(
         );
         if let Some(frame) = normalizer.on_video_tag(&payload, pts_90khz)? {
             core.last_pts_90khz.store(pts_90khz, Ordering::Release);
-            let pos_ms = seek_start_ms.saturating_add(pts_ms);
+            let pos_ms = if use_copyts {
+                pts_ms
+            } else {
+                seek_start_ms.saturating_add(pts_ms)
+            };
             if !pacer.push_video(PacedVideoFrame {
                 pts_ms,
                 pos_ms,
@@ -2209,12 +2221,19 @@ struct AvPacer {
     preroll_ms: u64,
     rebuffer_ms: u64,
     audio_lead_ms: u64,
+    audio_origin_ms: u64,
     audio_connect_grace: Duration,
     underrun_rebuffer: Duration,
 }
 
 impl Default for AvPacer {
     fn default() -> Self {
+        Self::with_audio_origin(0)
+    }
+}
+
+impl AvPacer {
+    fn with_audio_origin(audio_origin_ms: u64) -> Self {
         Self::with_config(
             PREROLL_MS,
             REBUFFER_MS,
@@ -2224,10 +2243,14 @@ impl Default for AvPacer {
             Duration::from_millis(AUDIO_CONNECT_GRACE_MS),
             Duration::from_millis(UNDERRUN_REBUFFER_MS),
         )
+        .with_origin(audio_origin_ms)
     }
-}
 
-impl AvPacer {
+    fn with_origin(mut self, audio_origin_ms: u64) -> Self {
+        self.audio_origin_ms = audio_origin_ms;
+        self
+    }
+
     fn with_config(
         preroll_ms: u64,
         rebuffer_ms: u64,
@@ -2252,6 +2275,7 @@ impl AvPacer {
             preroll_ms,
             rebuffer_ms,
             audio_lead_ms,
+            audio_origin_ms: 0,
             audio_connect_grace,
             underrun_rebuffer,
         }
@@ -2363,6 +2387,10 @@ impl AvPacer {
         wait_started.elapsed() >= self.audio_connect_grace
     }
 
+    fn audio_pts_ms(audio_origin_ms: u64, consumed_bytes: u64) -> u64 {
+        audio_origin_ms.saturating_add(consumed_bytes / (AUDIO_BYTES_PER_MS as u64))
+    }
+
     fn run_drain<FV, FA, FR>(&self, mut on_video: FV, mut on_audio: FA, mut on_rebuffer: FR)
     where
         FV: FnMut(PacedVideoFrame),
@@ -2378,7 +2406,6 @@ impl AvPacer {
             Playing {
                 wall_origin: Instant,
                 media_origin_ms: u64,
-                audio_fed_ms: u64,
                 underrun_since: Option<Instant>,
             },
         }
@@ -2387,6 +2414,7 @@ impl AvPacer {
             target_ms: self.preroll_ms,
             since: Instant::now(),
         };
+        let mut audio_consumed_bytes: u64 = 0;
 
         loop {
             let mut due_video = Vec::new();
@@ -2413,23 +2441,43 @@ impl AvPacer {
                             while g.audio_bytes.len() >= AUDIO_TICK_BYTES {
                                 let chunk: Vec<u8> =
                                     g.audio_bytes.drain(..AUDIO_TICK_BYTES).collect();
+                                audio_consumed_bytes =
+                                    audio_consumed_bytes.saturating_add(chunk.len() as u64);
                                 due_audio.push(chunk);
                             }
                             if g.audio_eof && g.audio_bytes.len() >= 4 {
                                 let rem = g.audio_bytes.len() & !3;
                                 let chunk: Vec<u8> = g.audio_bytes.drain(..rem).collect();
+                                audio_consumed_bytes =
+                                    audio_consumed_bytes.saturating_add(chunk.len() as u64);
                                 due_audio.push(chunk);
                             }
                             finished =
                                 !g.audio_connected || g.audio_eof || g.audio_bytes.is_empty();
                             sleep_for = Duration::from_millis(10);
                         } else {
-                            let media_origin_ms =
-                                g.video_frames.front().map(|f| f.pts_ms).unwrap_or(0);
+                            let media_origin_ms = g
+                                .video_frames
+                                .front()
+                                .map(|f| f.pts_ms)
+                                .unwrap_or(self.audio_origin_ms);
+                            let cur_audio_ms =
+                                Self::audio_pts_ms(self.audio_origin_ms, audio_consumed_bytes);
+                            if cur_audio_ms.saturating_add(40) < media_origin_ms {
+                                let gap_ms = media_origin_ms - cur_audio_ms;
+                                let drop_bytes = ((gap_ms as usize)
+                                    .saturating_mul(AUDIO_BYTES_PER_MS)
+                                    .min(g.audio_bytes.len()))
+                                    & !3;
+                                if drop_bytes > 0 {
+                                    g.audio_bytes.drain(..drop_bytes);
+                                    audio_consumed_bytes =
+                                        audio_consumed_bytes.saturating_add(drop_bytes as u64);
+                                }
+                            }
                             phase = Phase::Playing {
                                 wall_origin: Instant::now(),
                                 media_origin_ms,
-                                audio_fed_ms: 0,
                                 underrun_since: None,
                             };
                             self.cv.notify_all();
@@ -2439,7 +2487,6 @@ impl AvPacer {
                     Phase::Playing {
                         wall_origin,
                         media_origin_ms,
-                        mut audio_fed_ms,
                         mut underrun_since,
                     } => {
                         if g.cancelled {
@@ -2448,14 +2495,18 @@ impl AvPacer {
                         let now = Instant::now();
                         let elapsed_ms =
                             now.saturating_duration_since(wall_origin).as_millis() as u64;
-                        let audio_target_ms = elapsed_ms.saturating_add(self.audio_lead_ms);
+                        let media_now_ms = media_origin_ms.saturating_add(elapsed_ms);
+                        let audio_target_pts_ms = media_now_ms.saturating_add(self.audio_lead_ms);
 
-                        while audio_fed_ms.saturating_add(AUDIO_TICK_MS) <= audio_target_ms
+                        while Self::audio_pts_ms(self.audio_origin_ms, audio_consumed_bytes)
+                            .saturating_add(AUDIO_TICK_MS)
+                            <= audio_target_pts_ms
                             && g.audio_bytes.len() >= AUDIO_TICK_BYTES
                         {
                             let chunk: Vec<u8> = g.audio_bytes.drain(..AUDIO_TICK_BYTES).collect();
                             due_audio.push(chunk);
-                            audio_fed_ms = audio_fed_ms.saturating_add(AUDIO_TICK_MS);
+                            audio_consumed_bytes =
+                                audio_consumed_bytes.saturating_add(AUDIO_TICK_BYTES as u64);
                         }
 
                         if g.video_eof
@@ -2463,10 +2514,13 @@ impl AvPacer {
                             && g.audio_eof
                             && g.audio_bytes.len() >= 4
                             && g.audio_bytes.len() < AUDIO_TICK_BYTES
-                            && audio_fed_ms <= audio_target_ms
+                            && Self::audio_pts_ms(self.audio_origin_ms, audio_consumed_bytes)
+                                <= audio_target_pts_ms
                         {
                             let rem = g.audio_bytes.len() & !3;
                             let chunk: Vec<u8> = g.audio_bytes.drain(..rem).collect();
+                            audio_consumed_bytes =
+                                audio_consumed_bytes.saturating_add(chunk.len() as u64);
                             due_audio.push(chunk);
                         }
 
@@ -2489,11 +2543,14 @@ impl AvPacer {
                             finished = true;
                             sleep_for = Duration::from_millis(0);
                         } else {
+                            let cur_audio_pts_ms =
+                                Self::audio_pts_ms(self.audio_origin_ms, audio_consumed_bytes);
                             let video_starved = g.video_frames.is_empty() && !g.video_eof;
                             let audio_starved = g.audio_connected
                                 && !g.audio_eof
                                 && g.audio_bytes.len() < AUDIO_TICK_BYTES
-                                && audio_fed_ms.saturating_add(AUDIO_TICK_MS) <= audio_target_ms;
+                                && cur_audio_pts_ms.saturating_add(AUDIO_TICK_MS)
+                                    <= audio_target_pts_ms;
 
                             if (video_starved || audio_starved)
                                 && due_video.is_empty()
@@ -2512,7 +2569,6 @@ impl AvPacer {
                                     phase = Phase::Playing {
                                         wall_origin,
                                         media_origin_ms,
-                                        audio_fed_ms,
                                         underrun_since,
                                     };
                                     sleep_for = Duration::from_millis(12);
@@ -2522,7 +2578,6 @@ impl AvPacer {
                                 phase = Phase::Playing {
                                     wall_origin,
                                     media_origin_ms,
-                                    audio_fed_ms,
                                     underrun_since,
                                 };
                                 let next_vid_ms = g
@@ -2536,9 +2591,9 @@ impl AvPacer {
                                     })
                                     .unwrap_or(20);
                                 let next_aud_ms = if g.audio_connected && !g.audio_eof {
-                                    audio_fed_ms
+                                    cur_audio_pts_ms
                                         .saturating_add(AUDIO_TICK_MS)
-                                        .saturating_sub(audio_target_ms)
+                                        .saturating_sub(audio_target_pts_ms)
                                         .clamp(2, 20)
                                 } else {
                                     20
@@ -2588,6 +2643,7 @@ fn run_av_pacer(core: Arc<EngineCore>, pacer: Arc<AvPacer>, my_gen: u64) {
         },
         |rebuffering| {
             if rebuffering && is_gen_current(&core, my_gen) {
+                core.audio_ring.clear();
                 core.state.lock().unwrap().loading = true;
             }
         },
@@ -4597,12 +4653,17 @@ pub fn format_ffmpeg_headers(headers: &[(String, String)]) -> (Option<String>, O
     (user_agent, (!header_blob.is_empty()).then_some(header_blob))
 }
 
+pub fn uses_copyts_dual_seek(stream: &SelectedStream, seek_ms: u64) -> bool {
+    seek_ms > 0 && !stream.is_live && stream.audio_url.is_some() && stream.zero_copy
+}
+
 fn push_input_args(
     args: &mut Vec<String>,
     url: &str,
     headers: &[(String, String)],
     seek_ms: u64,
     is_live: bool,
+    no_accurate_seek: bool,
 ) {
     let (ua, hdrs) = format_ffmpeg_headers(headers);
     if let Some(ua) = ua {
@@ -4614,6 +4675,9 @@ fn push_input_args(
         args.push(hdrs);
     }
     if seek_ms > 0 && !is_live {
+        if no_accurate_seek {
+            args.push("-noaccurate_seek".into());
+        }
         args.push("-ss".into());
         args.push(format!("{:.3}", (seek_ms as f64) / 1000.0));
     }
@@ -4651,18 +4715,25 @@ pub fn build_ffmpeg_args_with_net(
     seek_ms: u64,
     is_bnep: bool,
 ) -> Vec<String> {
+    let dual_copyts = uses_copyts_dual_seek(stream, seek_ms);
+    let single_zero_copy_seek =
+        seek_ms > 0 && !stream.is_live && stream.audio_url.is_none() && stream.zero_copy;
     let mut args = vec![
         "-nostdin".into(),
         "-hide_banner".into(),
         "-loglevel".into(),
         "warning".into(),
     ];
+    if dual_copyts {
+        args.push("-copyts".into());
+    }
     push_input_args(
         &mut args,
         &stream.video_url,
         &stream.video_headers,
         seek_ms,
         stream.is_live,
+        single_zero_copy_seek || dual_copyts,
     );
     if let Some(ref audio_url) = stream.audio_url {
         push_input_args(
@@ -4671,17 +4742,18 @@ pub fn build_ffmpeg_args_with_net(
             &stream.audio_headers,
             seek_ms,
             stream.is_live,
+            false,
         );
     }
 
     // Output 1: Video FLV stream -> stdout pipe (explicit -map 0:v:0).
     args.extend(["-map".into(), "0:v:0".into()]);
     if stream.zero_copy {
-        args.extend(
-            ["-c:v", "copy", "-an", "-f", "flv", "pipe:1"]
-                .into_iter()
-                .map(String::from),
-        );
+        args.extend(["-c:v".into(), "copy".into(), "-an".into()]);
+        if !stream.is_live && !dual_copyts {
+            args.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
+        }
+        args.extend(["-f".into(), "flv".into(), "pipe:1".into()]);
     } else {
         let vf_scale = if is_bnep || stream.height <= 360 {
             "scale='min(640,iw)':-2"
@@ -4729,7 +4801,11 @@ pub fn build_ffmpeg_args_with_net(
             args.push("-threads".into());
             args.push("2".into());
         }
-        args.extend(["-an", "-f", "flv", "pipe:1"].into_iter().map(String::from));
+        args.push("-an".into());
+        if !stream.is_live && !dual_copyts {
+            args.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
+        }
+        args.extend(["-f".into(), "flv".into(), "pipe:1".into()]);
     }
 
     // Output 2: Audio 48 kHz stereo PCM -> Unix domain socket (explicit -map per input).
@@ -4738,9 +4814,17 @@ pub fn build_ffmpeg_args_with_net(
     } else {
         args.extend(["-map".into(), "0:a:0?".into()]);
     }
+    args.push("-vn".into());
+    if !stream.is_live {
+        args.push("-af".into());
+        args.push(if dual_copyts {
+            "aresample=async=1".into()
+        } else {
+            "aresample=async=1:first_pts=0".into()
+        });
+    }
     args.extend(
         [
-            "-vn",
             "-acodec",
             "pcm_s16le",
             "-f",
@@ -6003,14 +6087,64 @@ wlan0\t0032A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
             .unwrap();
         assert!(genpts_pos < i_pos && analyze_pos < i_pos);
 
-        // Seek > 0 emits -ss on VOD, but omits -ss on live streams.
+        // Seek > 0 emits -noaccurate_seek + -ss + -avoid_negative_ts make_zero + async first_pts=0 on single-input zero-copy VOD.
         let seek_vod = build_ffmpeg_args_with_net(&stream, Path::new("/tmp/a.sock"), 12_500, true);
+        assert!(seek_vod
+            .windows(2)
+            .any(|w| w == ["-noaccurate_seek", "-ss"]));
         assert!(seek_vod.windows(2).any(|w| w == ["-ss", "12.500"]));
+        assert!(!seek_vod.contains(&"-copyts".to_string()));
+        assert!(seek_vod
+            .windows(2)
+            .any(|w| w == ["-avoid_negative_ts", "make_zero"]));
+        assert!(seek_vod
+            .windows(2)
+            .any(|w| w == ["-af", "aresample=async=1:first_pts=0"]));
+
+        // Dual-input zero-copy seek uses -copyts + -noaccurate_seek on video input only + async without first_pts=0.
+        let dual_zc = SelectedStream {
+            audio_url: Some("https://cdn.example/a.m4a".into()),
+            ..stream.clone()
+        };
+        let dual_args =
+            build_ffmpeg_args_with_net(&dual_zc, Path::new("/tmp/a.sock"), 12_500, true);
+        assert!(dual_args.contains(&"-copyts".to_string()));
+        assert_eq!(
+            dual_args
+                .iter()
+                .filter(|a| *a == "-noaccurate_seek")
+                .count(),
+            1
+        );
+        assert!(!dual_args.contains(&"-avoid_negative_ts".to_string()));
+        assert!(dual_args
+            .windows(2)
+            .any(|w| w == ["-af", "aresample=async=1"]));
+
+        // Transcode seek does not use -noaccurate_seek or -copyts, keeping accurate sync + first_pts=0.
+        let transcode_seek = SelectedStream {
+            zero_copy: false,
+            audio_url: Some("https://cdn.example/a.m4a".into()),
+            ..stream.clone()
+        };
+        let tr_args =
+            build_ffmpeg_args_with_net(&transcode_seek, Path::new("/tmp/a.sock"), 12_500, true);
+        assert!(!tr_args.contains(&"-copyts".to_string()));
+        assert!(!tr_args.contains(&"-noaccurate_seek".to_string()));
+        assert!(tr_args
+            .windows(2)
+            .any(|w| w == ["-avoid_negative_ts", "make_zero"]));
+        assert!(tr_args
+            .windows(2)
+            .any(|w| w == ["-af", "aresample=async=1:first_pts=0"]));
+
         let mut live_stream = stream.clone();
         live_stream.is_live = true;
         let seek_live =
             build_ffmpeg_args_with_net(&live_stream, Path::new("/tmp/a.sock"), 12_500, true);
         assert!(!seek_live.iter().any(|a| a == "-ss"));
+        assert!(!seek_live.iter().any(|a| a == "-noaccurate_seek"));
+        assert!(!seek_live.iter().any(|a| a == "-af"));
 
         let curl_args = build_innertube_curl_args(true);
         assert!(curl_args.contains(&"--compressed"));
@@ -6442,5 +6576,151 @@ https://cdn.example/720p/index.m3u8
         full_pacer.cancel();
         blocker.join().unwrap();
         assert!(t0.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn av_pacer_preserves_sync_across_rebuffer_and_dual_copyts_offset() {
+        // 1. Dual-input -copyts seek: video starts at earlier keyframe 9_000 ms, audio starts at 10_000 ms.
+        let pacer = Arc::new(
+            AvPacer::with_config(
+                100,
+                100,
+                4_000,
+                8_000,
+                40,
+                Duration::from_millis(100),
+                Duration::from_millis(50),
+            )
+            .with_origin(10_000),
+        );
+        pacer.mark_audio_connected();
+        // Audio provides 300 ms tagged 0x55 starting at audio_origin_ms = 10_000 ms.
+        assert!(pacer.push_audio(&vec![0x55u8; 300 * AUDIO_BYTES_PER_MS]));
+        // Video keyframe at 9_000 ms .. 10_200 ms.
+        for ms in [9_000u64, 9_500, 10_000, 10_150, 10_300] {
+            assert!(pacer.push_video(PacedVideoFrame {
+                pts_ms: ms,
+                pos_ms: ms,
+                frame: Frame {
+                    data: Bytes::from_static(&[0, 0, 0, 4, 0x65, 1, 2, 3]),
+                    is_idr: ms == 9_000,
+                    pts_90khz: ms * 90 + 1,
+                },
+                width: 640,
+                height: 360,
+            }));
+        }
+        pacer.mark_video_eof();
+        pacer.mark_audio_eof();
+
+        let events = Arc::new(Mutex::new(Vec::<(&'static str, u64)>::new()));
+        let ev_v = events.clone();
+        let ev_a = events.clone();
+        pacer.run_drain(
+            |vf| ev_v.lock().unwrap().push(("v", vf.pts_ms)),
+            |pcm| {
+                let mut g = ev_a.lock().unwrap();
+                let ms = (pcm.len() / AUDIO_BYTES_PER_MS) as u64;
+                g.push(("a", ms));
+            },
+            |_| {},
+        );
+        let log = events.lock().unwrap();
+        let first_audio_idx = log.iter().position(|(k, _)| *k == "a").unwrap();
+        let v_at_10000_idx = log
+            .iter()
+            .position(|(k, ms)| *k == "v" && *ms == 10_000)
+            .unwrap();
+        let v_at_9500_idx = log
+            .iter()
+            .position(|(k, ms)| *k == "v" && *ms == 9_500)
+            .unwrap();
+        // Audio at 10_000 ms must NOT emit while playing 9_000..9_500 ms video!
+        assert!(first_audio_idx > v_at_9500_idx);
+        assert!(first_audio_idx <= v_at_10000_idx + 2);
+
+        // 2. Rebuffer snapping: if audio lagged behind video PTS across a stall, re-buffering drops stale audio bytes.
+        let rebuf_pacer = Arc::new(AvPacer::with_config(
+            100,
+            100,
+            4_000,
+            8_000,
+            0,
+            Duration::from_millis(50),
+            Duration::from_millis(30),
+        ));
+        rebuf_pacer.mark_audio_connected();
+        // Push >= 100 ms preroll so Playing begins, then starve to trigger rebuffer.
+        assert!(rebuf_pacer.push_audio(&vec![0x11u8; 100 * AUDIO_BYTES_PER_MS]));
+        for ms in [0u64, 100, 120] {
+            assert!(rebuf_pacer.push_video(PacedVideoFrame {
+                pts_ms: ms,
+                pos_ms: ms,
+                frame: Frame {
+                    data: Bytes::from_static(&[0, 0, 0, 4, 0x65, 1, 2, 3]),
+                    is_idr: ms == 0,
+                    pts_90khz: ms * 90 + 1,
+                },
+                width: 640,
+                height: 360,
+            }));
+        }
+        let saw_rebuf = Arc::new(AtomicBool::new(false));
+        let aud_bytes_total = Arc::new(Mutex::new(0usize));
+        let sr = saw_rebuf.clone();
+        let ab = aud_bytes_total.clone();
+        let rp = rebuf_pacer.clone();
+        let h = std::thread::spawn(move || {
+            rp.run_drain(
+                |_| {},
+                |pcm| *ab.lock().unwrap() += pcm.len(),
+                |flag| {
+                    if flag {
+                        sr.store(true, Ordering::Release);
+                    }
+                },
+            );
+        });
+        // Trigger rebuffer due to audio/video starvation, then push a jump: video at 600 ms and audio covering 100..800 ms.
+        for _ in 0..40 {
+            if sr_wait(&saw_rebuf) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(saw_rebuf.load(Ordering::Acquire));
+        assert!(rebuf_pacer.push_video(PacedVideoFrame {
+            pts_ms: 600,
+            pos_ms: 600,
+            frame: Frame {
+                data: Bytes::from_static(&[0, 0, 0, 4, 0x65, 1, 2, 3]),
+                is_idr: true,
+                pts_90khz: 54_001,
+            },
+            width: 640,
+            height: 360,
+        }));
+        assert!(rebuf_pacer.push_video(PacedVideoFrame {
+            pts_ms: 720,
+            pos_ms: 720,
+            frame: Frame {
+                data: Bytes::from_static(&[0, 0, 0, 4, 0x41, 1, 2, 3]),
+                is_idr: false,
+                pts_90khz: 64_801,
+            },
+            width: 640,
+            height: 360,
+        }));
+        assert!(rebuf_pacer.push_audio(&vec![0x22u8; 700 * AUDIO_BYTES_PER_MS]));
+        rebuf_pacer.mark_video_eof();
+        rebuf_pacer.mark_audio_eof();
+        h.join().unwrap();
+        // ~500 ms of stale audio before 600 ms should have been skipped (total pushed 800 ms; emitted <= 350 ms).
+        let emitted = *aud_bytes_total.lock().unwrap();
+        assert!(emitted <= 350 * AUDIO_BYTES_PER_MS, "emitted={emitted}");
+    }
+
+    fn sr_wait(flag: &AtomicBool) -> bool {
+        flag.load(Ordering::Acquire)
     }
 }

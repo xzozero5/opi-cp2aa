@@ -1070,6 +1070,7 @@ fn spawn_audio_rtp_workers(
                 let mut rx_count = 0u64;
                 let mut win_be_peak = 0u16;
                 let mut win_le_peak = 0u16;
+                let mut first_rtp_ts: Option<u32> = None;
                 while !stop_mic_sess.load(Ordering::Relaxed)
                     && !stop_mic_str.load(Ordering::Relaxed)
                 {
@@ -1077,6 +1078,7 @@ fn spawn_audio_rtp_workers(
                         if n >= 12 {
                             if let Some(pcm_be) = extract_rtp_payload(&b[..n]) {
                                 let pkt_pt = b[1] & 0x7f;
+                                let pkt_ts = u32::from_be_bytes([b[4], b[5], b[6], b[7]]);
                                 if rx_count == 0 && (96..=127).contains(&pkt_pt) {
                                     tx_pt_rx.store(pkt_pt, Ordering::Relaxed);
                                 }
@@ -1087,10 +1089,20 @@ fn spawn_audio_rtp_workers(
                                 mic_ring.push_mic_s16be(pcm_be, mic_rate, mic_ch);
                                 rx_count += 1;
                                 if rx_count == 1 {
+                                    first_rtp_ts = Some(pkt_ts);
                                     carplog_deferred(format!(
-                                        "MIC first RTP packet from car {from} ({}B PCM @ {mic_rate}Hz/{mic_ch}ch pt={pkt_pt} be_peak={be_peak} le_peak={le_peak} be_diff={be_diff} le_diff={le_diff} hex={})",
+                                        "MIC first RTP packet from car {from} ({}B PCM @ {mic_rate}Hz/{mic_ch}ch pt={pkt_pt} hdr_hex={} be_peak={be_peak} le_peak={le_peak} be_diff={be_diff} le_diff={le_diff} hex={})",
                                         pcm_be.len(),
+                                        hex_preview(&b[..12], 12),
                                         hex_preview(pcm_be, 12)
+                                    ));
+                                } else if rx_count == 2 {
+                                    let ts_delta = first_rtp_ts
+                                        .map(|prev| pkt_ts.wrapping_sub(prev))
+                                        .unwrap_or(0);
+                                    carplog_deferred(format!(
+                                        "MIC second RTP packet from car (pt={pkt_pt} hdr_hex={} ts_delta={ts_delta})",
+                                        hex_preview(&b[..12], 12)
                                     ));
                                 } else if rx_count % 250 == 0 {
                                     carplog_deferred(format!(
@@ -1121,6 +1133,7 @@ fn spawn_audio_rtp_workers(
             let mut pcm_be = Vec::with_capacity(frame_bytes);
             let silence = vec![0u8; frame_bytes];
             let mut sent = 0u64;
+            let mut win_tx_be_peak = 0u16;
             let mut next_due = Instant::now();
 
             while !session_stop.load(Ordering::Relaxed) && !stream_stop.load(Ordering::Relaxed) {
@@ -1130,6 +1143,10 @@ fn spawn_audio_rtp_workers(
                     audio_ring.pull_pcm_s16be(frames_per_packet as usize, rate, ch, &mut pcm_be);
                     &pcm_be
                 };
+                if is_input {
+                    let (be_peak, _, _, _) = pcm_s16_endian_stats(payload);
+                    win_tx_be_peak = win_tx_be_peak.max(be_peak);
+                }
                 let cur_pt = tx_pt.load(Ordering::Relaxed);
                 let pkt = build_audio_rtp_packet_with_pt(seq, ts, ssrc, cur_pt, payload);
                 if let Err(e) = rtp_sock.send_to(&pkt, data_dst) {
@@ -1145,13 +1162,24 @@ fn spawn_audio_rtp_workers(
                     ));
                 } else if sent == 200 || sent % 2000 == 0 {
                     let st = audio_ring.stats();
-                    carplog_deferred(format!(
-                        "AUDIO streamed {sent} RTP pkts (active={} aa_media_in={} aa_voice_in={} car_mic_in={})",
-                        st.active_packets_out,
-                        st.media_chunks_in,
-                        st.voice_chunks_in,
-                        st.mic_rtp_packets_in
-                    ));
+                    if is_input {
+                        carplog_deferred(format!(
+                            "AUDIO streamed {sent} RTP pkts (active={} aa_media_in={} aa_voice_in={} car_mic_in={} tx_be_peak={win_tx_be_peak})",
+                            st.active_packets_out,
+                            st.media_chunks_in,
+                            st.voice_chunks_in,
+                            st.mic_rtp_packets_in
+                        ));
+                        win_tx_be_peak = 0;
+                    } else {
+                        carplog_deferred(format!(
+                            "AUDIO streamed {sent} RTP pkts (active={} aa_media_in={} aa_voice_in={} car_mic_in={})",
+                            st.active_packets_out,
+                            st.media_chunks_in,
+                            st.voice_chunks_in,
+                            st.mic_rtp_packets_in
+                        ));
+                    }
                 }
 
                 next_due += period;
@@ -2185,6 +2213,11 @@ fn open_main_audio_stream(
         carplog_deferred(format!("WARN audio worker spawn failed: {e}"));
         return None;
     }
+    if mic_mode.is_some() {
+        carplog_deferred(format!(
+            "audio SETUP ({label}) car reply entry={audio_entry:?}"
+        ));
+    }
     carplog_deferred(format!(
         "audio stream connected ({label}) -> car dataPort={audio_data_port} controlPort={car_rtcp:?}"
     ));
@@ -2625,6 +2658,9 @@ impl Client {
             }
             if let Some(af) = d.get("audioFormats") {
                 carplog_deferred(format!("car /info audioFormats: {af:?}"));
+            }
+            if let Some(al) = d.get("audioLatencies") {
+                carplog_deferred(format!("car /info audioLatencies: {al:?}"));
             }
         }
 

@@ -52,6 +52,20 @@ pub const BT_AA_RECONNECT_FALLBACK_DELAY: Duration = Duration::from_secs(4);
 pub const BT_AA_RECONNECT_MAX_RETRIES: u8 = 3;
 pub const BT_AA_RECONNECT_RETRY_DELAY: Duration = Duration::from_secs(12);
 pub const BT_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+pub const BT_RFCOMM_HEALTHY_TCP_GUARD_MS: u64 = 8_000;
+
+/// Decide whether a freshly connected BT AA RFCOMM channel should immediately emit
+/// `WifiStartRequest` or park passively because the phone already has a healthy active TCP
+/// Android Auto session (preventing post-call BT ACL reconnects from tearing down live AA video).
+pub fn should_send_initial_wifi_start(
+    session_connected: bool,
+    last_aa_rx_ms: u64,
+    now_ms: u64,
+) -> bool {
+    !(session_connected
+        && last_aa_rx_ms > 0
+        && now_ms.saturating_sub(last_aa_rx_ms) < BT_RFCOMM_HEALTHY_TCP_GUARD_MS)
+}
 
 /// Clamp negotiated Bluetooth SCO MTU to an even `s16le` byte count inside `48..=240`.
 pub fn sanitize_sco_mtu(raw_mtu: u16) -> usize {
@@ -82,6 +96,102 @@ pub fn pcm_s16le_peak(bytes: &[u8]) -> u16 {
         .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
         .max()
         .unwrap_or(0)
+}
+
+/// Inspect raw 16-bit PCM bytes as both big-endian (`S16BE`) and little-endian (`S16LE`),
+/// returning `(be_peak, le_peak, be_mean_abs_diff, le_mean_abs_diff)` to diagnose controller
+/// byte order vs decoded audio noise.
+pub fn pcm_s16_endian_stats(pcm: &[u8]) -> (u16, u16, u32, u32) {
+    let pairs = pcm.len() / 2;
+    if pairs == 0 {
+        return (0, 0, 0, 0);
+    }
+    let mut be_peak = 0u16;
+    let mut le_peak = 0u16;
+    let mut prev_be = 0i32;
+    let mut prev_le = 0i32;
+    let mut be_diff_sum = 0u64;
+    let mut le_diff_sum = 0u64;
+    for (idx, c) in pcm[..pairs * 2].chunks_exact(2).enumerate() {
+        let be = i16::from_be_bytes([c[0], c[1]]);
+        let le = i16::from_le_bytes([c[0], c[1]]);
+        be_peak = be_peak.max(be.unsigned_abs());
+        le_peak = le_peak.max(le.unsigned_abs());
+        let be_i = i32::from(be);
+        let le_i = i32::from(le);
+        if idx > 0 {
+            be_diff_sum += u64::from(be_i.abs_diff(prev_be));
+            le_diff_sum += u64::from(le_i.abs_diff(prev_le));
+        }
+        prev_be = be_i;
+        prev_le = le_i;
+    }
+    if pairs < 2 {
+        return (be_peak, le_peak, 0, 0);
+    }
+    let steps = (pairs - 1) as u64;
+    (
+        be_peak,
+        le_peak,
+        (be_diff_sum / steps) as u32,
+        (le_diff_sum / steps) as u32,
+    )
+}
+
+/// Byte-swap 16-bit PCM samples in-place (`S16BE <-> S16LE`).
+pub fn swap_pcm_s16_bytes(pcm: &mut [u8]) {
+    for c in pcm.chunks_exact_mut(2) {
+        c.swap(0, 1);
+    }
+}
+
+/// Automatic detector for controller SCO PCM byte order (`S16LE` vs byte-swapped `S16BE`).
+/// Samples the first `6` non-zero SCO RX packets and locks `swap_bytes = true` if big-endian
+/// sample-to-sample roughness is more than 3× smoother than little-endian.
+#[derive(Debug, Default)]
+pub struct ScoEndianDetector {
+    samples: u32,
+    be_diff_sum: u64,
+    le_diff_sum: u64,
+    decision: Option<bool>,
+}
+
+impl ScoEndianDetector {
+    const REQUIRED_PACKETS: u32 = 6;
+    const MIN_SIGNAL_PEAK: u16 = 128;
+
+    pub fn feed(&mut self, pcm: &[u8]) -> Option<bool> {
+        if self.decision.is_some() {
+            return self.decision;
+        }
+        let (be_peak, le_peak, be_diff, le_diff) = pcm_s16_endian_stats(pcm);
+        if be_peak < Self::MIN_SIGNAL_PEAK && le_peak < Self::MIN_SIGNAL_PEAK {
+            return None;
+        }
+        self.samples += 1;
+        self.be_diff_sum += u64::from(be_diff);
+        self.le_diff_sum += u64::from(le_diff);
+        if self.samples >= Self::REQUIRED_PACKETS {
+            let swap = self.be_diff_sum.saturating_mul(3) < self.le_diff_sum;
+            self.decision = Some(swap);
+        }
+        self.decision
+    }
+
+    pub fn decision(&self) -> Option<bool> {
+        self.decision
+    }
+
+    pub fn averages(&self) -> (u32, u32) {
+        if self.samples == 0 {
+            (0, 0)
+        } else {
+            (
+                (self.be_diff_sum / u64::from(self.samples)) as u32,
+                (self.le_diff_sum / u64::from(self.samples)) as u32,
+            )
+        }
+    }
 }
 
 fn sco_hex_preview(bytes: &[u8], max_len: usize) -> String {
@@ -404,15 +514,35 @@ pub fn run_aa_rfcomm_loop_with_retrigger<S: Read + Write>(
     should_retrigger: &dyn Fn() -> bool,
     on_stage: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    let init = session.initial_packet();
-    stream.write_all(&init)?;
-    stream.flush()?;
-    tracing::info!(
-        ip = %session.board_ip,
-        port = session.aa_port,
-        "bt: AA RFCOMM WifiStartRequest sent"
-    );
-    on_stage("wifi_start_sent");
+    run_aa_rfcomm_loop_with_options(
+        stream,
+        session,
+        true,
+        should_stop,
+        should_retrigger,
+        on_stage,
+    )
+}
+
+pub fn run_aa_rfcomm_loop_with_options<S: Read + Write>(
+    stream: &mut S,
+    session: &mut AaWirelessBtSession,
+    send_initial: bool,
+    should_stop: &dyn Fn() -> bool,
+    should_retrigger: &dyn Fn() -> bool,
+    on_stage: &mut dyn FnMut(&str),
+) -> Result<()> {
+    if send_initial {
+        let init = session.initial_packet();
+        stream.write_all(&init)?;
+        stream.flush()?;
+        tracing::info!(
+            ip = %session.board_ip,
+            port = session.aa_port,
+            "bt: AA RFCOMM WifiStartRequest sent"
+        );
+        on_stage("wifi_start_sent");
+    }
 
     let mut deframer = RfcommDeframer::default();
     let mut buf = [0u8; 4096];
@@ -463,6 +593,9 @@ enum HfpSlcStage {
     WaitCindReadOk,
     WaitCmerOk,
     WaitChldOk,
+    WaitVgsOk,
+    WaitVgmOk,
+    WaitNrecOk,
     Ready,
 }
 
@@ -491,7 +624,13 @@ impl HfpHfClient {
     }
 
     pub fn is_ready(&self) -> bool {
-        self.stage == HfpSlcStage::Ready
+        matches!(
+            self.stage,
+            HfpSlcStage::WaitVgsOk
+                | HfpSlcStage::WaitVgmOk
+                | HfpSlcStage::WaitNrecOk
+                | HfpSlcStage::Ready
+        )
     }
 
     pub fn three_way(&self) -> bool {
@@ -537,6 +676,9 @@ impl HfpHfClient {
                 || upper.starts_with("+VGM:")
                 || upper.starts_with("+BSIR:")
                 || upper.starts_with("+CIEV:")
+                || upper.starts_with("+CLIP:")
+                || upper.starts_with("+CCWA:")
+                || (upper.starts_with("+CIND:") && self.stage != HfpSlcStage::WaitCindSpecOk)
             {
                 tracing::info!(line = %line, "bt: HFP AG event");
             } else if upper.starts_with("AT+") {
@@ -560,24 +702,48 @@ impl HfpHfClient {
                             self.stage = HfpSlcStage::WaitChldOk;
                             out.extend_from_slice(b"AT+CHLD=?\r");
                         } else {
-                            self.stage = HfpSlcStage::Ready;
+                            self.stage = HfpSlcStage::WaitVgsOk;
                             established = true;
-                            out.extend_from_slice(b"AT+VGS=15\rAT+VGM=15\r");
+                            out.extend_from_slice(b"AT+VGS=15\r");
                         }
                     }
                     HfpSlcStage::WaitChldOk => {
-                        self.stage = HfpSlcStage::Ready;
+                        self.stage = HfpSlcStage::WaitVgsOk;
                         established = true;
-                        out.extend_from_slice(b"AT+VGS=15\rAT+VGM=15\r");
+                        out.extend_from_slice(b"AT+VGS=15\r");
                     }
-                    HfpSlcStage::Ready => {}
+                    HfpSlcStage::WaitVgsOk => {
+                        self.stage = HfpSlcStage::WaitVgmOk;
+                        out.extend_from_slice(b"AT+VGM=15\r");
+                    }
+                    HfpSlcStage::WaitVgmOk => {
+                        self.stage = HfpSlcStage::WaitNrecOk;
+                        out.extend_from_slice(b"AT+NREC=0\r");
+                    }
+                    HfpSlcStage::WaitNrecOk | HfpSlcStage::Ready => {
+                        self.stage = HfpSlcStage::Ready;
+                    }
                 }
             } else if upper == "ERROR" || upper.starts_with("+CME ERROR") {
                 tracing::info!(stage = ?self.stage, line = %line, "bt: HFP AG error");
-                if self.stage == HfpSlcStage::WaitChldOk {
-                    self.stage = HfpSlcStage::Ready;
-                    established = true;
-                    out.extend_from_slice(b"AT+VGS=15\rAT+VGM=15\r");
+                match self.stage {
+                    HfpSlcStage::WaitChldOk => {
+                        self.stage = HfpSlcStage::WaitVgsOk;
+                        established = true;
+                        out.extend_from_slice(b"AT+VGS=15\r");
+                    }
+                    HfpSlcStage::WaitVgsOk => {
+                        self.stage = HfpSlcStage::WaitVgmOk;
+                        out.extend_from_slice(b"AT+VGM=15\r");
+                    }
+                    HfpSlcStage::WaitVgmOk => {
+                        self.stage = HfpSlcStage::WaitNrecOk;
+                        out.extend_from_slice(b"AT+NREC=0\r");
+                    }
+                    HfpSlcStage::WaitNrecOk => {
+                        self.stage = HfpSlcStage::Ready;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -962,6 +1128,7 @@ pub fn spawn_bt_wireless(
     status: Arc<Mutex<AaStatus>>,
     streaming: Arc<AtomicBool>,
     session_connected: Arc<AtomicBool>,
+    last_aa_rx_ms: Arc<AtomicU64>,
     pan_retry_requested: Arc<AtomicBool>,
     aa_reconnect_requested: Arc<AtomicBool>,
     audio_ring: AudioRing,
@@ -974,6 +1141,7 @@ pub fn spawn_bt_wireless(
             status,
             streaming,
             session_connected,
+            last_aa_rx_ms,
             pan_retry_requested,
             aa_reconnect_requested,
             audio_ring,
@@ -987,6 +1155,7 @@ pub fn spawn_bt_wireless(
             status,
             streaming,
             session_connected,
+            last_aa_rx_ms,
             pan_retry_requested,
             aa_reconnect_requested,
             audio_ring,
@@ -1016,6 +1185,8 @@ mod linux {
         aa_active: Arc<AtomicBool>,
         hfp_active: Arc<AtomicBool>,
         hfp_gen: Arc<AtomicU64>,
+        session_connected: Arc<AtomicBool>,
+        last_aa_rx_ms: Arc<AtomicU64>,
         pan_retry_requested: Arc<AtomicBool>,
         aa_reconnect_requested: Arc<AtomicBool>,
         bt_notify: Arc<tokio::sync::Notify>,
@@ -1173,13 +1344,27 @@ mod linux {
                     let key = format!("aa:{dev_path}");
                     let disconn = shared.disconnect_flag(&key);
                     let retrigger = shared.retrigger_flag(&key);
+                    let send_initial = should_send_initial_wifi_start(
+                        shared.session_connected.load(Ordering::Relaxed),
+                        shared.last_aa_rx_ms.load(Ordering::Relaxed),
+                        crate::runner::monotonic_ms(),
+                    );
                     shared.aa_active.store(true, Ordering::Relaxed);
                     {
                         let mut st = shared.status.lock().unwrap();
                         st.bt_connected_device = Some(dev_label.clone());
-                        st.wireless_stage = Some("bt_rfcomm_connected".into());
+                        if send_initial {
+                            st.wireless_stage = Some("bt_rfcomm_connected".into());
+                        }
                     }
-                    tracing::info!(device = %dev_label, "bt: AA Wireless RFCOMM connected");
+                    if send_initial {
+                        tracing::info!(device = %dev_label, "bt: AA Wireless RFCOMM connected");
+                    } else {
+                        tracing::info!(
+                            device = %dev_label,
+                            "bt: AA Wireless RFCOMM connected while TCP AA is healthy; parked without preempting"
+                        );
+                    }
                     let _ = std::thread::Builder::new()
                         .name("cp2aa-bt-aa".into())
                         .spawn(move || {
@@ -1191,9 +1376,10 @@ mod linux {
                             };
                             let retrigger_check = || retrigger.swap(false, Ordering::AcqRel);
                             let status_ref = shared.status.clone();
-                            let res = run_aa_rfcomm_loop_with_retrigger(
+                            let res = run_aa_rfcomm_loop_with_options(
                                 &mut stream,
                                 &mut session,
+                                send_initial,
                                 &stop_check,
                                 &retrigger_check,
                                 &mut |stage| {
@@ -1353,6 +1539,7 @@ mod linux {
         status: Arc<Mutex<AaStatus>>,
         streaming: Arc<AtomicBool>,
         session_connected: Arc<AtomicBool>,
+        last_aa_rx_ms: Arc<AtomicU64>,
         pan_retry_requested: Arc<AtomicBool>,
         aa_reconnect_requested: Arc<AtomicBool>,
         audio_ring: AudioRing,
@@ -1381,6 +1568,7 @@ mod linux {
                             status.clone(),
                             streaming.clone(),
                             session_connected.clone(),
+                            last_aa_rx_ms.clone(),
                             pan_retry_requested.clone(),
                             aa_reconnect_requested.clone(),
                             bt_notify.clone(),
@@ -1480,6 +1668,30 @@ mod linux {
             }
             let _listen_guard = FdGuard(listen_fd);
 
+            let bind_addr = SockaddrSco {
+                sco_family: libc::AF_BLUETOOTH as libc::sa_family_t,
+                sco_bdaddr: [0; 6],
+            };
+            let bind_rc = unsafe {
+                libc::bind(
+                    listen_fd,
+                    (&bind_addr as *const SockaddrSco).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<SockaddrSco>() as libc::socklen_t,
+                )
+            };
+            if bind_rc < 0 {
+                let err = std::io::Error::last_os_error();
+                tracing::debug!("bt: SCO bind failed ({err}); retrying");
+                for _ in 0..8 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                continue;
+            }
+
+            // On Linux 6.12+, setsockopt(BT_VOICE) requires BT_BOUND/BT_CONNECT2 state (post-bind, pre-listen).
             let listen_voice = BtVoice {
                 setting: BT_VOICE_CVSD_16BIT,
             };
@@ -1499,20 +1711,9 @@ mod linux {
                 );
             }
 
-            let bind_addr = SockaddrSco {
-                sco_family: libc::AF_BLUETOOTH as libc::sa_family_t,
-                sco_bdaddr: [0; 6],
-            };
-            let bind_rc = unsafe {
-                libc::bind(
-                    listen_fd,
-                    (&bind_addr as *const SockaddrSco).cast::<libc::sockaddr>(),
-                    std::mem::size_of::<SockaddrSco>() as libc::socklen_t,
-                )
-            };
-            if bind_rc < 0 || unsafe { libc::listen(listen_fd, 2) } < 0 {
+            if unsafe { libc::listen(listen_fd, 2) } < 0 {
                 let err = std::io::Error::last_os_error();
-                tracing::debug!("bt: SCO bind/listen failed ({err}); retrying");
+                tracing::debug!("bt: SCO listen failed ({err}); retrying");
                 for _ in 0..8 {
                     if stop.load(Ordering::Relaxed) {
                         return;
@@ -1558,25 +1759,6 @@ mod linux {
                     continue;
                 }
                 let _conn_guard = FdGuard(conn_fd);
-
-                let voice = BtVoice {
-                    setting: BT_VOICE_CVSD_16BIT,
-                };
-                let conn_voice_rc = unsafe {
-                    libc::setsockopt(
-                        conn_fd,
-                        SOL_BLUETOOTH,
-                        BT_VOICE,
-                        (&voice as *const BtVoice).cast::<libc::c_void>(),
-                        std::mem::size_of::<BtVoice>() as libc::socklen_t,
-                    )
-                };
-                if conn_voice_rc < 0 {
-                    tracing::warn!(
-                        err = %std::io::Error::last_os_error(),
-                        "bt: setsockopt conn BT_VOICE CVSD failed"
-                    );
-                }
 
                 let mut actual_voice = BtVoice { setting: 0xffff };
                 let mut voice_len = std::mem::size_of::<BtVoice>() as libc::socklen_t;
@@ -1626,20 +1808,30 @@ mod linux {
                 let mut rx_bytes = 0u64;
                 let mut rx_nonzero_pkts = 0u64;
                 let mut rx_peak = 0u16;
+                let mut rx_be_peak = 0u16;
+                let mut rx_le_peak = 0u16;
+                let mut last_be_diff = 0u32;
+                let mut last_le_diff = 0u32;
+                let mut logged_first_nonzero = false;
+                let mut endian_detector = ScoEndianDetector::default();
                 let mut tx_pkts = 0u64;
                 let mut tx_bytes = 0u64;
                 let mut tx_nonzero_pkts = 0u64;
                 let mut tx_peak = 0u16;
                 let mut last_tx_at = Instant::now();
                 let send_sco_tx = |samples: usize,
+                                   swap_bytes: bool,
                                    tx_pkts: &mut u64,
                                    tx_bytes: &mut u64,
                                    tx_nonzero_pkts: &mut u64,
                                    tx_peak: &mut u16,
                                    last_tx_at: &mut Instant|
                  -> bool {
-                    let tx_pcm = audio_ring.pull_mic_8k_mono_s16le(samples);
+                    let mut tx_pcm = audio_ring.pull_mic_8k_mono_s16le(samples);
                     let pk = pcm_s16le_peak(&tx_pcm);
+                    if swap_bytes {
+                        swap_pcm_s16_bytes(&mut tx_pcm);
+                    }
                     let sent = unsafe {
                         libc::send(
                             conn_fd,
@@ -1718,9 +1910,46 @@ mod linux {
                             if rx_len > 0 {
                                 rx_pkts += 1;
                                 rx_bytes += rx_len as u64;
-                                let pk = pcm_s16le_peak(&rx_buf[..rx_len]);
-                                if pk > 0 {
+                                let pkt = &mut rx_buf[..rx_len];
+                                let (be_pk, le_pk, be_diff, le_diff) = pcm_s16_endian_stats(pkt);
+                                rx_be_peak = rx_be_peak.max(be_pk);
+                                rx_le_peak = rx_le_peak.max(le_pk);
+                                last_be_diff = be_diff;
+                                last_le_diff = le_diff;
+                                if be_pk > 0 || le_pk > 0 {
                                     rx_nonzero_pkts += 1;
+                                    if !logged_first_nonzero {
+                                        logged_first_nonzero = true;
+                                        tracing::info!(
+                                            peer = %peer_mac,
+                                            pkt_idx = rx_pkts,
+                                            bytes = rx_len,
+                                            be_peak = be_pk,
+                                            le_peak = le_pk,
+                                            be_diff,
+                                            le_diff,
+                                            hex = %sco_hex_preview(pkt, 24),
+                                            "bt: HFP SCO first non-zero RX packet"
+                                        );
+                                    }
+                                }
+                                let prev_decision = endian_detector.decision();
+                                let swap_bytes = endian_detector.feed(pkt).unwrap_or(false);
+                                if prev_decision.is_none() && endian_detector.decision().is_some() {
+                                    let (be_diff_avg, le_diff_avg) = endian_detector.averages();
+                                    tracing::info!(
+                                        peer = %peer_mac,
+                                        swap_bytes,
+                                        be_diff_avg,
+                                        le_diff_avg,
+                                        "bt: HFP SCO endianness detected"
+                                    );
+                                }
+                                if swap_bytes {
+                                    swap_pcm_s16_bytes(pkt);
+                                }
+                                let pk = pcm_s16le_peak(pkt);
+                                if pk > 0 {
                                     rx_peak = rx_peak.max(pk);
                                 }
                                 if rx_pkts == 1 {
@@ -1728,15 +1957,17 @@ mod linux {
                                         peer = %peer_mac,
                                         bytes = rx_len,
                                         peak = pk,
-                                        hex = %sco_hex_preview(&rx_buf[..rx_len], 12),
+                                        hex = %sco_hex_preview(pkt, 12),
                                         "bt: HFP SCO first RX packet"
                                     );
                                 }
-                                audio_ring.push_voice_8k_mono_s16le(&rx_buf[..rx_len]);
+                                audio_ring.push_voice_8k_mono_s16le(pkt);
                             }
                             let tx_samples = (rx_len / 2).clamp(24, mtu / 2);
+                            let swap_bytes = endian_detector.decision().unwrap_or(false);
                             if !send_sco_tx(
                                 tx_samples,
+                                swap_bytes,
                                 &mut tx_pkts,
                                 &mut tx_bytes,
                                 &mut tx_nonzero_pkts,
@@ -1752,6 +1983,7 @@ mod linux {
                         && last_tx_at.elapsed() >= Duration::from_millis(20)
                         && !send_sco_tx(
                             sco_fallback_tx_samples(mtu),
+                            endian_detector.decision().unwrap_or(false),
                             &mut tx_pkts,
                             &mut tx_bytes,
                             &mut tx_nonzero_pkts,
@@ -1768,6 +2000,11 @@ mod linux {
                     rx_bytes,
                     rx_nonzero_pkts,
                     rx_peak,
+                    rx_be_peak,
+                    rx_le_peak,
+                    rx_be_diff = last_be_diff,
+                    rx_le_diff = last_le_diff,
+                    sco_swap_bytes = endian_detector.decision().unwrap_or(false),
                     tx_pkts,
                     tx_bytes,
                     tx_nonzero_pkts,
@@ -1890,10 +2127,12 @@ mod linux {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_bluez_session(
         status: Arc<Mutex<AaStatus>>,
         streaming: Arc<AtomicBool>,
         session_connected: Arc<AtomicBool>,
+        last_aa_rx_ms: Arc<AtomicU64>,
         pan_retry_requested: Arc<AtomicBool>,
         aa_reconnect_requested: Arc<AtomicBool>,
         bt_notify: Arc<tokio::sync::Notify>,
@@ -1907,6 +2146,8 @@ mod linux {
             aa_active: Arc::new(AtomicBool::new(false)),
             hfp_active: Arc::new(AtomicBool::new(false)),
             hfp_gen: Arc::new(AtomicU64::new(0)),
+            session_connected: session_connected.clone(),
+            last_aa_rx_ms,
             pan_retry_requested,
             aa_reconnect_requested,
             bt_notify,
@@ -1971,6 +2212,14 @@ mod linux {
                     arm_aa_reconnect_cycle(&mut poll_state, &shared);
                 } else {
                     poll_state.aa_reconnect_retries_left = 0;
+                }
+            }
+            if let Some(deadline) = poll_state.aa_reconnect_deadline {
+                if !aa_session_up && !aa_streaming && !shared.aa_active.load(Ordering::Relaxed) {
+                    let fast_cap = Instant::now() + Duration::from_secs(1);
+                    if deadline > fast_cap {
+                        poll_state.aa_reconnect_deadline = Some(fast_cap);
+                    }
                 }
             }
             let force_pan_retry = consume_pan_retry_request(
@@ -3094,7 +3343,19 @@ mod tests {
         let (reply, done) = hfp.feed(b"\r\n+CHLD: (0,1,2)\r\n\r\nOK\r\n");
         assert!(done);
         assert!(hfp.is_ready());
-        assert_eq!(reply, b"AT+VGS=15\rAT+VGM=15\r");
+        assert_eq!(reply, b"AT+VGS=15\r");
+
+        let (reply, done) = hfp.feed(b"\r\nOK\r\n");
+        assert!(!done);
+        assert_eq!(reply, b"AT+VGM=15\r");
+
+        let (reply, done) = hfp.feed(b"\r\nOK\r\n");
+        assert!(!done);
+        assert_eq!(reply, b"AT+NREC=0\r");
+
+        let (reply, done) = hfp.feed(b"\r\nOK\r\n");
+        assert!(!done);
+        assert!(reply.is_empty());
 
         // Post-SLC codec negotiation (+BCS) & defensive AT+ handling
         let (reply, done) = hfp.feed(b"\r\n+BCS: 2\r\n");
@@ -3113,7 +3374,11 @@ mod tests {
         let (r3, d3) = hfp2.feed(b"OK\r\n");
         assert!(!d3 && r3 == b"AT+CMER=3,0,0,1\r");
         let (r4, d4) = hfp2.feed(b"OK\r\n");
-        assert!(d4 && hfp2.is_ready() && r4 == b"AT+VGS=15\rAT+VGM=15\r");
+        assert!(d4 && hfp2.is_ready() && r4 == b"AT+VGS=15\r");
+        let (r5, _) = hfp2.feed(b"ERROR\r\n");
+        assert_eq!(r5, b"AT+VGM=15\r");
+        let (r6, _) = hfp2.feed(b"OK\r\n");
+        assert_eq!(r6, b"AT+NREC=0\r");
     }
 
     #[test]
@@ -3937,5 +4202,94 @@ bluetoothd: bnep0 final 7
             super::pcm_s16le_peak(&[0x00, 0x01, 0xff, 0x7f, 0x55]),
             32767
         );
+    }
+
+    #[test]
+    fn sco_endian_detector_identifies_s16le_vs_s16be_and_swaps_cleanly() {
+        // Generate smooth 400 Hz sine @ 8 kHz (60 samples = 120 bytes per packet).
+        let make_pkt = |big_endian: bool, phase_offset: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(120);
+            for i in 0..60 {
+                let angle =
+                    2.0 * std::f64::consts::PI * 400.0 * ((phase_offset + i) as f64) / 8_000.0;
+                let s = (angle.sin() * 6000.0) as i16;
+                if big_endian {
+                    out.extend_from_slice(&s.to_be_bytes());
+                } else {
+                    out.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+            out
+        };
+
+        // 1. Native S16LE -> swap_bytes == Some(false)
+        let mut le_det = super::ScoEndianDetector::default();
+        let silence = vec![0u8; 120];
+        assert_eq!(le_det.feed(&silence), None);
+        for k in 0..5 {
+            assert_eq!(le_det.feed(&make_pkt(false, k * 60)), None);
+        }
+        assert_eq!(le_det.feed(&make_pkt(false, 300)), Some(false));
+
+        // 2. Byte-swapped S16BE -> swap_bytes == Some(true)
+        let mut be_det = super::ScoEndianDetector::default();
+        for k in 0..5 {
+            assert_eq!(be_det.feed(&make_pkt(true, k * 60)), None);
+        }
+        assert_eq!(be_det.feed(&make_pkt(true, 300)), Some(true));
+
+        let mut pkt = make_pkt(true, 0);
+        let le_expected = make_pkt(false, 0);
+        super::swap_pcm_s16_bytes(&mut pkt);
+        assert_eq!(pkt, le_expected);
+    }
+
+    #[test]
+    fn aa_rfcomm_parks_without_wifi_start_when_tcp_healthy() {
+        assert!(!super::should_send_initial_wifi_start(true, 10_000, 12_000));
+        assert!(super::should_send_initial_wifi_start(
+            true,
+            10_000,
+            10_000 + super::BT_RFCOMM_HEALTHY_TCP_GUARD_MS
+        ));
+        assert!(super::should_send_initial_wifi_start(false, 10_000, 12_000));
+        assert!(super::should_send_initial_wifi_start(true, 0, 12_000));
+
+        struct EmptyStream {
+            tx: Vec<u8>,
+        }
+        impl Read for EmptyStream {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl Write for EmptyStream {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.tx.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut parked = EmptyStream { tx: Vec::new() };
+        let mut sess = AaWirelessBtSession::with_paths(
+            "192.168.50.1",
+            5288,
+            "/nonexistent/hostapd",
+            "/nonexistent/mac",
+        );
+        let mut stages = Vec::new();
+        super::run_aa_rfcomm_loop_with_options(
+            &mut parked,
+            &mut sess,
+            false,
+            &|| false,
+            &|| false,
+            &mut |s| stages.push(s.to_string()),
+        )
+        .unwrap();
+        assert!(parked.tx.is_empty());
+        assert!(stages.is_empty());
     }
 }
