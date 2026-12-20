@@ -90,6 +90,13 @@ async fn main() -> Result<()> {
     }));
 
     let worker_stop = Arc::new(AtomicBool::new(false));
+    let health_handle = cp2aa_daemon::health::spawn(
+        shared.clone(),
+        ring.clone(),
+        audio_ring.clone(),
+        worker_stop.clone(),
+        args.data_dir.join("logs/CP2AA-HEALTH.log"),
+    )?;
     let aa_handle = if mode == UsbMode::CarPlay {
         Some(spawn_aa_bridge(
             args.data_dir.join("aa"),
@@ -215,6 +222,7 @@ async fn main() -> Result<()> {
             Err(join_err) => tracing::warn!("carplay shutdown join task failed: {join_err}"),
         }
     }
+    let _ = tokio::task::spawn_blocking(move || health_handle.join()).await;
     logs.shutdown_file();
     Ok(())
 }

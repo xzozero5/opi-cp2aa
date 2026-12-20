@@ -1,26 +1,94 @@
 #!/bin/sh
-# Ensure Bluetooth modules are loaded and configure hci0 for Car Audio BR/EDR once attached.
+# Ensure Bluetooth modules are loaded, prefer a USB Bluetooth dongle (e.g. TP-Link UB500 / RTL8761BU)
+# over the onboard UWE5622 UART controller when present (eliminating Wi-Fi/BT coex and enabling
+# real hardware eSCO/mSBC voice), and configure Car Audio BR/EDR class + br-pan MAC.
 set -eu
 rfkill unblock bluetooth 2>/dev/null || true
+modprobe btusb 2>/dev/null || true
+modprobe btrtl 2>/dev/null || true
 modprobe rfcomm 2>/dev/null || true
 modprobe bnep 2>/dev/null || true
 
+is_usb_hci() {
+    dev_link=$(readlink -f "/sys/class/bluetooth/$1/device" 2>/dev/null || true)
+    case "$dev_link" in
+        */usb*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+find_usb_hci() {
+    for d in /sys/class/bluetooth/hci*; do
+        [ -d "$d" ] || continue
+        name=$(basename "$d")
+        if is_usb_hci "$name"; then
+            printf '%s\n' "$name"
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_any_hci() {
+    for d in /sys/class/bluetooth/hci*; do
+        [ -d "$d" ] || continue
+        basename "$d"
+        return 0
+    done
+    return 1
+}
+
+# Wait briefly for a USB Bluetooth dongle to finish firmware load (btrtl takes ~0.5-2s),
+# then fall back to waiting for any HCI controller (e.g. onboard UWE5622).
+SEL_HCI=""
 i=0
-while [ ! -d /sys/class/bluetooth/hci0 ] && [ "$i" -lt 150 ]; do
+while [ "$i" -lt 35 ]; do
+    if SEL_HCI=$(find_usb_hci); then
+        break
+    fi
     sleep 0.1
     i=$((i + 1))
 done
 
-if [ -d /sys/class/bluetooth/hci0 ]; then
-    sleep 1.5
-    if [ -d /sys/class/net/br-pan ] && [ -r /sys/class/bluetooth/hci0/address ]; then
-        HCI_MAC=$(tr -d '\r\n[:space:]' < /sys/class/bluetooth/hci0/address 2>/dev/null || true)
+if [ -z "$SEL_HCI" ]; then
+    i=0
+    while [ "$i" -lt 115 ]; do
+        if SEL_HCI=$(find_usb_hci); then
+            break
+        fi
+        if SEL_HCI=$(find_any_hci); then
+            break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+fi
+
+if [ -n "$SEL_HCI" ] && [ -d "/sys/class/bluetooth/$SEL_HCI" ]; then
+    sleep 1.0
+    SEL_IDX=${SEL_HCI#hci}
+    if is_usb_hci "$SEL_HCI"; then
+        logger -t cp2aa-bt-init "USB Bluetooth adapter $SEL_HCI detected; disabling onboard non-USB Bluetooth to eliminate Wi-Fi/BT coex" 2>/dev/null || true
+        for d in /sys/class/bluetooth/hci*; do
+            [ -d "$d" ] || continue
+            other=$(basename "$d")
+            if ! is_usb_hci "$other"; then
+                other_idx=${other#hci}
+                btmgmt --index "$other_idx" power off 2>/dev/null || true
+                hciconfig "$other" down 2>/dev/null || true
+            fi
+        done
+    fi
+
+    hciconfig "$SEL_HCI" up 2>/dev/null || true
+    if [ -d /sys/class/net/br-pan ] && [ -r "/sys/class/bluetooth/$SEL_HCI/address" ]; then
+        HCI_MAC=$(tr -d '\r\n[:space:]' < "/sys/class/bluetooth/$SEL_HCI/address" 2>/dev/null || true)
         if [ -n "$HCI_MAC" ]; then
             if ! err=$(ip link set dev br-pan address "$HCI_MAC" 2>&1); then
                 logger -t cp2aa-bt-init -p user.warning "failed to set br-pan MAC to '$HCI_MAC': $err" 2>/dev/null || true
             fi
         fi
     fi
-    btmgmt --index 0 class 4 32 2>/dev/null || true
-    hciconfig hci0 class 0x260420 piscan 2>/dev/null || true
+    btmgmt --index "$SEL_IDX" class 4 32 2>/dev/null || true
+    hciconfig "$SEL_HCI" class 0x260420 piscan 2>/dev/null || true
 fi

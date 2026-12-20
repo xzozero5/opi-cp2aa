@@ -5,6 +5,7 @@
 pub mod carplay;
 pub mod config;
 pub mod diag;
+pub mod health;
 pub mod hud;
 pub mod logbus;
 pub mod ota;

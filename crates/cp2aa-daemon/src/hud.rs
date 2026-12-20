@@ -36,21 +36,22 @@ const YT_OVERLAY_DURATION: Duration = Duration::from_secs(5);
 const YT_LAUNCH_GRACE: Duration = Duration::from_secs(2);
 const DISPLAY_APPLY_DEBOUNCE: Duration = Duration::from_millis(2500);
 const IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(1000);
+const ANIM_FRAME_INTERVAL: Duration = Duration::from_millis(120);
 const ACTIVE_UI_WINDOW: Duration = Duration::from_millis(1500);
 const PERIODIC_IDR_INTERVAL: Duration = Duration::from_secs(5);
 const YT_PAGE_SIZE: usize = 4;
 const YT_INITIAL_QUERY: &str = "โหนกระแส";
 
-// YouTube Dark Theme (#0F0F0F) palette
-const YT_BG: [u8; 3] = [15, 15, 15];
-const YT_SURFACE: [u8; 3] = [24, 24, 24];
-const YT_SURFACE_ALT: [u8; 3] = [39, 39, 39];
-const YT_SURFACE_PRESSED: [u8; 3] = [63, 63, 63];
-const YT_BORDER: [u8; 3] = [56, 56, 56];
-const YT_TEXT_PRIMARY: [u8; 3] = [241, 241, 241];
-const YT_TEXT_SECONDARY: [u8; 3] = [170, 170, 170];
-const YT_RED: [u8; 3] = [255, 0, 0];
-const YT_RED_PRESSED: [u8; 3] = [204, 0, 0];
+// Tesla / XPeng Obsidian Minimal YouTube palette
+const YT_BG: [u8; 3] = [0, 0, 0];
+const YT_SURFACE: [u8; 3] = [18, 19, 23];
+const YT_SURFACE_ALT: [u8; 3] = [28, 30, 36];
+const YT_SURFACE_PRESSED: [u8; 3] = [44, 47, 56];
+const YT_BORDER: [u8; 3] = [38, 40, 48];
+const YT_TEXT_PRIMARY: [u8; 3] = [245, 245, 247];
+const YT_TEXT_SECONDARY: [u8; 3] = [154, 159, 168];
+const YT_RED: [u8; 3] = [229, 57, 53];
+const YT_RED_PRESSED: [u8; 3] = [194, 42, 38];
 pub const DISPLAY_PRESETS: [(u32, u32, u32, u32, u32); 4] = [
     (800, 480, 30, 140, 80),
     (800, 480, 30, 140, 0),
@@ -62,6 +63,24 @@ pub(crate) static ROBOTO_REGULAR: &[u8] = include_bytes!("../assets/Roboto-Regul
 pub(crate) static ROBOTO_BOLD: &[u8] = include_bytes!("../assets/Roboto-Bold.ttf");
 pub(crate) static NOTO_THAI_REGULAR: &[u8] = include_bytes!("../assets/NotoSansThai-Regular.ttf");
 pub(crate) static NOTO_THAI_BOLD: &[u8] = include_bytes!("../assets/NotoSansThai-Bold.ttf");
+static MG3_HERO_JPEG: &[u8] = include_bytes!("../assets/mg3-2019-hero.jpg");
+static MG3_HERO_DAY_JPEG: &[u8] = include_bytes!("../assets/mg3-2019-hero-day.jpg");
+static MG3_SPIN_NIGHT_JPEGS: [&[u8]; 6] = [
+    include_bytes!("../assets/mg3-2019-spin-night-0.jpg"),
+    include_bytes!("../assets/mg3-2019-spin-night-1.jpg"),
+    include_bytes!("../assets/mg3-2019-spin-night-2.jpg"),
+    include_bytes!("../assets/mg3-2019-spin-night-3.jpg"),
+    include_bytes!("../assets/mg3-2019-spin-night-4.jpg"),
+    include_bytes!("../assets/mg3-2019-spin-night-5.jpg"),
+];
+static MG3_SPIN_DAY_JPEGS: [&[u8]; 6] = [
+    include_bytes!("../assets/mg3-2019-spin-day-0.jpg"),
+    include_bytes!("../assets/mg3-2019-spin-day-1.jpg"),
+    include_bytes!("../assets/mg3-2019-spin-day-2.jpg"),
+    include_bytes!("../assets/mg3-2019-spin-day-3.jpg"),
+    include_bytes!("../assets/mg3-2019-spin-day-4.jpg"),
+    include_bytes!("../assets/mg3-2019-spin-day-5.jpg"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QrMode {
@@ -99,6 +118,7 @@ pub enum HitTarget {
     CardDisplay,
     CardHealth,
     CardRestart,
+    CarStage,
     DiagSaveSnapshot,
     DiagDone,
     DiagToggleWifiBand,
@@ -179,40 +199,46 @@ impl Rect {
 }
 
 const RECT_TOGGLE_WIFI: Rect = Rect {
-    x: 34,
-    y: 76,
-    w: 110,
-    h: 36,
+    x: 28,
+    y: 74,
+    w: 75,
+    h: 30,
 };
 const RECT_TOGGLE_WEB: Rect = Rect {
-    x: 144,
-    y: 76,
-    w: 110,
-    h: 36,
+    x: 103,
+    y: 74,
+    w: 75,
+    h: 30,
 };
 const RECT_CARD_YOUTUBE: Rect = Rect {
-    x: 284,
+    x: 612,
     y: 62,
-    w: 496,
-    h: 196,
+    w: 170,
+    h: 300,
 };
 const RECT_CARD_DISPLAY: Rect = Rect {
-    x: 284,
-    y: 272,
-    w: 156,
-    h: 158,
+    x: 18,
+    y: 384,
+    w: 244,
+    h: 76,
 };
 const RECT_CARD_HEALTH: Rect = Rect {
-    x: 454,
-    y: 272,
-    w: 156,
-    h: 158,
+    x: 278,
+    y: 384,
+    w: 244,
+    h: 76,
 };
 const RECT_CARD_RESTART: Rect = Rect {
-    x: 624,
-    y: 272,
-    w: 156,
-    h: 158,
+    x: 538,
+    y: 384,
+    w: 244,
+    h: 76,
+};
+const RECT_CAR_STAGE: Rect = Rect {
+    x: 204,
+    y: 78,
+    w: 392,
+    h: 235,
 };
 const RECT_DIAG_SAVE: Rect = Rect {
     x: 504,
@@ -617,6 +643,84 @@ impl Default for HudSnapshot {
     }
 }
 
+/// Seasonal & living-cockpit visual theme for the center 2019 MG3 stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FestivalTheme {
+    Auto,
+    Christmas,
+    NewYear,
+    Songkran,
+    LoyKrathong,
+    Halloween,
+    Clean,
+}
+
+impl FestivalTheme {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Christmas,
+            Self::Christmas => Self::NewYear,
+            Self::NewYear => Self::Songkran,
+            Self::Songkran => Self::LoyKrathong,
+            Self::LoyKrathong => Self::Halloween,
+            Self::Halloween => Self::Clean,
+            Self::Clean => Self::Auto,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Christmas => "Christmas",
+            Self::NewYear => "New Year",
+            Self::Songkran => "Songkran",
+            Self::LoyKrathong => "Loy Krathong",
+            Self::Halloween => "Halloween",
+            Self::Clean => "Everyday",
+        }
+    }
+
+    pub fn resolve(self) -> Self {
+        match self {
+            Self::Auto => {
+                let (m, d) = current_bangkok_month_day();
+                detect_festival_for_month_day(m, d)
+            }
+            other => other,
+        }
+    }
+}
+
+pub const fn detect_festival_for_month_day(month: u32, day: u32) -> FestivalTheme {
+    match (month, day) {
+        (12, 1..=28) => FestivalTheme::Christmas,
+        (12, 29..=31) | (1, 1..=7) => FestivalTheme::NewYear,
+        (4, 10..=18) => FestivalTheme::Songkran,
+        (10, 24..=31) | (11, 1..=2) => FestivalTheme::Halloween,
+        (11, 10..=25) => FestivalTheme::LoyKrathong,
+        _ => FestivalTheme::Clean,
+    }
+}
+
+fn current_bangkok_month_day() -> (u32, u32) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // UTC+7 (Bangkok / Thailand)
+    let local_days = ((secs + 7 * 3600) / 86_400) as i64;
+    // Howard Hinnant civil_from_days algorithm
+    let z = local_days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (month, day)
+}
+
 /// Interactive UI state for the Standby HUD & Built-in YouTube browser (day/night palette,
 /// active QR view, diagnostics, YouTube Browse/Keyboard/Loading/5s Overlay, two-tap restart confirm).
 #[derive(Debug, Clone)]
@@ -624,6 +728,8 @@ pub struct HudUiState {
     pub night_mode: bool,
     pub qr_mode: QrMode,
     pub page: HudPage,
+    pub festival_override: FestivalTheme,
+    pub car_rev_until: Option<Instant>,
     pub youtube_view: YoutubeView,
     pub kb_lang: KeyboardLang,
     pub kb_shift: bool,
@@ -650,6 +756,8 @@ impl Default for HudUiState {
             night_mode: true,
             qr_mode: QrMode::Wifi,
             page: HudPage::Main,
+            festival_override: FestivalTheme::Auto,
+            car_rev_until: None,
             youtube_view: YoutubeView::Browse,
             kb_lang: KeyboardLang::Thai,
             kb_shift: false,
@@ -696,6 +804,12 @@ impl HudUiState {
         if let Some((_, until)) = &self.feedback {
             if now >= *until {
                 self.feedback = None;
+                changed = true;
+            }
+        }
+        if let Some(until) = self.car_rev_until {
+            if now >= until {
+                self.car_rev_until = None;
                 changed = true;
             }
         }
@@ -750,6 +864,8 @@ impl HudUiState {
                     Some(HitTarget::CardHealth)
                 } else if RECT_CARD_RESTART.contains(px, py) {
                     Some(HitTarget::CardRestart)
+                } else if RECT_CAR_STAGE.contains(px, py) {
+                    Some(HitTarget::CarStage)
                 } else {
                     None
                 }
@@ -932,6 +1048,10 @@ impl HudUiState {
                     self.restart_armed_until = Some(now + RESTART_CONFIRM_WINDOW);
                     (true, None)
                 }
+            }
+            HitTarget::CarStage => {
+                self.car_rev_until = Some(now + Duration::from_secs(4));
+                (true, None)
             }
             HitTarget::DiagSaveSnapshot => (true, Some(HudAction::SaveSnapshot)),
             HitTarget::DiagDone => {
@@ -1207,37 +1327,40 @@ struct Palette {
     danger_bg: [u8; 3],
 }
 
+// Tesla OS / XPeng XOS obsidian-graphite night palette (pure OLED black canvas,
+// matte graphite cards, hairline borders, restrained automotive telemetry accents).
 const NIGHT_PALETTE: Palette = Palette {
-    bg: [11, 17, 28],
-    header_bg: [17, 24, 39],
-    card_bg: [21, 32, 51],
-    card_pressed: [30, 46, 74],
-    card_border: [38, 53, 77],
-    pill_bg: [30, 41, 59],
-    text_primary: [248, 250, 252],
-    text_secondary: [148, 163, 184],
-    text_muted: [100, 116, 139],
-    accent: [59, 130, 246],
-    accent_soft: [28, 48, 82],
-    ok: [16, 185, 129],
-    warn: [245, 158, 11],
-    danger: [239, 68, 68],
-    danger_bg: [68, 25, 32],
+    bg: [0, 0, 0],
+    header_bg: [12, 13, 16],
+    card_bg: [18, 19, 23],
+    card_pressed: [32, 34, 40],
+    card_border: [36, 38, 46],
+    pill_bg: [26, 28, 33],
+    text_primary: [245, 245, 247],
+    text_secondary: [154, 159, 168],
+    text_muted: [104, 110, 120],
+    accent: [62, 132, 245],
+    accent_soft: [24, 30, 42],
+    ok: [48, 209, 88],
+    warn: [255, 159, 10],
+    danger: [255, 69, 58],
+    danger_bg: [44, 18, 20],
 };
 
+// Tesla OS / XPeng XOS ceramic daylight palette (borderless floating surfaces).
 const DAY_PALETTE: Palette = Palette {
-    bg: [241, 245, 249],
+    bg: [242, 243, 245],
     header_bg: [255, 255, 255],
     card_bg: [255, 255, 255],
-    card_pressed: [226, 232, 240],
-    card_border: [203, 213, 225],
-    pill_bg: [226, 232, 240],
-    text_primary: [15, 23, 42],
-    text_secondary: [71, 85, 105],
-    text_muted: [100, 116, 139],
-    accent: [37, 99, 235],
-    accent_soft: [219, 234, 254],
-    ok: [5, 150, 105],
+    card_pressed: [232, 234, 238],
+    card_border: [224, 226, 232],
+    pill_bg: [236, 238, 242],
+    text_primary: [17, 18, 21],
+    text_secondary: [92, 97, 106],
+    text_muted: [138, 143, 153],
+    accent: [34, 98, 224],
+    accent_soft: [232, 238, 250],
+    ok: [22, 163, 74],
     warn: [217, 119, 6],
     danger: [220, 38, 38],
     danger_bg: [254, 226, 226],
@@ -1299,7 +1422,19 @@ fn build_qr_cache(mode: QrMode, payload: &str) -> Option<QrCache> {
 pub struct HudRenderer {
     fonts: HudFonts,
     cached_qr: Option<QrCache>,
+    mg3_hero: Option<(u32, u32, Vec<u8>)>,
+    mg3_hero_day: Option<(u32, u32, Vec<u8>)>,
+    mg3_spin_night: Vec<(u32, u32, Vec<u8>)>,
+    mg3_spin_day: Vec<(u32, u32, Vec<u8>)>,
+    started: Instant,
     pub rgb: Vec<u8>,
+}
+
+fn decode_jpeg_rgb(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut dec = zune_jpeg::JpegDecoder::new(bytes);
+    let pixels = dec.decode().ok()?;
+    let info = dec.info()?;
+    Some((u32::from(info.width), u32::from(info.height), pixels))
 }
 
 impl HudRenderer {
@@ -1320,6 +1455,17 @@ impl HudRenderer {
                 thai_bold,
             },
             cached_qr: None,
+            mg3_hero: decode_jpeg_rgb(MG3_HERO_JPEG),
+            mg3_hero_day: decode_jpeg_rgb(MG3_HERO_DAY_JPEG),
+            mg3_spin_night: MG3_SPIN_NIGHT_JPEGS
+                .iter()
+                .filter_map(|b| decode_jpeg_rgb(b))
+                .collect(),
+            mg3_spin_day: MG3_SPIN_DAY_JPEGS
+                .iter()
+                .filter_map(|b| decode_jpeg_rgb(b))
+                .collect(),
+            started: Instant::now(),
             rgb: vec![0u8; HUD_W * HUD_H * 3],
         })
     }
@@ -1363,9 +1509,8 @@ impl HudRenderer {
         if ui.page == HudPage::Youtube {
             draw_youtube_page(fonts, &mut canvas, snap, ui, pal, now);
         } else {
-            // 1. Top header bar
+            // 1. Top header bar (borderless floating bar)
             canvas.fill_rect(0, 0, HUD_W as i32, 48, pal.header_bg);
-            canvas.fill_rect(0, 48, HUD_W as i32, 1, pal.card_border);
 
             canvas.fill_rounded_rect(20, 13, 22, 22, 6.0, pal.accent);
             canvas.draw_text_centered(bold, 14.0, 31, 29, [255, 255, 255], "C");
@@ -1429,26 +1574,42 @@ impl HudRenderer {
             // 2. Main content page
             draw_left_qr_card(fonts, &mut canvas, snap, ui, qr_slice, pal);
             if ui.page == HudPage::Main {
-                draw_main_cards(fonts, &mut canvas, snap, ui, pal, now);
+                let anim_t = now.saturating_duration_since(self.started).as_secs_f32();
+                let revving = ui.car_rev_until.is_some_and(|u| now < u);
+                let spin_pool = if ui.night_mode {
+                    &self.mg3_spin_night
+                } else {
+                    &self.mg3_spin_day
+                };
+                let hero_src = if revving && !spin_pool.is_empty() {
+                    let idx = ((anim_t * 10.0) as usize) % spin_pool.len();
+                    Some(&spin_pool[idx])
+                } else if ui.night_mode {
+                    self.mg3_hero.as_ref()
+                } else {
+                    self.mg3_hero_day.as_ref().or(self.mg3_hero.as_ref())
+                };
+                let hero = hero_src.map(|(w, h, rgb)| (*w, *h, rgb.as_slice()));
+                draw_main_cards(fonts, &mut canvas, snap, ui, pal, hero, anim_t, now);
             } else {
                 draw_diagnostics_page(fonts, &mut canvas, snap, ui, pal);
-            }
-            let hint = if snap.aa_state == "connecting" || snap.aa_state == "handshaking" {
-                "Android Auto handshake in progress — keep phone unlocked"
-            } else {
-                "Enable BT Tethering for YouTube & Wireless Android Auto"
-            };
-            if snap.aa_session_connected {
-                canvas.draw_text(regular, 13.0, 24, 458, pal.text_muted, hint);
-            } else {
-                canvas.draw_text_centered(
-                    regular,
-                    13.5,
-                    (HUD_W / 2) as i32,
-                    462,
-                    pal.text_muted,
-                    hint,
-                );
+                let hint = if snap.aa_state == "connecting" || snap.aa_state == "handshaking" {
+                    "Android Auto handshake in progress — keep phone unlocked"
+                } else {
+                    "Enable BT Tethering for YouTube & Wireless Android Auto"
+                };
+                if snap.aa_session_connected {
+                    canvas.draw_text(regular, 13.0, 24, 458, pal.text_muted, hint);
+                } else {
+                    canvas.draw_text_centered(
+                        regular,
+                        13.5,
+                        (HUD_W / 2) as i32,
+                        462,
+                        pal.text_muted,
+                        hint,
+                    );
+                }
             }
         }
 
@@ -1477,31 +1638,27 @@ fn draw_left_qr_card(
     let regular = fonts.regular();
     let bold = fonts.bold();
     let left_card = Rect {
-        x: 20,
+        x: 18,
         y: 62,
-        w: 248,
-        h: 368,
+        w: 170,
+        h: 300,
     };
     canvas.fill_rounded_rect(
         left_card.x,
         left_card.y,
         left_card.w,
         left_card.h,
-        14.0,
+        16.0,
         pal.card_bg,
     );
-    canvas.stroke_rounded_rect(
-        left_card.x,
-        left_card.y,
-        left_card.w,
-        left_card.h,
-        14.0,
-        1.2,
-        pal.card_border,
-    );
 
-    // Segmented toggle [ Wi-Fi | Web UI ]
-    canvas.fill_rounded_rect(34, 76, 220, 36, 9.0, pal.pill_bg);
+    // Segmented toggle [ Wi-Fi | Web UI ] (Tesla pure-white / obsidian active pill)
+    canvas.fill_rounded_rect(28, 74, 150, 30, 9.0, pal.pill_bg);
+    let (seg_bg, seg_fg) = if ui.night_mode {
+        ([245, 245, 247], [11, 12, 14])
+    } else {
+        ([20, 21, 25], [255, 255, 255])
+    };
     match ui.qr_mode {
         QrMode::Wifi => {
             canvas.fill_rounded_rect(
@@ -1510,10 +1667,10 @@ fn draw_left_qr_card(
                 RECT_TOGGLE_WIFI.w - 4,
                 RECT_TOGGLE_WIFI.h - 4,
                 7.0,
-                pal.accent,
+                seg_bg,
             );
-            canvas.draw_text_centered(bold, 14.0, 89, 99, [255, 255, 255], "Wi-Fi");
-            canvas.draw_text_centered(bold, 14.0, 199, 99, pal.text_secondary, "Web UI");
+            canvas.draw_text_centered(bold, 12.0, 66, 93, seg_fg, "Wi-Fi");
+            canvas.draw_text_centered(bold, 12.0, 140, 93, pal.text_secondary, "Web UI");
         }
         QrMode::WebUi => {
             canvas.fill_rounded_rect(
@@ -1522,43 +1679,617 @@ fn draw_left_qr_card(
                 RECT_TOGGLE_WEB.w - 4,
                 RECT_TOGGLE_WEB.h - 4,
                 7.0,
-                pal.accent,
+                seg_bg,
             );
-            canvas.draw_text_centered(bold, 14.0, 89, 99, pal.text_secondary, "Wi-Fi");
-            canvas.draw_text_centered(bold, 14.0, 199, 99, [255, 255, 255], "Web UI");
+            canvas.draw_text_centered(bold, 12.0, 66, 93, pal.text_secondary, "Wi-Fi");
+            canvas.draw_text_centered(bold, 12.0, 140, 93, seg_fg, "Web UI");
         }
     }
 
     if let Some((modules, dark)) = qr_cached {
-        canvas.draw_qr_modules(46, 124, 196, modules, dark);
+        canvas.draw_qr_modules(40, 118, 126, modules, dark);
     } else {
         let qr_payload = match ui.qr_mode {
             QrMode::Wifi => format_wifi_qr(&snap.ssid, &snap.password),
             QrMode::WebUi => snap.webui_url.clone(),
         };
-        canvas.draw_qr_box(46, 124, 196, &qr_payload);
+        canvas.draw_qr_box(40, 118, 126, &qr_payload);
     }
 
     match ui.qr_mode {
         QrMode::Wifi => {
-            canvas.draw_text_centered(bold, 14.5, 144, 344, pal.text_primary, "Scan to Join Wi-Fi");
-            let ssid_line = truncate_chars(&format!("SSID: {}", snap.ssid), 28);
-            let pass_line = truncate_chars(&format!("Pass: {}", snap.password), 28);
-            canvas.draw_text_centered(regular, 13.5, 144, 372, pal.text_secondary, &ssid_line);
-            canvas.draw_text_centered(regular, 13.5, 144, 396, pal.text_muted, &pass_line);
-        }
-        QrMode::WebUi => {
-            canvas.draw_text_centered(bold, 14.5, 144, 344, pal.text_primary, "Open Web Remote");
-            canvas.draw_text_centered(bold, 14.5, 144, 373, pal.accent, &snap.webui_url);
+            canvas.draw_text_centered(
+                bold,
+                14.0,
+                103,
+                272,
+                pal.text_primary,
+                &truncate_chars(&snap.ssid, 16),
+            );
             canvas.draw_text_centered(
                 regular,
                 12.5,
-                144,
-                398,
-                pal.text_muted,
-                "YouTube Remote, Hotspot & Logs",
+                103,
+                294,
+                pal.text_secondary,
+                &truncate_chars(&snap.password, 16),
             );
+            canvas.draw_text_centered(regular, 11.5, 103, 338, pal.text_muted, "Scan to connect");
         }
+        QrMode::WebUi => {
+            canvas.draw_text_centered(bold, 14.0, 103, 272, pal.text_primary, "Web Remote");
+            canvas.draw_text_centered(
+                bold,
+                12.0,
+                103,
+                294,
+                pal.accent,
+                &truncate_chars(&snap.webui_url.replace("http://", ""), 18),
+            );
+            canvas.draw_text_centered(regular, 11.5, 103, 338, pal.text_muted, "Remote & Logs");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_center_vehicle_stage(
+    fonts: &HudFonts,
+    canvas: &mut Canvas<'_>,
+    snap: &HudSnapshot,
+    ui: &HudUiState,
+    pal: &Palette,
+    hero: Option<(u32, u32, &[u8])>,
+    anim_t: f32,
+    now: Instant,
+) {
+    let regular = fonts.regular();
+    let bold = fonts.bold();
+    let stage_clip = Rect {
+        x: 200,
+        y: 56,
+        w: 400,
+        h: 262,
+    };
+    let festival = ui.festival_override.resolve();
+    let revving = ui.car_rev_until.is_some_and(|u| now < u);
+
+    // 1. Background festival ambiance (behind the MG3)
+    match festival {
+        FestivalTheme::NewYear => draw_newyear_fireworks(canvas, stage_clip, anim_t, ui.night_mode),
+        FestivalTheme::LoyKrathong => {
+            draw_loy_krathong_lanterns(canvas, stage_clip, anim_t, ui.night_mode)
+        }
+        FestivalTheme::Halloween => {
+            draw_halloween_backdrop(canvas, stage_clip, anim_t, ui.night_mode)
+        }
+        _ => {}
+    }
+
+    // 2. Frameless 2019 MG3 Arctic White / Gloss Black Roof
+    if let Some((w, h, rgb)) = hero {
+        canvas.blit_rgb_rounded(
+            Rect {
+                x: 204,
+                y: 90,
+                w: 392,
+                h: 220,
+            },
+            0.0,
+            w,
+            h,
+            rgb,
+        );
+    }
+
+    // 3. Living Headlights (Night: glowing xenon beams; Tap car: Nano Banana headlights + boost!)
+    draw_mg3_headlights(canvas, stage_clip, ui.night_mode, revving, anim_t);
+
+    // 4. Foreground festival elements (Santa hat, fairy lights, snow, droplets, confetti, bats)
+    match festival {
+        FestivalTheme::Christmas => {
+            draw_christmas_fairy_lights(canvas, stage_clip, anim_t, ui.night_mode);
+            draw_santa_hat_on_mg3(canvas, stage_clip, anim_t);
+            draw_falling_snow(canvas, stage_clip, anim_t, ui.night_mode);
+        }
+        FestivalTheme::NewYear => draw_newyear_confetti(canvas, stage_clip, anim_t),
+        FestivalTheme::Songkran => {
+            draw_songkran_droplets(canvas, stage_clip, anim_t, ui.night_mode)
+        }
+        FestivalTheme::Halloween => draw_halloween_bats(canvas, stage_clip, anim_t),
+        FestivalTheme::Clean | FestivalTheme::Auto => {
+            draw_ambient_studio_motes(canvas, stage_clip, anim_t, ui.night_mode);
+        }
+        FestivalTheme::LoyKrathong => {}
+    }
+
+    // 5. Minimal vehicle caption (no frame)
+    let caption = match festival {
+        FestivalTheme::Christmas => "MG 3  ·  2019  ·  MERRY CHRISTMAS",
+        FestivalTheme::NewYear => "MG 3  ·  2019  ·  HAPPY NEW YEAR",
+        FestivalTheme::Songkran => "MG 3  ·  2019  ·  HAPPY SONGKRAN",
+        FestivalTheme::LoyKrathong => "MG 3  ·  2019  ·  LOY KRATHONG",
+        FestivalTheme::Halloween => "MG 3  ·  2019  ·  HAPPY HALLOWEEN",
+        FestivalTheme::Clean | FestivalTheme::Auto => "MG 3  ·  2019  ·  ARCTIC WHITE",
+    };
+    canvas.draw_text_centered(bold, 10.5, 400, 68, pal.text_muted, caption);
+
+    // 6. Borderless floating status pill below the car
+    let pill = Rect {
+        x: 280,
+        y: 326,
+        w: 240,
+        h: 28,
+    };
+    canvas.fill_rounded_rect(
+        pill.x,
+        pill.y,
+        pill.w,
+        pill.h,
+        14.0,
+        if ui.night_mode {
+            [18, 19, 23]
+        } else {
+            [255, 255, 255]
+        },
+    );
+    let dot_col = if snap.aa_session_connected || snap.bt_connected {
+        pal.ok
+    } else if snap.aa_state == "connecting" || snap.aa_state == "handshaking" {
+        pal.warn
+    } else {
+        pal.accent
+    };
+    canvas.fill_rounded_rect(pill.x + 14, pill.y + 11, 6, 6, 3.0, dot_col);
+    let pill_txt = if snap.aa_session_connected {
+        "Android Auto Active".to_string()
+    } else if snap.bt_connected {
+        "Bluetooth Linked · Ready".to_string()
+    } else if snap.bt_ready {
+        "Ready · Wireless AA".to_string()
+    } else {
+        "CarPlay Link Active".to_string()
+    };
+    canvas.draw_text_centered(regular, 12.0, 406, 344, pal.text_primary, &pill_txt);
+}
+
+#[inline]
+fn hash01(seed: u32) -> f32 {
+    let mut x = seed.wrapping_mul(0x9E37_79B9);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 13;
+    (x & 0x00FF_FFFF) as f32 / 16_777_216.0
+}
+
+fn draw_mg3_headlights(
+    canvas: &mut Canvas<'_>,
+    clip: Rect,
+    night_mode: bool,
+    boosted: bool,
+    t: f32,
+) {
+    // 2019 MG3 projector lens coordinates (when blitted at x=204, y=90, w=392, h=220)
+    let right_lens = (368.0_f32, 206.0_f32); // closer headlight
+    let left_lens = (238.0_f32, 202.0_f32); // far-side headlight
+
+    if !night_mode && !boosted {
+        // Subtle crisp white LED DRL signature in daytime
+        canvas.fill_radial_glow(
+            right_lens.0,
+            right_lens.1,
+            10.0,
+            [255, 255, 255],
+            0.28,
+            clip,
+        );
+        canvas.fill_radial_glow(left_lens.0, left_lens.1, 8.0, [255, 255, 255], 0.22, clip);
+        return;
+    }
+
+    // Gentle living breathing shimmer (brighter high-beam xenon boost when car is tapped!)
+    let boost_mul = if boosted { 1.38 } else { 1.0 };
+    let pulse = (0.90 + 0.10 * (t * 1.5).sin()) * boost_mul;
+
+    // Volumetric xenon headlight cones projecting forward-left along (-0.91, +0.41)
+    let dir_x = -0.91_f32;
+    let dir_y = 0.41_f32;
+    for &(ox, oy, max_len, spread, strength) in &[
+        (
+            right_lens.0,
+            right_lens.1,
+            175.0_f32,
+            0.34_f32,
+            0.46_f32 * pulse,
+        ),
+        (
+            left_lens.0,
+            left_lens.1,
+            115.0_f32,
+            0.36_f32,
+            0.36_f32 * pulse,
+        ),
+    ] {
+        let min_x = ((ox - max_len) as i32).max(clip.x);
+        let max_x = ((ox + 12.0) as i32).min(clip.x + clip.w - 1);
+        let min_y = ((oy - 24.0) as i32).max(clip.y);
+        let max_y = ((oy + max_len * 0.72) as i32).min(clip.y + clip.h - 1);
+        for py in min_y..=max_y {
+            let dy = py as f32 - oy;
+            for px in min_x..=max_x {
+                let dx = px as f32 - ox;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist < 2.0 || dist > max_len {
+                    continue;
+                }
+                let along = (dx * dir_x + dy * dir_y) / dist;
+                if along <= 0.72 {
+                    continue;
+                }
+                let ang = (1.0 - along) / spread;
+                if ang >= 1.0 {
+                    continue;
+                }
+                let angular_falloff = (1.0 - ang).powi(2);
+                let dist_falloff = (1.0 - dist / max_len).powf(1.55);
+                let v = strength * angular_falloff * dist_falloff;
+                if v > 0.008 {
+                    let col = if ang < 0.35 {
+                        [255, 250, 232] // warm xenon core
+                    } else {
+                        [198, 224, 255] // crisp LED ice edge
+                    };
+                    canvas.add_px(px, py, col, v);
+                }
+            }
+        }
+    }
+
+    // Bright LED projector bloom & DRL boomerang signature
+    canvas.fill_radial_glow(
+        right_lens.0,
+        right_lens.1,
+        24.0,
+        [215, 234, 255],
+        0.55 * pulse,
+        clip,
+    );
+    canvas.fill_radial_glow(
+        right_lens.0,
+        right_lens.1,
+        9.0,
+        [255, 253, 242],
+        0.92 * pulse,
+        clip,
+    );
+    canvas.fill_radial_glow(
+        left_lens.0,
+        left_lens.1,
+        18.0,
+        [215, 234, 255],
+        0.48 * pulse,
+        clip,
+    );
+    canvas.fill_radial_glow(
+        left_lens.0,
+        left_lens.1,
+        7.0,
+        [255, 253, 242],
+        0.85 * pulse,
+        clip,
+    );
+
+    // Subtle LED DRL eyebrow sweep on closer headlight
+    canvas.draw_line_alpha_clipped(
+        332.0,
+        214.0,
+        368.0,
+        213.0,
+        1.8,
+        [232, 244, 255],
+        0.75 * pulse,
+        clip,
+    );
+    canvas.draw_line_alpha_clipped(
+        368.0,
+        213.0,
+        391.0,
+        193.0,
+        1.6,
+        [232, 244, 255],
+        0.65 * pulse,
+        clip,
+    );
+
+    // Soft light reflection pool on the dark studio floor ahead of the bumper
+    canvas.fill_radial_glow(244.0, 282.0, 56.0, [210, 228, 255], 0.16 * pulse, clip);
+}
+
+fn draw_christmas_fairy_lights(canvas: &mut Canvas<'_>, clip: Rect, t: f32, night_mode: bool) {
+    // Graceful catenary wire across top of stage (x=206..594, y=74..86)
+    let wire_col = if night_mode {
+        [52, 56, 66]
+    } else {
+        [156, 162, 174]
+    };
+    let steps = 28;
+    let mut prev = (206.0_f32, 74.0_f32);
+    for i in 1..=steps {
+        let u = i as f32 / steps as f32;
+        let x = 206.0 + u * 388.0;
+        let sag = (u * std::f32::consts::PI).sin() * 11.0;
+        let y = 74.0 + sag;
+        canvas.draw_line_alpha_clipped(prev.0, prev.1, x, y, 1.1, wire_col, 0.75, clip);
+        prev = (x, y);
+    }
+
+    let palette: [[u8; 3]; 4] = [
+        [255, 206, 84],  // warm gold
+        [255, 74, 74],   // crimson red
+        [56, 224, 134],  // emerald
+        [116, 202, 255], // ice blue
+    ];
+    let bulbs = 13usize;
+    for i in 0..bulbs {
+        let u = (i as f32 + 0.5) / bulbs as f32;
+        let bx = 206.0 + u * 388.0;
+        let by = 74.0 + (u * std::f32::consts::PI).sin() * 11.0 + 3.0;
+        let col = palette[i % palette.len()];
+        let twinkle = 0.45 + 0.55 * (0.5 + 0.5 * (t * 2.8 + i as f32 * 1.35).sin());
+        if night_mode {
+            canvas.fill_radial_glow(bx, by, 13.0, col, 0.52 * twinkle, clip);
+        } else {
+            canvas.fill_circle_alpha(bx, by, 5.5, col, 0.22 * twinkle, clip);
+        }
+        canvas.fill_circle_alpha(bx, by, 2.6, col, 0.95, clip);
+        canvas.fill_circle_alpha(
+            bx - 0.6,
+            by - 0.6,
+            1.0,
+            [255, 255, 255],
+            0.85 * twinkle,
+            clip,
+        );
+    }
+}
+
+fn draw_santa_hat_on_mg3(canvas: &mut Canvas<'_>, clip: Rect, t: f32) {
+    // Perched cleanly on the 2019 MG3's black roof (x=388..466, y=84..122)
+    let bob = (t * 2.4).sin() * 2.2;
+    let tip = (464.0_f32, 96.0 + bob);
+
+    // Subtle tight contact shadow directly under the fur brim along the roofline
+    canvas.fill_rounded_rect_alpha(
+        Rect {
+            x: 390,
+            y: 117,
+            w: 60,
+            h: 5,
+        },
+        2.5,
+        [0, 0, 0],
+        0.34,
+    );
+
+    // Main crimson velvet cone (left lit side + right shaded tail)
+    canvas.fill_triangle_clipped(
+        (392.0, 115.0),
+        (446.0, 113.0),
+        (423.0, 85.0),
+        [218, 28, 38],
+        1.0,
+        clip,
+    );
+    // Warm highlight on left slope of hat
+    canvas.fill_triangle_clipped(
+        (394.0, 115.0),
+        (418.0, 114.0),
+        (422.0, 86.0),
+        [242, 54, 62],
+        0.75,
+        clip,
+    );
+    // Flopping right tip curving toward pom-pom
+    canvas.fill_triangle_clipped((422.0, 85.0), (442.0, 104.0), tip, [182, 20, 30], 1.0, clip);
+    canvas.fill_circle_alpha(424.0, 88.0, 5.0, [224, 34, 44], 1.0, clip);
+
+    // Fluffy white fur brim hugging the MG3 roofline
+    let brim_puffs: [(f32, f32, f32); 7] = [
+        (392.0, 116.0, 5.2),
+        (401.0, 115.0, 5.8),
+        (411.0, 114.5, 6.0),
+        (421.0, 114.0, 6.0),
+        (431.0, 114.0, 5.8),
+        (440.0, 114.5, 5.5),
+        (448.0, 115.0, 5.0),
+    ];
+    for &(px, py, r) in &brim_puffs {
+        canvas.fill_circle_alpha(px, py + 1.2, r, [212, 218, 228], 0.95, clip);
+        canvas.fill_circle_alpha(px, py - 0.3, r * 0.92, [248, 250, 253], 1.0, clip);
+    }
+
+    // Soft white bobbing pom-pom at hat tip
+    canvas.fill_circle_alpha(tip.0, tip.1 + 1.0, 6.6, [212, 218, 228], 0.95, clip);
+    canvas.fill_circle_alpha(tip.0 - 0.5, tip.1 - 0.5, 5.8, [252, 253, 255], 1.0, clip);
+}
+
+fn draw_falling_snow(canvas: &mut Canvas<'_>, clip: Rect, t: f32, night_mode: bool) {
+    let flake_col = if night_mode {
+        [240, 246, 255]
+    } else {
+        [168, 188, 214] // cool winter-blue tint so snow stays visible on ceramic Day bg
+    };
+    let h = (clip.h - 14) as f32;
+    let w = clip.w as f32;
+    for i in 0..36u32 {
+        let sx = hash01(i * 17 + 3);
+        let sy = hash01(i * 31 + 7);
+        let layer = i % 3; // 0 = far, 1 = mid, 2 = near bokeh
+        let speed = match layer {
+            0 => 14.0 + hash01(i * 13 + 1) * 8.0,
+            1 => 22.0 + hash01(i * 13 + 1) * 10.0,
+            _ => 32.0 + hash01(i * 13 + 1) * 12.0,
+        };
+        let y_rel = (sy * h + t * speed) % h;
+        let py = clip.y as f32 + 12.0 + y_rel;
+        let sway = (t * (1.1 + 0.3 * layer as f32) + sx * 12.0).sin() * (5.0 + 3.0 * layer as f32);
+        let px = clip.x as f32 + ((sx * w + sway).rem_euclid(w));
+
+        let edge_fade = (y_rel / 22.0).min(1.0) * ((h - y_rel) / 26.0).min(1.0);
+        let (rad, alpha) = match layer {
+            0 => (1.1, 0.42 * edge_fade),
+            1 => (1.7, 0.68 * edge_fade),
+            _ => (2.4, 0.82 * edge_fade),
+        };
+        canvas.fill_circle_alpha(px, py, rad, flake_col, alpha, clip);
+    }
+}
+
+fn draw_newyear_fireworks(canvas: &mut Canvas<'_>, clip: Rect, t: f32, night_mode: bool) {
+    let bursts: [(f32, f32, f32, [u8; 3]); 3] = [
+        (256.0, 114.0, 0.0, [255, 214, 102]),  // champagne gold
+        (536.0, 106.0, 1.15, [152, 214, 255]), // silver-ice
+        (404.0, 94.0, 2.25, [255, 146, 178]),  // rose gold
+    ];
+    for &(cx, cy, phase, col) in &bursts {
+        let cycle = (t + phase) % 3.2;
+        if cycle > 2.2 {
+            continue;
+        }
+        let prog = cycle / 2.2;
+        let radius = 12.0 + prog * 46.0;
+        let fade = (1.0 - prog).powf(1.4);
+        if night_mode {
+            canvas.fill_radial_glow(cx, cy, radius * 0.7, col, 0.25 * fade, clip);
+        }
+        for s in 0..14u32 {
+            let ang = (s as f32 / 14.0) * std::f32::consts::TAU + phase;
+            let px = cx + ang.cos() * radius;
+            let py = cy + ang.sin() * radius + prog * prog * 14.0;
+            if night_mode {
+                canvas.fill_radial_glow(px, py, 5.0, col, 0.55 * fade, clip);
+            }
+            canvas.fill_circle_alpha(px, py, 1.8, col, 0.9 * fade, clip);
+        }
+    }
+}
+
+fn draw_newyear_confetti(canvas: &mut Canvas<'_>, clip: Rect, t: f32) {
+    let cols: [[u8; 3]; 4] = [
+        [255, 212, 92],
+        [255, 112, 148],
+        [114, 206, 255],
+        [248, 248, 252],
+    ];
+    let h = (clip.h - 14) as f32;
+    let w = clip.w as f32;
+    for i in 0..24u32 {
+        let sx = hash01(i * 23 + 5);
+        let sy = hash01(i * 41 + 9);
+        let y_rel = (sy * h + t * (18.0 + (i % 4) as f32 * 5.0)) % h;
+        let py = clip.y as f32 + 12.0 + y_rel;
+        let px = clip.x as f32 + ((sx * w + (t * 1.8 + sx * 10.0).sin() * 9.0).rem_euclid(w));
+        let edge_fade = (y_rel / 20.0).min(1.0) * ((h - y_rel) / 24.0).min(1.0);
+        canvas.fill_circle_alpha(
+            px,
+            py,
+            1.7,
+            cols[(i as usize) % cols.len()],
+            0.78 * edge_fade,
+            clip,
+        );
+    }
+}
+
+fn draw_songkran_droplets(canvas: &mut Canvas<'_>, clip: Rect, t: f32, night_mode: bool) {
+    let drop_col = if night_mode {
+        [120, 218, 255]
+    } else {
+        [38, 152, 232]
+    };
+    let h = (clip.h - 16) as f32;
+    let w = clip.w as f32;
+    for i in 0..28u32 {
+        let sx = hash01(i * 19 + 11);
+        let sy = hash01(i * 37 + 3);
+        let speed = 34.0 + hash01(i * 7 + 2) * 24.0;
+        let y_rel = (sy * h + t * speed) % h;
+        let py = clip.y as f32 + 12.0 + y_rel;
+        let px = clip.x as f32 + ((sx * w - t * 14.0).rem_euclid(w));
+        let fade = (y_rel / 18.0).min(1.0) * ((h - y_rel) / 22.0).min(1.0);
+        canvas.draw_line_alpha_clipped(
+            px,
+            py,
+            px + 3.0,
+            py - 6.0,
+            1.4,
+            drop_col,
+            0.72 * fade,
+            clip,
+        );
+        canvas.fill_circle_alpha(px, py, 1.6, [230, 248, 255], 0.8 * fade, clip);
+    }
+}
+
+fn draw_loy_krathong_lanterns(canvas: &mut Canvas<'_>, clip: Rect, t: f32, night_mode: bool) {
+    let h = (clip.h - 24) as f32;
+    let w = clip.w as f32;
+    for i in 0..9u32 {
+        let sx = hash01(i * 29 + 4);
+        let sy = hash01(i * 43 + 7);
+        let speed = 10.0 + (i % 3) as f32 * 4.5;
+        let y_rel = (sy * h + t * speed) % h;
+        // Drift gently UPWARD
+        let py = (clip.y + clip.h - 18) as f32 - y_rel;
+        let px = clip.x as f32 + 24.0 + sx * (w - 48.0) + (t * 0.9 + i as f32).sin() * 8.0;
+        let fade = (y_rel / 26.0).min(1.0) * ((h - y_rel) / 28.0).min(1.0);
+        let glow = 0.85 + 0.15 * (t * 3.1 + i as f32 * 1.7).sin();
+        if night_mode {
+            canvas.fill_radial_glow(px, py, 16.0, [255, 168, 56], 0.42 * fade * glow, clip);
+        }
+        canvas.fill_circle_alpha(px, py - 1.5, 4.2, [255, 188, 78], 0.88 * fade, clip);
+        canvas.fill_circle_alpha(px, py + 1.5, 2.2, [255, 240, 182], 0.95 * fade, clip);
+    }
+}
+
+fn draw_halloween_backdrop(canvas: &mut Canvas<'_>, clip: Rect, t: f32, night_mode: bool) {
+    if !night_mode {
+        return;
+    }
+    let pulse = 0.85 + 0.15 * (t * 1.2).sin();
+    canvas.fill_radial_glow(398.0, 140.0, 140.0, [118, 48, 178], 0.16 * pulse, clip);
+    canvas.fill_radial_glow(400.0, 294.0, 120.0, [255, 128, 32], 0.14 * pulse, clip);
+}
+
+fn draw_halloween_bats(canvas: &mut Canvas<'_>, clip: Rect, t: f32) {
+    let w = clip.w as f32;
+    for i in 0..5u32 {
+        let sy = 80.0 + hash01(i * 19 + 2) * 58.0;
+        let speed = 26.0 + (i % 3) as f32 * 9.0;
+        let px = clip.x as f32 + ((hash01(i * 31 + 1) * w + t * speed) % w);
+        let py = sy + (t * 2.4 + i as f32 * 1.6).sin() * 6.0;
+        let flap = (t * 11.0 + i as f32 * 2.1).sin() * 4.0;
+        let col = [26, 20, 34];
+        canvas.draw_line_alpha_clipped(px - 7.0, py - flap, px, py, 1.8, col, 0.88, clip);
+        canvas.draw_line_alpha_clipped(px, py, px + 7.0, py - flap, 1.8, col, 0.88, clip);
+    }
+}
+
+fn draw_ambient_studio_motes(canvas: &mut Canvas<'_>, clip: Rect, t: f32, night_mode: bool) {
+    let col = if night_mode {
+        [185, 206, 235]
+    } else {
+        [168, 176, 190]
+    };
+    let h = (clip.h - 20) as f32;
+    let w = clip.w as f32;
+    for i in 0..12u32 {
+        let sx = hash01(i * 29 + 13);
+        let sy = hash01(i * 47 + 5);
+        let y_rel = (sy * h + t * 5.5) % h;
+        let py = (clip.y + clip.h - 14) as f32 - y_rel;
+        let px = clip.x as f32 + ((sx * w + (t * 0.7 + i as f32).sin() * 6.0).rem_euclid(w));
+        let fade = (y_rel / 28.0).min(1.0) * ((h - y_rel) / 28.0).min(1.0);
+        canvas.fill_circle_alpha(px, py, 1.2, col, 0.28 * fade, clip);
     }
 }
 
@@ -1573,206 +2304,126 @@ fn draw_youtube_hero_card(
     let bold = fonts.bold();
     let pressed = ui.pressed == Some(HitTarget::CardYoutube);
 
-    let (bg_top, bg_bot) = match (ui.night_mode, pressed) {
-        (true, false) => ([44, 17, 29], [22, 10, 18]),
-        (true, true) => ([62, 22, 38], [36, 13, 24]),
-        (false, false) => ([255, 244, 245], [255, 228, 232]),
-        (false, true) => ([255, 228, 230], [254, 205, 211]),
+    let card_bg = if pressed {
+        pal.card_pressed
+    } else {
+        pal.card_bg
     };
-    let border_color = match (ui.night_mode, snap.yt_online || snap.yt_active) {
-        (true, true) => [239, 68, 68],
-        (true, false) => [159, 43, 56],
-        (false, true) => [220, 38, 38],
-        (false, false) => [248, 113, 113],
+    let border_color = if snap.yt_active {
+        pal.ok
+    } else {
+        pal.card_border
     };
-    canvas.fill_rounded_rect_grad(RECT_CARD_YOUTUBE, 16.0, bg_top, bg_bot);
-    canvas.stroke_rounded_rect(
+    canvas.fill_rounded_rect(
         RECT_CARD_YOUTUBE.x,
         RECT_CARD_YOUTUBE.y,
         RECT_CARD_YOUTUBE.w,
         RECT_CARD_YOUTUBE.h,
         16.0,
-        2.0,
-        border_color,
+        card_bg,
     );
-
-    // Left Theater Stage Inset + Oversized Vector YouTube Emblem
-    let stage = Rect {
-        x: 298,
-        y: 76,
-        w: 152,
-        h: 168,
-    };
-    let stage_bg = if ui.night_mode {
-        [18, 7, 14]
-    } else {
-        [254, 226, 226]
-    };
-    canvas.fill_rounded_rect(stage.x, stage.y, stage.w, stage.h, 14.0, stage_bg);
-    canvas.stroke_rounded_rect_alpha(stage, 14.0, 1.0, border_color, 0.28);
-
-    let glow = Rect {
-        x: 316,
-        y: 105,
-        w: 116,
-        h: 82,
-    };
-    canvas.fill_rounded_rect_alpha(
-        glow,
-        22.0,
-        [239, 68, 68],
-        if ui.night_mode { 0.24 } else { 0.16 },
-    );
-
-    let squircle = Rect {
-        x: 323,
-        y: 111,
-        w: 102,
-        h: 70,
-    };
-    canvas.fill_rounded_rect_grad(squircle, 18.0, [255, 31, 45], [204, 16, 27]);
-    canvas.stroke_rounded_rect_alpha(squircle, 18.0, 1.2, [255, 255, 255], 0.30);
-    canvas.draw_play_triangle_aa(377, 146, 33.0, 25.0, [255, 255, 255]);
-
     if snap.yt_active {
-        let lbl = "NOW PLAYING";
-        let lbl_w = measure_text(bold, 11.0, lbl).round() as i32;
-        let total_w = 8 + 6 + lbl_w;
-        let start_x = 374 - total_w / 2;
-        canvas.fill_rounded_rect(start_x, 210, 8, 8, 4.0, pal.ok);
-        canvas.draw_text(
-            bold,
-            11.0,
-            start_x + 14,
-            218,
-            if ui.night_mode {
-                [248, 250, 252]
-            } else {
-                [15, 23, 42]
-            },
-            lbl,
-        );
-    } else {
-        canvas.draw_text_centered(
-            bold,
-            11.0,
-            374,
-            218,
-            if ui.night_mode {
-                [248, 165, 175]
-            } else {
-                [153, 27, 27]
-            },
-            "CAR THEATRE",
+        canvas.stroke_rounded_rect(
+            RECT_CARD_YOUTUBE.x,
+            RECT_CARD_YOUTUBE.y,
+            RECT_CARD_YOUTUBE.w,
+            RECT_CARD_YOUTUBE.h,
+            16.0,
+            1.5,
+            border_color,
         );
     }
 
-    // Right Column: Brand Header, Status Pill, Live Subtext & Red CTA Pill
-    canvas.draw_text(bold, 27.0, 468, 105, pal.text_primary, "YouTube");
-    let (tag_bg, tag_fg, tag_text) = if snap.yt_active {
-        (
-            if snap.yt_playing { pal.ok } else { pal.warn },
-            [255, 255, 255],
-            "NOW PLAYING",
-        )
-    } else if snap.yt_online && snap.bt_pan_connected {
-        (pal.accent_soft, pal.ok, "BT NET READY")
-    } else if snap.yt_online {
-        (pal.accent_soft, pal.accent, "HOTSPOT READY")
-    } else if snap.bt_pan_connected {
-        (
-            if ui.night_mode {
-                [66, 48, 14]
-            } else {
-                [254, 243, 199]
-            },
-            pal.warn,
-            "CHECKING NET",
-        )
-    } else {
-        (
-            if ui.night_mode {
-                [68, 28, 36]
-            } else {
-                [254, 226, 226]
-            },
-            if ui.night_mode {
-                [252, 165, 165]
-            } else {
-                pal.danger
-            },
-            "OFFLINE",
-        )
+    // Top minimal emblem stage inside Right Wing (x=626..768, y=76..168)
+    let stage = Rect {
+        x: 626,
+        y: 76,
+        w: 142,
+        h: 92,
     };
-    draw_pill_right(canvas, bold, 762, 82, 24, 12.0, tag_bg, tag_fg, tag_text);
-
-    let yt_sub1 = if snap.yt_active {
-        snap.yt_title
-            .as_deref()
-            .unwrap_or("YouTube Playing")
-            .to_string()
-    } else if snap.yt_online {
-        format!("Internet: {}", snap.yt_net_source)
-    } else if snap.bt_pan_connected {
-        "BT PAN linked — checking net".into()
-    } else if snap.bt_pan_last_error.is_some() {
-        "BT Tethering issue — tap for details".into()
+    let stage_bg = if ui.night_mode {
+        [24, 26, 31]
     } else {
-        "Built-in Video Browser (Zero App)".into()
+        [242, 243, 247]
+    };
+    canvas.fill_rounded_rect(stage.x, stage.y, stage.w, stage.h, 12.0, stage_bg);
+    canvas.fill_rounded_rect(663, 98, 68, 48, 12.0, [229, 57, 53]);
+    canvas.draw_play_triangle_aa(699, 122, 20.0, 16.0, [255, 255, 255]);
+
+    canvas.draw_text_centered(bold, 18.0, 697, 202, pal.text_primary, "YouTube");
+    let yt_sub1 = if snap.yt_active {
+        truncate_chars(snap.yt_title.as_deref().unwrap_or("Now Playing"), 17)
+    } else if snap.yt_online {
+        truncate_chars(&snap.yt_net_source, 17)
+    } else if snap.bt_pan_connected {
+        "Checking Net…".into()
+    } else {
+        "Offline".into()
     };
     let yt_sub2 = if snap.yt_active {
         if snap.yt_playing {
-            "Playing now — tap for controls"
+            "Playing now"
         } else {
-            "Paused — tap to resume or browse"
+            "Paused"
         }
     } else if snap.yt_online {
-        "Search videos, Thai hits & autoplay"
+        "Thai & EN Search"
     } else {
-        "Enable phone BT Tethering or Hotspot"
+        "Enable BT Net"
     };
-    canvas.draw_text(
+    canvas.draw_text_centered(
         regular,
-        14.5,
-        468,
-        136,
-        pal.text_secondary,
-        &truncate_chars(&yt_sub1, 31),
+        12.0,
+        697,
+        226,
+        if snap.yt_active || snap.yt_online {
+            pal.ok
+        } else {
+            pal.text_secondary
+        },
+        &yt_sub1,
     );
-    canvas.draw_text(regular, 13.0, 468, 159, pal.text_muted, yt_sub2);
+    canvas.draw_text_centered(regular, 11.5, 697, 248, pal.text_muted, yt_sub2);
 
+    // Pure White / Obsidian Tesla CTA Pill (x=628..766, y=302..344)
     let cta = Rect {
-        x: 468,
-        y: 184,
-        w: 228,
+        x: 628,
+        y: 302,
+        w: 138,
         h: 42,
     };
-    canvas.fill_rounded_rect_grad(cta, 11.0, [225, 29, 46], [200, 20, 35]);
-    canvas.stroke_rounded_rect_alpha(cta, 11.0, 1.0, [255, 255, 255], 0.22);
-    canvas.draw_play_triangle_aa(493, 205, 14.0, 11.0, [255, 255, 255]);
-    let cta_label = if snap.yt_active {
-        "Open Player & Queue"
+    let (cta_bg, cta_fg) = if ui.night_mode {
+        ([245, 245, 247], [11, 12, 14])
     } else {
-        "Browse & Watch"
+        ([20, 21, 25], [255, 255, 255])
     };
-    canvas.draw_text(bold, 14.5, 510, 210, [255, 255, 255], cta_label);
+    canvas.fill_rounded_rect(cta.x, cta.y, cta.w, cta.h, 11.0, cta_bg);
+    canvas.draw_play_triangle_aa(662, 323, 12.0, 9.0, cta_fg);
+    let cta_label = if snap.yt_active { "Player" } else { "Watch" };
+    canvas.draw_text(bold, 13.5, 678, 328, cta_fg, cta_label);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_main_cards(
     fonts: &HudFonts,
     canvas: &mut Canvas<'_>,
     snap: &HudSnapshot,
     ui: &HudUiState,
     pal: &Palette,
+    hero: Option<(u32, u32, &[u8])>,
+    anim_t: f32,
     now: Instant,
 ) {
     let regular = fonts.regular();
     let bold = fonts.bold();
 
-    // 1. Full-width Top Hero Banner: Built-in YouTube (Zero Phone App)
+    // 1. Center Vehicle Showcase: 2019 MG3 Arctic White / Gloss Black Roof + Living Effects
+    draw_center_vehicle_stage(fonts, canvas, snap, ui, pal, hero, anim_t, now);
+
+    // 2. Right Wing: Built-in YouTube Media Card
     draw_youtube_hero_card(fonts, canvas, snap, ui, pal);
 
-    // 2. Compact Bottom Row Tile 1: Display Preset (x=284..440, y=272..430)
+    // 3. Bottom Cockpit Dock — Tile 1: Display Preset (x=18..262, y=384..460)
     draw_card_chrome(
         canvas,
         RECT_CARD_DISPLAY,
@@ -1780,50 +2431,51 @@ fn draw_main_cards(
         false,
         pal,
     );
-    draw_display_icon(canvas, 308, 300, pal.ok);
-    canvas.draw_text(bold, 15.5, 330, 305, pal.text_primary, "Display");
+    canvas.fill_rounded_rect(34, 401, 7, 7, 3.5, pal.accent);
+    canvas.draw_text(bold, 11.5, 48, 409, pal.text_secondary, "Display");
+    let rail_tag = if snap.margin_px > 0 {
+        "Right Rail"
+    } else {
+        "Full"
+    };
     canvas.draw_text(
         bold,
         15.0,
-        298,
-        342,
+        34,
+        433,
         pal.text_primary,
-        &format!("{}x{}", snap.screen_w, snap.screen_h),
+        &format!("{}x{} · {rail_tag}", snap.screen_w, snap.screen_h),
     );
-    let rail_tag = if snap.margin_px > 0 { "Right" } else { "Full" };
-    let aa_sub = format!("{}dpi · {rail_tag}", snap.aa_dpi);
-    canvas.draw_text(regular, 11.5, 298, 366, pal.text_muted, &aa_sub);
-    if let Some(secs) = ui.display_apply_countdown_secs(now) {
-        let amber_bg = if ui.night_mode {
-            [66, 48, 14]
-        } else {
-            [254, 243, 199]
-        };
-        draw_pill_tag(
-            canvas,
-            bold,
-            298,
-            392,
-            amber_bg,
-            pal.warn,
-            &format!("APPLY {secs}s"),
-        );
+    let disp_sub = if let Some(secs) = ui.display_apply_countdown_secs(now) {
+        format!("Applying in {secs}s…")
     } else {
-        draw_pill_tag(canvas, bold, 298, 392, pal.pill_bg, pal.ok, "TAP PRESET");
-    }
+        format!("{} DPI · Tap to cycle", snap.aa_dpi)
+    };
+    canvas.draw_text(
+        regular,
+        11.5,
+        34,
+        451,
+        if ui.display_apply_countdown_secs(now).is_some() {
+            pal.warn
+        } else {
+            pal.text_muted
+        },
+        &disp_sub,
+    );
 
-    // 3. Compact Bottom Row Tile 2: System Health -> Diagnostics (x=454..610, y=272..430)
+    // 4. Bottom Cockpit Dock — Tile 2: System Health -> Diagnostics (x=278..522, y=384..460)
     let temp_txt = snap
         .cpu_temp_c
         .map(|t| format!("{t:.1}°C"))
-        .unwrap_or_else(|| "n/a".into());
+        .unwrap_or_else(|| "--°C".into());
     let pan_txt = if snap.bt_pan_connected {
         snap.bt_pan_iface.as_deref().unwrap_or("bnep0")
+    } else if snap.bt_connected {
+        "BT Linked"
     } else {
-        "off"
+        "BT Standby"
     };
-    let health_line1 = format!("Temp: {temp_txt} · {}", snap.usb_role);
-    let health_line2 = format!("BT: {pan_txt} · {}", snap.aa_state);
     draw_card_chrome(
         canvas,
         RECT_CARD_HEALTH,
@@ -1831,35 +2483,27 @@ fn draw_main_cards(
         false,
         pal,
     );
-    draw_pulse_icon(canvas, 478, 300, pal.ok);
-    canvas.draw_text(bold, 15.5, 500, 305, pal.text_primary, "Health");
+    canvas.fill_rounded_rect(294, 401, 7, 7, 3.5, pal.ok);
+    canvas.draw_text(bold, 11.5, 308, 409, pal.text_secondary, "System Health");
     canvas.draw_text(
-        regular,
-        13.0,
-        468,
-        342,
-        pal.text_secondary,
-        &truncate_chars(&health_line1, 18),
-    );
-    canvas.draw_text(
-        regular,
-        12.5,
-        468,
-        366,
-        pal.text_muted,
-        &truncate_chars(&health_line2, 18),
-    );
-    draw_pill_tag(
-        canvas,
         bold,
-        468,
-        392,
-        pal.pill_bg,
-        pal.text_secondary,
-        "DIAGNOSTICS",
+        15.0,
+        294,
+        433,
+        pal.text_primary,
+        &truncate_chars(&format!("{temp_txt} · {pan_txt}"), 24),
+    );
+    let band_lbl = format!("{} ch{}", snap.wifi_band.to_uppercase(), snap.wifi_channel);
+    canvas.draw_text(
+        regular,
+        11.5,
+        294,
+        451,
+        pal.text_muted,
+        &truncate_chars(&format!("{band_lbl} · Tap Diagnostics"), 28),
     );
 
-    // 4. Compact Bottom Row Tile 3: Restart Bridge (2-tap 5s safety confirm, x=624..780)
+    // 5. Bottom Cockpit Dock — Tile 3: Restart Bridge (2-tap 5s safety confirm, x=538..782)
     let countdown = ui.restart_countdown_secs(now);
     let armed = countdown.is_some();
     draw_card_chrome(
@@ -1869,31 +2513,43 @@ fn draw_main_cards(
         armed,
         pal,
     );
-    draw_restart_icon(canvas, 648, 300, if armed { pal.danger } else { pal.warn });
+    canvas.fill_rounded_rect(
+        554,
+        401,
+        7,
+        7,
+        3.5,
+        if armed { pal.danger } else { pal.warn },
+    );
     if let Some(secs) = countdown {
-        canvas.draw_text(bold, 15.5, 670, 305, pal.danger, "Confirm?");
+        canvas.draw_text(bold, 11.5, 568, 409, pal.danger, "Confirm Restart");
         canvas.draw_text(
             bold,
-            13.5,
-            638,
-            342,
+            15.0,
+            554,
+            433,
             pal.text_primary,
-            &format!("Tap in {secs}s"),
+            &format!("Tap again in {secs}s"),
         );
         canvas.draw_text(
             regular,
-            12.5,
-            638,
-            366,
+            11.5,
+            554,
+            451,
             pal.text_secondary,
-            "Resets USB & link",
+            "Soft resets USB & bridge",
         );
-        draw_pill_tag(canvas, bold, 638, 392, pal.danger, [255, 255, 255], "ARMED");
     } else {
-        canvas.draw_text(bold, 15.5, 670, 305, pal.text_primary, "Restart");
-        canvas.draw_text(regular, 13.0, 638, 342, pal.text_secondary, "USB & Bridge");
-        canvas.draw_text(regular, 12.5, 638, 366, pal.text_muted, "2-tap confirm");
-        draw_pill_tag(canvas, bold, 638, 392, pal.pill_bg, pal.warn, "RECOVERY");
+        canvas.draw_text(bold, 11.5, 568, 409, pal.text_secondary, "Restart Bridge");
+        canvas.draw_text(bold, 15.0, 554, 433, pal.text_primary, "Tap Twice");
+        canvas.draw_text(
+            regular,
+            11.5,
+            554,
+            451,
+            pal.text_muted,
+            "Safe 5s recovery confirm",
+        );
     }
 }
 
@@ -3439,17 +4095,10 @@ fn draw_card_chrome(canvas: &mut Canvas<'_>, r: Rect, pressed: bool, danger: boo
     } else {
         pal.card_bg
     };
-    let border = if danger { pal.danger } else { pal.card_border };
     canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 14.0, bg);
-    canvas.stroke_rounded_rect(
-        r.x,
-        r.y,
-        r.w,
-        r.h,
-        14.0,
-        if danger { 2.0 } else { 1.2 },
-        border,
-    );
+    if danger {
+        canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 14.0, 1.8, pal.danger);
+    }
 }
 
 fn draw_pill_tag(
@@ -3508,12 +4157,14 @@ pub(crate) fn resolve_glyph(fonts: FontPair<'_>, ch: char) -> (&FontRef<'static>
     (fonts.primary, p_gid, false)
 }
 
+#[allow(dead_code)]
 fn draw_display_icon(canvas: &mut Canvas<'_>, cx: i32, cy: i32, color: [u8; 3]) {
     canvas.stroke_rounded_rect(cx - 14, cy - 11, 28, 19, 3.5, 2.2, color);
     canvas.fill_rect(cx - 3, cy + 9, 6, 4, color);
     canvas.fill_rect(cx - 9, cy + 12, 18, 2, color);
 }
 
+#[allow(dead_code)]
 fn draw_pulse_icon(canvas: &mut Canvas<'_>, cx: i32, cy: i32, color: [u8; 3]) {
     canvas.stroke_rounded_rect(cx - 14, cy - 12, 28, 24, 6.0, 2.0, color);
     let pts = [
@@ -3529,6 +4180,7 @@ fn draw_pulse_icon(canvas: &mut Canvas<'_>, cx: i32, cy: i32, color: [u8; 3]) {
     }
 }
 
+#[allow(dead_code)]
 fn draw_restart_icon(canvas: &mut Canvas<'_>, cx: i32, cy: i32, color: [u8; 3]) {
     canvas.draw_arc(cx, cy, 12.0, 2.5, -0.4, 4.3, color);
     canvas.draw_line(cx + 11, cy - 7, cx + 11, cy - 1, 2.2, color);
@@ -3563,6 +4215,163 @@ impl<'a> Canvas<'a> {
         for (dst, &src) in self.rgb[idx..idx + 3].iter_mut().zip(&color) {
             let v = *dst as f32 * inv + src as f32 * alpha;
             *dst = v.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    #[inline]
+    fn add_px(&mut self, x: i32, y: i32, color: [u8; 3], intensity: f32) {
+        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || intensity <= 0.002 {
+            return;
+        }
+        let idx = (y as usize * self.w + x as usize) * 3;
+        for (dst, &src) in self.rgb[idx..idx + 3].iter_mut().zip(&color) {
+            let v = *dst as f32 + src as f32 * intensity;
+            *dst = v.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    fn fill_circle_alpha(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        color: [u8; 3],
+        alpha: f32,
+        clip: Rect,
+    ) {
+        if alpha <= 0.002 || r <= 0.0 {
+            return;
+        }
+        let x0 = ((cx - r - 1.0).floor() as i32).max(clip.x).max(0);
+        let y0 = ((cy - r - 1.0).floor() as i32).max(clip.y).max(0);
+        let x1 = ((cx + r + 1.0).ceil() as i32)
+            .min(clip.x + clip.w - 1)
+            .min(self.w as i32 - 1);
+        let y1 = ((cy + r + 1.0).ceil() as i32)
+            .min(clip.y + clip.h - 1)
+            .min(self.h as i32 - 1);
+        for py in y0..=y1 {
+            let dy = py as f32 + 0.5 - cy;
+            for px in x0..=x1 {
+                let dx = px as f32 + 0.5 - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_px(px, py, color, alpha * cov);
+                }
+            }
+        }
+    }
+
+    fn fill_radial_glow(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        color: [u8; 3],
+        peak_intensity: f32,
+        clip: Rect,
+    ) {
+        if peak_intensity <= 0.002 || r <= 0.5 {
+            return;
+        }
+        let x0 = ((cx - r).floor() as i32).max(clip.x).max(0);
+        let y0 = ((cy - r).floor() as i32).max(clip.y).max(0);
+        let x1 = ((cx + r).ceil() as i32)
+            .min(clip.x + clip.w - 1)
+            .min(self.w as i32 - 1);
+        let y1 = ((cy + r).ceil() as i32)
+            .min(clip.y + clip.h - 1)
+            .min(self.h as i32 - 1);
+        let inv_r = 1.0 / r;
+        for py in y0..=y1 {
+            let dy = py as f32 + 0.5 - cy;
+            for px in x0..=x1 {
+                let dx = px as f32 + 0.5 - cx;
+                let u = ((dx * dx + dy * dy).sqrt() * inv_r).min(1.0);
+                if u < 1.0 {
+                    let falloff = (1.0 - u) * (1.0 - u);
+                    self.add_px(px, py, color, peak_intensity * falloff);
+                }
+            }
+        }
+    }
+
+    fn fill_triangle_clipped(
+        &mut self,
+        p0: (f32, f32),
+        p1: (f32, f32),
+        p2: (f32, f32),
+        color: [u8; 3],
+        alpha: f32,
+        clip: Rect,
+    ) {
+        if alpha <= 0.002 {
+            return;
+        }
+        let min_x = (p0.0.min(p1.0).min(p2.0).floor() as i32).max(clip.x).max(0);
+        let max_x = (p0.0.max(p1.0).max(p2.0).ceil() as i32)
+            .min(clip.x + clip.w - 1)
+            .min(self.w as i32 - 1);
+        let min_y = (p0.1.min(p1.1).min(p2.1).floor() as i32).max(clip.y).max(0);
+        let max_y = (p0.1.max(p1.1).max(p2.1).ceil() as i32)
+            .min(clip.y + clip.h - 1)
+            .min(self.h as i32 - 1);
+        let edge = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| -> f32 {
+            (c.0 - a.0) * (b.1 - a.1) - (c.1 - a.1) * (b.0 - a.0)
+        };
+        let area = edge(p0, p1, p2);
+        if area.abs() < 1e-3 {
+            return;
+        }
+        let sign = area.signum();
+        for py in min_y..=max_y {
+            let fy = py as f32 + 0.5;
+            for px in min_x..=max_x {
+                let fx = px as f32 + 0.5;
+                let w0 = edge(p1, p2, (fx, fy)) * sign;
+                let w1 = edge(p2, p0, (fx, fy)) * sign;
+                let w2 = edge(p0, p1, (fx, fy)) * sign;
+                if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                    self.blend_px(px, py, color, alpha);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_line_alpha_clipped(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        color: [u8; 3],
+        alpha: f32,
+        clip: Rect,
+    ) {
+        let half = (thickness * 0.5).max(0.5);
+        let min_x = (x0.min(x1) - half - 1.0).floor() as i32;
+        let max_x = (x0.max(x1) + half + 1.0).ceil() as i32;
+        let min_y = (y0.min(y1) - half - 1.0).floor() as i32;
+        let max_y = (y0.max(y1) + half + 1.0).ceil() as i32;
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len2 = (dx * dx + dy * dy).max(1e-4);
+        for py in min_y.max(clip.y)..=max_y.min(clip.y + clip.h - 1) {
+            for px in min_x.max(clip.x)..=max_x.min(clip.x + clip.w - 1) {
+                let fx = px as f32 + 0.5;
+                let fy = py as f32 + 0.5;
+                let t = (((fx - x0) * dx + (fy - y0) * dy) / len2).clamp(0.0, 1.0);
+                let cx = x0 + t * dx;
+                let cy = y0 + t * dy;
+                let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+                let cov = (half + 0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_px(px, py, color, alpha * cov);
+                }
+            }
         }
     }
 
@@ -3609,6 +4418,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    #[allow(dead_code)]
     fn fill_rounded_rect_grad(
         &mut self,
         rect: Rect,
@@ -4103,6 +4913,7 @@ fn rounded_rect_params(rect: Rect, r: f32) -> (f32, f32, f32, f32, f32) {
 }
 
 #[inline]
+#[allow(dead_code)]
 fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     [
         (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t)
@@ -4740,13 +5551,15 @@ struct HudRenderSig {
     yt_thumb_seq: u64,
     yt_results_sig: Vec<(String, bool)>,
     pressed: Option<HitTarget>,
+    festival: FestivalTheme,
+    anim_tick: u64,
     restart_secs: Option<u64>,
     display_apply_secs: Option<u64>,
     feedback: Option<String>,
 }
 
 impl HudRenderSig {
-    fn from(snap: &HudSnapshot, ui: &HudUiState, now: Instant) -> Self {
+    fn from(snap: &HudSnapshot, ui: &HudUiState, now: Instant, started: Instant) -> Self {
         let diag = ui.page == HudPage::Diagnostics;
         let on_yt = ui.page == HudPage::Youtube;
         let on_ov = on_yt && ui.youtube_view == YoutubeView::Overlay;
@@ -4839,6 +5652,13 @@ impl HudRenderSig {
             yt_thumb_seq: if on_yt { snap.yt_thumb_seq } else { 0 },
             yt_results_sig,
             pressed: ui.pressed,
+            festival: ui.festival_override,
+            anim_tick: if ui.page == HudPage::Main {
+                now.saturating_duration_since(started).as_millis() as u64
+                    / ANIM_FRAME_INTERVAL.as_millis() as u64
+            } else {
+                0
+            },
             restart_secs: ui.restart_countdown_secs(now),
             display_apply_secs: ui.display_apply_countdown_secs(now),
             feedback,
@@ -5115,7 +5935,7 @@ pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) ->
                     continue;
                 }
 
-                let sig = HudRenderSig::from(&snap, &ui_copy, now);
+                let sig = HudRenderSig::from(&snap, &ui_copy, now, started);
                 let dirty =
                     ui_dirty || last_sig.as_ref() != Some(&sig) || encoder.cached_yuv.is_none();
 
@@ -5149,6 +5969,8 @@ pub fn spawn_hud(deps: HudActionDeps, ring: VideoRing, stop: Arc<AtomicBool>) ->
 
                 let wait_dt = if ui_interactive {
                     active_frame_dt
+                } else if ui_copy.page == HudPage::Main {
+                    ANIM_FRAME_INTERVAL
                 } else {
                     IDLE_FRAME_INTERVAL
                 };
@@ -5309,17 +6131,17 @@ mod tests {
         let mut ui = HudUiState::default();
         let t0 = Instant::now();
 
-        // Tap Web UI toggle
-        let _ = ui.on_touch(true, 200, 95, 800, 480, t0);
-        let (changed, act) = ui.on_touch(false, 200, 95, 800, 480, t0 + Duration::from_millis(40));
+        // Tap Web UI toggle (x=103..178, y=74..104)
+        let _ = ui.on_touch(true, 140, 88, 800, 480, t0);
+        let (changed, act) = ui.on_touch(false, 140, 88, 800, 480, t0 + Duration::from_millis(40));
         assert!(changed);
         assert_eq!(act, Some(HudAction::SwitchQr(QrMode::WebUi)));
         assert_eq!(ui.qr_mode, QrMode::WebUi);
 
-        // Tap Restart once -> arms 5s timer without firing RestartBridge
-        let _ = ui.on_touch(true, 650, 340, 800, 480, t0 + Duration::from_millis(100));
+        // Tap Restart once (x=538..782, y=384..460) -> arms 5s timer without firing RestartBridge
+        let _ = ui.on_touch(true, 660, 420, 800, 480, t0 + Duration::from_millis(100));
         let (changed, act) =
-            ui.on_touch(false, 650, 340, 800, 480, t0 + Duration::from_millis(140));
+            ui.on_touch(false, 660, 420, 800, 480, t0 + Duration::from_millis(140));
         assert!(changed);
         assert_eq!(act, None);
         assert!(ui
@@ -5327,19 +6149,19 @@ mod tests {
             .is_some());
 
         // Second tap within 5s -> triggers RestartBridge
-        let _ = ui.on_touch(true, 650, 340, 800, 480, t0 + Duration::from_secs(2));
-        let (_, act) = ui.on_touch(false, 650, 340, 800, 480, t0 + Duration::from_secs(2));
+        let _ = ui.on_touch(true, 660, 420, 800, 480, t0 + Duration::from_secs(2));
+        let (_, act) = ui.on_touch(false, 660, 420, 800, 480, t0 + Duration::from_secs(2));
         assert_eq!(act, Some(HudAction::RestartBridge));
 
-        // Expiry disarm check + Diagnostics roundtrip (Health tile at x=454..610, y=272..430)
-        let _ = ui.on_touch(true, 650, 340, 800, 480, t0 + Duration::from_secs(10));
-        let (_, _) = ui.on_touch(false, 650, 340, 800, 480, t0 + Duration::from_secs(10));
+        // Expiry disarm check + Diagnostics roundtrip (Health tile at x=278..522, y=384..460)
+        let _ = ui.on_touch(true, 660, 420, 800, 480, t0 + Duration::from_secs(10));
+        let (_, _) = ui.on_touch(false, 660, 420, 800, 480, t0 + Duration::from_secs(10));
         assert!(ui.restart_armed_until.is_some());
         assert!(ui.tick_timers(t0 + Duration::from_secs(16)));
         assert!(ui.restart_armed_until.is_none());
 
-        let _ = ui.on_touch(true, 532, 350, 800, 480, t0 + Duration::from_secs(17));
-        let (_, act) = ui.on_touch(false, 532, 350, 800, 480, t0 + Duration::from_secs(17));
+        let _ = ui.on_touch(true, 400, 420, 800, 480, t0 + Duration::from_secs(17));
+        let (_, act) = ui.on_touch(false, 400, 420, 800, 480, t0 + Duration::from_secs(17));
         assert_eq!(act, Some(HudAction::OpenDiagnostics));
         assert_eq!(ui.page, HudPage::Diagnostics);
 
@@ -5350,9 +6172,9 @@ mod tests {
         assert_eq!(act, Some(HudAction::CloseDiagnostics));
         assert_eq!(ui.page, HudPage::Main);
 
-        // Tap Display Preset (x=284..440, y=272..430) -> emits CycleDisplayPreset
-        let _ = ui.on_touch(true, 362, 350, 800, 480, t0 + Duration::from_secs(19));
-        let (_, act) = ui.on_touch(false, 362, 350, 800, 480, t0 + Duration::from_secs(19));
+        // Tap Display Preset (x=18..262, y=384..460) -> emits CycleDisplayPreset
+        let _ = ui.on_touch(true, 140, 420, 800, 480, t0 + Duration::from_secs(19));
+        let (_, act) = ui.on_touch(false, 140, 420, 800, 480, t0 + Duration::from_secs(19));
         assert_eq!(act, Some(HudAction::CycleDisplayPreset));
         assert_eq!(
             cycle_display_preset(800, 480, 30, 140, 80),
@@ -5396,22 +6218,29 @@ mod tests {
         let mut ui = HudUiState::default();
         let now = Instant::now();
 
-        // Day vs Night pixels differ cleanly, and Hero YouTube emblem renders crimson + white Play
+        // Day vs Night pixels differ cleanly, MG3 hero decodes, and Right-Wing YouTube emblem renders crimson + white Play
+        assert!(renderer.mg3_hero.is_some());
+        assert!(renderer.mg3_hero_day.is_some());
         ui.set_night_mode(true);
         let night_top_left = {
             let rgb = renderer.render(&snap, &ui, now);
             assert_eq!(rgb.len(), HUD_W * HUD_H * 3);
-            let crim_idx = (146 * HUD_W + 345) * 3;
+            if std::env::var_os("CP2AA_DUMP_HUD_PPM").is_some() {
+                let mut ppm = format!("P6\n{HUD_W} {HUD_H}\n255\n").into_bytes();
+                ppm.extend_from_slice(rgb);
+                let _ = std::fs::write("dist/hud-v0.8.17-night.ppm", ppm);
+            }
+            let crim_idx = (122 * HUD_W + 673) * 3;
             assert!(
-                rgb[crim_idx] > 180 && rgb[crim_idx + 1] < 60 && rgb[crim_idx + 2] < 60,
-                "expected crimson emblem at (345,146), got {:?}",
+                rgb[crim_idx] > 180 && rgb[crim_idx + 1] < 80 && rgb[crim_idx + 2] < 80,
+                "expected crimson emblem at (673,122), got {:?}",
                 &rgb[crim_idx..crim_idx + 3]
             );
-            let play_idx = (146 * HUD_W + 377) * 3;
+            let play_idx = (122 * HUD_W + 699) * 3;
             assert_eq!(
                 &rgb[play_idx..play_idx + 3],
                 &[255, 255, 255],
-                "expected crisp white Play triangle center at (377,146)"
+                "expected crisp white Play triangle center at (699,122)"
             );
             [
                 rgb[3 * 800 * 100 + 30],
@@ -5422,14 +6251,23 @@ mod tests {
         ui.set_night_mode(false);
         let day_top_left = {
             let rgb = renderer.render(&snap, &ui, now);
-            let crim_idx = (146 * HUD_W + 345) * 3;
+            if std::env::var_os("CP2AA_DUMP_HUD_PPM").is_some() {
+                let mut ppm = format!("P6\n{HUD_W} {HUD_H}\n255\n").into_bytes();
+                ppm.extend_from_slice(rgb);
+                let _ = std::fs::write("dist/hud-v0.8.17-day.ppm", ppm);
+            }
+            let crim_idx = (122 * HUD_W + 673) * 3;
             assert!(
-                rgb[crim_idx] > 180 && rgb[crim_idx + 1] < 60 && rgb[crim_idx + 2] < 60,
-                "expected crimson emblem in Day theme at (345,146), got {:?}",
+                rgb[crim_idx] > 180 && rgb[crim_idx + 1] < 80 && rgb[crim_idx + 2] < 80,
+                "expected crimson emblem in Day theme at (673,122), got {:?}",
                 &rgb[crim_idx..crim_idx + 3]
             );
-            let play_idx = (146 * HUD_W + 377) * 3;
-            assert_eq!(&rgb[play_idx..play_idx + 3], &[255, 255, 255]);
+            let play_idx = (122 * HUD_W + 699) * 3;
+            assert_eq!(
+                &rgb[play_idx..play_idx + 3],
+                &[255, 255, 255],
+                "expected crisp white Play triangle center in Day theme at (699,122)"
+            );
             [
                 rgb[3 * 800 * 100 + 30],
                 rgb[3 * 800 * 100 + 31],
@@ -5437,6 +6275,24 @@ mod tests {
             ]
         };
         assert_ne!(night_top_left, day_top_left);
+
+        // Optional animated Christmas sequence dump (16 frames Night + 16 frames Day) for visual inspection
+        if std::env::var_os("CP2AA_DUMP_HUD_PPM").is_some() {
+            ui.festival_override = FestivalTheme::Christmas;
+            for (tag, night) in [("night", true), ("day", false)] {
+                ui.set_night_mode(night);
+                for f in 0..16u64 {
+                    let t = now + Duration::from_millis(f * 160);
+                    let rgb = renderer.render(&snap, &ui, t);
+                    let mut ppm = format!("P6\n{HUD_W} {HUD_H}\n255\n").into_bytes();
+                    ppm.extend_from_slice(rgb);
+                    let _ = std::fs::write(format!("dist/hud-anim-{tag}-{f:02}.ppm"), ppm);
+                }
+            }
+            ui.festival_override = FestivalTheme::Auto;
+            ui.set_night_mode(true);
+            let _ = renderer.render(&snap, &ui, now);
+        }
 
         let mut enc = HudVideoEncoder::new(15).unwrap();
         enc.update_rgb(&renderer.rgb).unwrap();
@@ -5478,9 +6334,9 @@ mod tests {
         let mut ui = HudUiState::default();
         let t0 = Instant::now();
 
-        // Enter Diagnostics page (Health tile x=454..610, y=272..430)
-        let _ = ui.on_touch(true, 532, 350, 800, 480, t0);
-        let (_, act) = ui.on_touch(false, 532, 350, 800, 480, t0 + Duration::from_millis(30));
+        // Enter Diagnostics page (Health tile x=278..522, y=384..460)
+        let _ = ui.on_touch(true, 400, 420, 800, 480, t0);
+        let (_, act) = ui.on_touch(false, 400, 420, 800, 480, t0 + Duration::from_millis(30));
         assert_eq!(act, Some(HudAction::OpenDiagnostics));
         assert_eq!(ui.page, HudPage::Diagnostics);
 
@@ -5583,12 +6439,12 @@ mod tests {
             ..snap
         };
         assert_eq!(
-            HudRenderSig::from(&s1, &ui, now),
-            HudRenderSig::from(&s2, &ui, now)
+            HudRenderSig::from(&s1, &ui, now, now),
+            HudRenderSig::from(&s2, &ui, now, now)
         );
         assert_ne!(
-            HudRenderSig::from(&s2, &ui, now),
-            HudRenderSig::from(&s3, &ui, now)
+            HudRenderSig::from(&s2, &ui, now, now),
+            HudRenderSig::from(&s3, &ui, now, now)
         );
     }
 
@@ -5701,15 +6557,15 @@ mod tests {
         let (_, act) = ui.on_touch(false, 678, 452, 800, 480, t0 + Duration::from_millis(20));
         assert_eq!(act, None);
 
-        // Tap CardYoutube CTA (580, 205) and emblem (374, 146) on Home -> both open HudPage::Youtube (Browse)
-        let _ = ui.on_touch(true, 580, 205, 800, 480, t0 + Duration::from_millis(35));
-        let (_, act) = ui.on_touch(false, 580, 205, 800, 480, t0 + Duration::from_millis(45));
+        // Tap CardYoutube CTA (697, 323) and emblem (697, 122) on Home -> both open HudPage::Youtube (Browse)
+        let _ = ui.on_touch(true, 697, 323, 800, 480, t0 + Duration::from_millis(35));
+        let (_, act) = ui.on_touch(false, 697, 323, 800, 480, t0 + Duration::from_millis(45));
         assert_eq!(act, Some(HudAction::OpenYoutube));
         assert_eq!(ui.page, HudPage::Youtube);
         ui.page = HudPage::Main;
 
-        let _ = ui.on_touch(true, 374, 146, 800, 480, t0 + Duration::from_millis(50));
-        let (_, act) = ui.on_touch(false, 374, 146, 800, 480, t0 + Duration::from_millis(70));
+        let _ = ui.on_touch(true, 697, 122, 800, 480, t0 + Duration::from_millis(50));
+        let (_, act) = ui.on_touch(false, 697, 122, 800, 480, t0 + Duration::from_millis(70));
         assert_eq!(act, Some(HudAction::OpenYoutube));
         assert_eq!(ui.page, HudPage::Youtube);
         assert_eq!(ui.youtube_view, YoutubeView::Browse);
@@ -5919,8 +6775,8 @@ mod tests {
             ..HudSnapshot::default()
         };
         assert_eq!(
-            HudRenderSig::from(&p1, &loading_ui, now),
-            HudRenderSig::from(&p2, &loading_ui, now)
+            HudRenderSig::from(&p1, &loading_ui, now, now),
+            HudRenderSig::from(&p2, &loading_ui, now, now)
         );
 
         let mut ui = HudUiState {
@@ -6004,8 +6860,8 @@ mod tests {
             ..HudSnapshot::default()
         };
         assert_ne!(
-            HudRenderSig::from(&ts1, &ui, now),
-            HudRenderSig::from(&ts2, &ui, now)
+            HudRenderSig::from(&ts1, &ui, now, now),
+            HudRenderSig::from(&ts2, &ui, now, now)
         );
     }
 
@@ -6226,5 +7082,52 @@ mod tests {
         let (sub3, tip3) = youtube_empty_subtext(&online_err);
         assert_eq!(sub3, "search failed: timeout");
         assert_eq!(tip3, None);
+    }
+
+    #[test]
+    fn living_hud_festival_detection_and_animations_change_frames() {
+        assert_eq!(
+            detect_festival_for_month_day(12, 19),
+            FestivalTheme::Christmas
+        );
+        assert_eq!(
+            detect_festival_for_month_day(12, 31),
+            FestivalTheme::NewYear
+        );
+        assert_eq!(detect_festival_for_month_day(1, 2), FestivalTheme::NewYear);
+        assert_eq!(
+            detect_festival_for_month_day(4, 13),
+            FestivalTheme::Songkran
+        );
+        assert_eq!(
+            detect_festival_for_month_day(10, 31),
+            FestivalTheme::Halloween
+        );
+        assert_eq!(
+            detect_festival_for_month_day(11, 15),
+            FestivalTheme::LoyKrathong
+        );
+        assert_eq!(detect_festival_for_month_day(7, 4), FestivalTheme::Clean);
+
+        let mut ui = HudUiState::default();
+        let t0 = Instant::now();
+        assert_eq!(ui.festival_override, FestivalTheme::Auto);
+        // Tap center of the 2019 MG3 car stage to trigger wheel-spin + headlights-on drive animation
+        let _ = ui.on_touch(true, 400, 190, 800, 480, t0);
+        let (changed, act) = ui.on_touch(false, 400, 190, 800, 480, t0 + Duration::from_millis(40));
+        assert!(changed);
+        assert_eq!(act, None);
+        assert!(ui.car_rev_until.is_some());
+
+        // Two frames separated in time must differ (spinning wheels, headlights, snow, fairy lights)
+        let mut renderer = HudRenderer::new().unwrap();
+        let snap = HudSnapshot::default();
+        let f0 = renderer
+            .render(&snap, &ui, t0 + Duration::from_millis(100))
+            .to_vec();
+        let f1 = renderer
+            .render(&snap, &ui, t0 + Duration::from_millis(800))
+            .to_vec();
+        assert_ne!(f0, f1);
     }
 }

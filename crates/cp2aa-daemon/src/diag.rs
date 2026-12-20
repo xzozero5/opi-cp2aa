@@ -6,6 +6,8 @@ use std::process::Command;
 
 /// Commands whose output is captured into the bundle (best-effort; missing tools are noted).
 const COMMANDS: &[(&str, &[&str])] = &[
+    ("periodic health and link counters", &["cat", "/data/logs/CP2AA-HEALTH.log"]),
+    ("previous health counters", &["cat", "/data/logs/CP2AA-HEALTH.log.previous"]),
     ("persistent daemon log", &["cat", "/data/logs/CP2AA-DAEMON.log"]),
     ("previous daemon log", &["cat", "/data/logs/CP2AA-DAEMON.log.previous"]),
     ("boot diagnostics and storage", &["cat", "/data/logs/CP2AA-DIAG.txt"]),

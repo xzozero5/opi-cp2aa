@@ -2,231 +2,504 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>OPi-CP2AA v0.8.12</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>OPi-CP2AA v0.8.20</title>
 <style>
   :root {
     color-scheme: dark;
-    --bg:#0b111c; --card:#131d2e; --card2:#182438; --border:#24324a;
-    --ink:#f1f5f9; --mut:#94a3b8; --ok:#10b981; --warn:#f59e0b; --err:#ef4444; --acc:#3b82f6;
+    --bg: #000000;
+    --surface: #111214;
+    --surface-2: #191B1F;
+    --surface-3: #22252B;
+    --line: rgba(255, 255, 255, 0.08);
+    --line-strong: rgba(255, 255, 255, 0.16);
+    --ink: #F5F5F7;
+    --ink-2: #9A9FA8;
+    --ink-3: #636872;
+    --active-bg: #F5F5F7;
+    --active-ink: #0B0C0E;
+    --ok: #30D158;
+    --warn: #FF9F0A;
+    --err: #FF453A;
+    --blue: #0A84FF;
+    --radius-lg: 18px;
+    --radius-md: 12px;
+    --radius-sm: 9px;
   }
-  * { box-sizing:border-box; }
-  body { margin:0; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--ink); }
-  code, .mono, #log, #cplog { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
-  header { padding:14px 20px; background:#0f172a; border-bottom:1px solid var(--border); display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
-  header h1 { font-size:17px; margin:0; font-weight:700; letter-spacing:-.01em; }
-  .pill { padding:3px 10px; border-radius:999px; background:var(--card2); border:1px solid var(--border); color:var(--mut); font-size:12px; font-weight:600; }
-  .pill.live { color:var(--ok); border-color:rgba(16,185,129,.35); }
-  .pill.warn { color:var(--warn); border-color:rgba(245,158,11,.35); }
-  main { display:grid; grid-template-columns:1fr; gap:14px; padding:16px 20px 32px; max-width:1120px; margin:0 auto; }
-  @media (min-width:860px){ main.grid2 { grid-template-columns:1fr 1fr; } }
-  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }
-  .card.full { grid-column:1 / -1; }
-  .card h2 { font-size:12px; margin:0 0 12px; color:var(--mut); text-transform:uppercase; letter-spacing:.08em; }
-  .kpi-grid { display:grid; grid-template-columns:repeat(2, 1fr); gap:10px; }
-  .kpi { background:var(--card2); border:1px solid var(--border); border-radius:9px; padding:10px 12px; }
-  .kpi .k { font-size:11px; color:var(--mut); text-transform:uppercase; letter-spacing:.04em; }
-  .kpi .v { font-size:15px; font-weight:600; margin-top:2px; word-break:break-word; }
-  dl { display:grid; grid-template-columns:auto 1fr; gap:5px 12px; margin:0; font-size:13px; }
-  dt { color:var(--mut); } dd { margin:0; text-align:right; font-family:ui-monospace,monospace; }
-  button { font:inherit; font-weight:600; background:var(--card2); color:var(--ink); border:1px solid var(--border); border-radius:8px; padding:7px 12px; cursor:pointer; }
-  button:hover { border-color:var(--acc); }
-  button.go { background:rgba(16,185,129,.14); border-color:var(--ok); color:#d1fae5; }
-  button.acc { background:rgba(59,130,246,.16); border-color:var(--acc); color:#dbeafe; }
-  button.warn { border-color:var(--warn); color:#fef3c7; }
-  button.active { background:rgba(59,130,246,.28); border-color:var(--acc); color:#fff; }
-  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
-  label { color:var(--mut); font-size:13px; }
-  input,select { font:inherit; background:#0b111c; color:var(--ink); border:1px solid var(--border); border-radius:7px; padding:5px 8px; }
-  .yt-list { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:8px; margin-top:10px; }
-  .yt-item { text-align:left; display:flex; gap:10px; align-items:center; padding:8px; border-radius:9px; background:var(--card2); border:1px solid var(--border); cursor:pointer; }
-  .yt-item:hover { border-color:var(--acc); }
-  .yt-item img { width:84px; height:48px; object-fit:cover; border-radius:6px; background:#070b12; flex-shrink:0; }
-  .yt-item .title { font-weight:600; font-size:13px; color:var(--ink); line-height:1.25; }
-  .yt-item .sub { font-size:11.5px; color:var(--mut); margin-top:2px; }
-  details.adv { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:12px 16px; grid-column:1 / -1; }
-  details.adv > summary { cursor:pointer; font-weight:600; color:var(--mut); letter-spacing:.03em; user-select:none; }
-  details.adv[open] > summary { color:var(--ink); margin-bottom:14px; }
-  .adv-grid { display:grid; grid-template-columns:1fr; gap:14px; }
-  @media (min-width:900px){ .adv-grid { grid-template-columns:420px 1fr; } }
-  #log, #cplog { height:48vh; overflow:auto; background:#070b12; border:1px solid var(--border); border-radius:8px; padding:10px; white-space:pre-wrap; word-break:break-word; font-size:12.5px; }
-  #cplog { height:28vh; margin-bottom:10px; display:none; }
-  .l { display:block; } .INFO{color:var(--ink);} .WARN{color:var(--warn);} .ERROR{color:var(--err);} .DEBUG,.TRACE{color:var(--mut);}
-  .t { color:var(--mut); font-size:12.5px; } .lvl{font-weight:600;}
-  a.btn { text-decoration:none; }
-  .alert { margin-top:10px; padding:8px 10px; border-radius:8px; background:rgba(239,68,68,.12); border:1px solid rgba(239,68,68,.35); color:#fecaca; font-size:12.5px; display:none; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink); }
+  body {
+    font: 400 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+    letter-spacing: -0.01em;
+    -webkit-font-smoothing: antialiased;
+  }
+  code, .mono, #log, #cplog, dd, .kpi .v { font-variant-numeric: tabular-nums; }
+  code, .mono, #log, #cplog { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+  /* Top automotive status bar */
+  header {
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(0, 0, 0, 0.84);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border-bottom: 1px solid var(--line);
+    padding: 14px 22px;
+  }
+  .topbar {
+    max-width: 1120px; margin: 0 auto;
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 14px; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; }
+  .brand h1 {
+    margin: 0; font-size: 16px; font-weight: 600;
+    letter-spacing: 0.02em; color: var(--ink);
+  }
+  .ver { font-size: 12px; color: var(--ink-3); font-weight: 500; }
+  .status-strip { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px;
+    background: var(--surface); border: 1px solid var(--line);
+    color: var(--ink-2); font-size: 12px; font-weight: 500;
+    white-space: nowrap;
+  }
+  .pill::before {
+    content: ""; width: 6px; height: 6px; border-radius: 50%;
+    background: var(--ink-3); flex-shrink: 0;
+  }
+  .pill.live { color: var(--ink); border-color: rgba(48, 209, 88, 0.35); }
+  .pill.live::before { background: var(--ok); }
+  .pill.warn { color: var(--warn); border-color: rgba(255, 159, 10, 0.35); }
+  .pill.warn::before { background: var(--warn); }
+  .pill.plain::before { display: none; }
+
+  /* Layout */
+  main {
+    max-width: 1120px; margin: 0 auto;
+    padding: 20px 22px 44px;
+    display: grid; grid-template-columns: 1fr; gap: 16px;
+  }
+  @media (min-width: 880px) { main.grid2 { grid-template-columns: 1fr 1fr; } }
+
+  /* Matte cards */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    padding: 20px;
+  }
+  .card.full { grid-column: 1 / -1; }
+  .card-head {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; margin-bottom: 16px;
+  }
+  .card h2 {
+    margin: 0; font-size: 13px; font-weight: 600;
+    color: var(--ink-2); letter-spacing: 0.01em;
+  }
+  .card-sub { font-size: 12px; color: var(--ink-3); }
+
+  /* 2x2 Minimal Metrics */
+  .kpi-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .kpi {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    padding: 13px 14px;
+  }
+  .kpi .k { font-size: 11.5px; color: var(--ink-3); font-weight: 500; }
+  .kpi .v {
+    font-size: 15px; font-weight: 600; color: var(--ink);
+    margin-top: 4px; word-break: break-word; letter-spacing: -0.015em;
+  }
+
+  /* Key-value list */
+  dl {
+    display: grid; grid-template-columns: auto 1fr;
+    gap: 0; margin: 14px 0 0; font-size: 13px;
+  }
+  dt, dd {
+    padding: 8px 0;
+    border-top: 1px solid var(--line);
+  }
+  dt { color: var(--ink-2); font-weight: 400; padding-right: 14px; }
+  dd {
+    margin: 0; text-align: right; color: var(--ink);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px; word-break: break-word;
+  }
+
+  /* Tactile automotive buttons */
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .section-lbl {
+    font-size: 11.5px; font-weight: 500; color: var(--ink-3);
+    margin: 16px 0 8px;
+  }
+  .section-lbl:first-of-type { margin-top: 0; }
+
+  button {
+    font: inherit; font-size: 13px; font-weight: 500;
+    background: var(--surface-2); color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 9px 14px; cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.08s ease;
+  }
+  button:hover { background: var(--surface-3); border-color: var(--line-strong); }
+  button:active { transform: scale(0.985); }
+  button.primary, button.active {
+    background: var(--active-bg); color: var(--active-ink);
+    border-color: var(--active-bg); font-weight: 600;
+  }
+  button.primary:hover, button.active:hover { background: #E5E5EA; border-color: #E5E5EA; }
+  button.go {
+    background: rgba(48, 209, 88, 0.12); color: #A7F3BD;
+    border-color: rgba(48, 209, 88, 0.30);
+  }
+  button.go:hover { background: rgba(48, 209, 88, 0.20); }
+  button.acc {
+    background: var(--surface-3); color: var(--ink);
+    border-color: var(--line-strong);
+  }
+  button.warn {
+    background: rgba(255, 69, 58, 0.10); color: #FFB4AE;
+    border-color: rgba(255, 69, 58, 0.28);
+  }
+  button.warn:hover { background: rgba(255, 69, 58, 0.18); }
+  button.sm { padding: 6px 11px; font-size: 12px; }
+
+  /* Segmented control (Tesla/XPeng style) */
+  .seg {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
+    background: #090A0C; border: 1px solid var(--line);
+    border-radius: var(--radius-md); padding: 4px;
+  }
+  .seg button {
+    background: transparent; border: 0; border-radius: 8px;
+    padding: 8px 10px; font-size: 12.5px; color: var(--ink-2);
+  }
+  .seg button:hover { color: var(--ink); background: rgba(255,255,255,0.04); }
+  .seg button.active { background: var(--active-bg); color: var(--active-ink); font-weight: 600; }
+
+  .preset-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .preset-btn {
+    text-align: left; padding: 11px 13px; border-radius: var(--radius-md);
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  .preset-btn .pt { font-size: 13px; font-weight: 600; }
+  .preset-btn .ps { font-size: 11.5px; color: var(--ink-2); }
+  .preset-btn.active .ps { color: rgba(11, 12, 14, 0.68); }
+
+  label { color: var(--ink-2); font-size: 12.5px; display: inline-flex; align-items: center; gap: 6px; }
+  input, select {
+    font: inherit; font-size: 13px;
+    background: #090A0C; color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 8px 11px; outline: none;
+    transition: border-color 0.14s ease;
+  }
+  input:focus, select:focus { border-color: rgba(255, 255, 255, 0.35); }
+  input::placeholder { color: var(--ink-3); }
+  input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--ink); padding: 0; }
+  input[type="file"] { font-size: 12px; padding: 6px 8px; max-width: 220px; }
+
+  /* Subtle drawers */
+  details.sub-drawer {
+    margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px;
+  }
+  details.sub-drawer > summary {
+    cursor: pointer; list-style: none; user-select: none;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12.5px; font-weight: 500; color: var(--ink-2);
+  }
+  details.sub-drawer > summary::-webkit-details-marker { display: none; }
+  details.sub-drawer > summary::after { content: "+"; color: var(--ink-3); font-size: 15px; }
+  details.sub-drawer[open] > summary { color: var(--ink); margin-bottom: 10px; }
+  details.sub-drawer[open] > summary::after { content: "−"; }
+
+  /* YouTube Media Card */
+  .yt-transport {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; flex-wrap: wrap;
+    margin-top: 12px; padding: 12px 14px;
+    background: var(--surface-2); border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+  }
+  .yt-list {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 10px; margin-top: 14px;
+  }
+  .yt-item {
+    text-align: left; display: flex; gap: 12px; align-items: center;
+    padding: 10px; border-radius: var(--radius-md);
+    background: var(--surface-2); border: 1px solid var(--line);
+  }
+  .yt-item:hover { background: var(--surface-3); border-color: var(--line-strong); }
+  .yt-item img {
+    width: 92px; height: 52px; object-fit: cover;
+    border-radius: 8px; background: #090A0C; flex-shrink: 0;
+  }
+  .yt-item .title { font-weight: 500; font-size: 13px; color: var(--ink); line-height: 1.3; }
+  .yt-item .sub { font-size: 11.5px; color: var(--ink-2); margin-top: 3px; }
+
+  /* Advanced diagnostics drawer */
+  details.adv {
+    grid-column: 1 / -1;
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: var(--radius-lg); padding: 16px 20px;
+  }
+  details.adv > summary {
+    cursor: pointer; list-style: none; user-select: none;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 13px; font-weight: 600; color: var(--ink-2);
+  }
+  details.adv > summary::-webkit-details-marker { display: none; }
+  details.adv > summary::after { content: "Show"; font-size: 12px; color: var(--ink-3); font-weight: 500; }
+  details.adv[open] > summary { color: var(--ink); margin-bottom: 16px; }
+  details.adv[open] > summary::after { content: "Hide"; }
+  .adv-grid { display: grid; grid-template-columns: 1fr; gap: 14px; }
+  @media (min-width: 900px) { .adv-grid { grid-template-columns: 420px 1fr; } }
+
+  #log, #cplog {
+    height: 46vh; overflow: auto;
+    background: #07080A; border: 1px solid var(--line);
+    border-radius: var(--radius-md); padding: 12px;
+    white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.5;
+  }
+  #cplog { height: 26vh; margin-bottom: 10px; display: none; }
+  .l { display: block; }
+  .INFO { color: var(--ink); } .WARN { color: var(--warn); } .ERROR { color: var(--err); }
+  .DEBUG, .TRACE { color: var(--ink-3); }
+  .t { color: var(--ink-2); font-size: 12.5px; }
+  .lvl { font-weight: 600; }
+  a.btn { text-decoration: none; }
+  .alert {
+    margin-top: 12px; padding: 10px 12px; border-radius: var(--radius-sm);
+    background: rgba(255, 69, 58, 0.10); border: 1px solid rgba(255, 69, 58, 0.28);
+    color: #FFB4AE; font-size: 12.5px; display: none;
+  }
+  .toast {
+    margin-top: 12px; min-height: 18px;
+    font-size: 12.5px; color: var(--ink-2);
+  }
 </style>
 </head>
 <body>
 <header>
-  <h1>OPi-CP2AA</h1>
-  <span class="pill" id="ver">v0.8.12</span>
-  <span class="pill" id="conn">connecting…</span>
-  <span class="pill" id="phase">—</span>
-  <span class="pill" id="aapill">aa: —</span>
-  <span class="pill" id="panpill">pan: —</span>
-  <span class="pill" id="bandpill">wifi: —</span>
-  <span class="pill" id="netpill">net: —</span>
-  <span class="pill" id="mode">—</span>
+  <div class="topbar">
+    <div class="brand">
+      <h1>OPi-CP2AA</h1>
+      <span class="ver" id="ver">v0.8.20</span>
+    </div>
+    <div class="status-strip">
+      <span class="pill" id="conn">connecting</span>
+      <span class="pill plain" id="phase">—</span>
+      <span class="pill plain" id="aapill">aa: —</span>
+      <span class="pill" id="panpill">bt: —</span>
+      <span class="pill plain" id="bandpill">wifi: —</span>
+      <span class="pill" id="netpill">net: —</span>
+      <span class="pill plain" id="mode">—</span>
+    </div>
+  </div>
 </header>
+
 <main class="grid2">
-  <div class="card">
-    <h2>Live Bridge Overview</h2>
+  <section class="card">
+    <div class="card-head">
+      <h2>Vehicle &amp; Link</h2>
+      <span class="card-sub">Live Telemetry</span>
+    </div>
     <div class="kpi-grid">
-      <div class="kpi"><div class="k">Head Unit Link</div><div class="v" id="k_cp">—</div></div>
+      <div class="kpi"><div class="k">Head Unit</div><div class="v" id="k_cp">—</div></div>
       <div class="kpi"><div class="k">Android Auto</div><div class="v" id="k_aa">—</div></div>
-      <div class="kpi"><div class="k">SoC Thermal</div><div class="v" id="k_temp">—</div></div>
-      <div class="kpi"><div class="k">Network / Uptime</div><div class="v" id="k_wifi">—</div></div>
+      <div class="kpi"><div class="k">Temperature</div><div class="v" id="k_temp">—</div></div>
+      <div class="kpi"><div class="k">Wireless / Uptime</div><div class="v" id="k_wifi">—</div></div>
     </div>
     <div id="cp_err_box" class="alert"></div>
-    <dl id="aastatus" style="margin-top:12px"></dl>
-  </div>
+    <dl id="aastatus"></dl>
+  </section>
 
-  <div class="card">
-    <h2>Display, Wireless &amp; Firmware</h2>
+  <section class="card">
+    <div class="card-head">
+      <h2>Display &amp; Connectivity</h2>
+      <span class="card-sub" id="band_lbl">5 GHz · ch 149</span>
+    </div>
+
+    <div class="section-lbl">Display Layout</div>
+    <div class="preset-grid">
+      <button id="pre_800_r" class="preset-btn" onclick="applyDisplayPreset(800,480,30,140,80)">
+        <span class="pt">800×480 · Right Rail</span>
+        <span class="ps">140 DPI · MG3 Default</span>
+      </button>
+      <button id="pre_800_f" class="preset-btn" onclick="applyDisplayPreset(800,480,30,140,0)">
+        <span class="pt">800×480 · Full</span>
+        <span class="ps">140 DPI · Full Bleed</span>
+      </button>
+      <button id="pre_720_r" class="preset-btn" onclick="applyDisplayPreset(1280,720,30,200,100)">
+        <span class="pt">1280×720 · Right Rail</span>
+        <span class="ps">200 DPI · Widescreen</span>
+      </button>
+      <button id="pre_720_f" class="preset-btn" onclick="applyDisplayPreset(1280,720,30,220,0)">
+        <span class="pt">1280×720 · Full</span>
+        <span class="ps">220 DPI · Full HD</span>
+      </button>
+    </div>
+
+    <div class="section-lbl">Wi-Fi Band</div>
+    <div class="seg">
+      <button id="btn_5g_149" onclick="setWifiBand('5g', 149)">5 GHz · 149</button>
+      <button id="btn_5g_36" onclick="setWifiBand('5g', 36)">5 GHz · 36</button>
+      <button id="btn_24g" onclick="setWifiBand('2.4g', 6)">2.4 GHz · 6</button>
+    </div>
+
+    <div class="section-lbl">Quick Actions</div>
     <div class="row">
-      <label>Resolution <select id="res" onchange="patchRes(this.value)"><option value="800x480">800x480 (MG3)</option><option value="1280x720">1280x720</option></select></label>
-      <label>FPS <select id="fps" onchange="patch({fps:+this.value})"><option>30</option><option>60</option></select></label>
-      <label>AA DPI <input id="dpi" type="number" min="80" max="400" style="width:70px" onchange="patch({aa_dpi:+this.value})"></label>
-      <label>Margin H <input id="margin_px" type="number" min="0" max="240" step="2" style="width:70px" onchange="patch({margin_px:+this.value})"></label>
+      <input id="aaaddr" placeholder="192.168.50.x:5277 (optional)" style="flex:1;min-width:160px">
+      <button class="acc" onclick="dialAa()">Dial AA</button>
+      <button onclick="retryBtPan()">Retry BT Net</button>
     </div>
     <div class="row" style="margin-top:8px">
-      <button class="acc" onclick="applyDisplayPreset(800,480,30,140,80)">800x480 Right Rail (140 DPI · Default)</button>
-      <button onclick="applyDisplayPreset(800,480,30,140,0)">800x480 Full (140 DPI)</button>
-      <button onclick="applyDisplayPreset(1280,720,30,200,100)">1280x720 Right Rail (200 DPI)</button>
-      <button onclick="applyDisplayPreset(1280,720,30,220,0)">1280x720 Full (220 DPI)</button>
+      <a class="btn" href="/api/logbundle"><button class="sm">Download Logs</button></a>
+      <button class="sm" onclick="exportSd()">Export to SD</button>
+      <button class="sm warn" onclick="usbReset()">Restart Bridge</button>
     </div>
-    <div class="t" style="margin-top:6px">Right Rail presets apply a top/bottom margin (<code>margin_px</code>) to create a ≥2.0:1 widescreen viewport so AA Coolwalk docks its taskbar on the right (RHD). Wireless AA auto-reconnects within seconds.</div>
-    <div class="row" style="margin-top:10px">
-      <input id="aaaddr" placeholder="192.168.50.x:5277 (optional)" style="flex:1;min-width:180px">
-      <button class="acc" onclick="dialAa()">Wi-Fi Dial AA</button>
-    </div>
-    <div class="row" style="margin-top:10px">
-      <span class="t" id="band_lbl">Wi-Fi Band (Default 5 GHz ch 149): —</span>
-      <button id="btn_5g_149" onclick="setWifiBand('5g', 149)">5 GHz (ch 149 · Default)</button>
-      <button id="btn_5g_36" onclick="setWifiBand('5g', 36)">5 GHz (ch 36)</button>
-      <button id="btn_24g" onclick="setWifiBand('2.4g', 6)">2.4 GHz (ch 6)</button>
-    </div>
-    <div class="row" style="margin-top:10px">
-      <button class="acc" onclick="retryBtPan()">Retry Bluetooth Tethering</button>
-      <span class="t" id="bt_pan_hint">OPPO / ColorOS: enable both <b>Bluetooth Tethering</b> and <b>Allow internet access</b> on OPi-CP2AA</span>
-    </div>
-    <details style="margin-top:10px">
-      <summary class="t" style="cursor:pointer">Internet Mode: BT PAN Tethering / Phone Hotspot Client</summary>
-      <div class="t" id="wifimode_status" style="margin-top:6px">Checking wlan0 / bnep0 route…</div>
-      <div class="row" style="margin-top:8px">
-        <button id="btn_mode_ap" class="acc" onclick="setWifiModeAp()">OPi AP Mode (OPi-CP2AA)</button>
-        <input id="hs_ssid" placeholder="Phone Hotspot SSID" style="flex:1;min-width:130px">
-        <input id="hs_psk" type="password" placeholder="Hotspot Password (optional)" style="flex:1;min-width:130px">
-        <button class="go" onclick="setWifiModeHotspot()">Join Hotspot</button>
+
+    <details class="sub-drawer">
+      <summary>Fine Display Tuning</summary>
+      <div class="row">
+        <label>Resolution <select id="res" onchange="patchRes(this.value)"><option value="800x480">800×480</option><option value="1280x720">1280×720</option></select></label>
+        <label>FPS <select id="fps" onchange="patch({fps:+this.value})"><option>30</option><option>60</option></select></label>
+        <label>DPI <input id="dpi" type="number" min="80" max="400" style="width:72px" onchange="patch({aa_dpi:+this.value})"></label>
+        <label>Margin <input id="margin_px" type="number" min="0" max="240" step="2" style="width:72px" onchange="patch({margin_px:+this.value})"></label>
       </div>
     </details>
-    <details style="margin-top:10px">
-      <summary class="t" style="cursor:pointer">Android Auto TLS Certificate (headunit.crt + .key)</summary>
-      <div class="row" style="margin-top:8px">
+
+    <details class="sub-drawer">
+      <summary>Internet Source · BT PAN / Phone Hotspot</summary>
+      <div class="t" id="wifimode_status" style="margin-bottom:8px">Checking route…</div>
+      <div class="t" id="bt_pan_hint" style="margin-bottom:10px">OPPO / ColorOS: enable Bluetooth Tethering and Allow internet access on OPi-CP2AA.</div>
+      <div class="row">
+        <button id="btn_mode_ap" class="sm" onclick="setWifiModeAp()">OPi AP Mode</button>
+        <input id="hs_ssid" placeholder="Hotspot SSID" style="flex:1;min-width:120px">
+        <input id="hs_psk" type="password" placeholder="Password" style="flex:1;min-width:110px">
+        <button class="sm go" onclick="setWifiModeHotspot()">Join Hotspot</button>
+      </div>
+    </details>
+
+    <details class="sub-drawer">
+      <summary>Firmware OTA &amp; AA Certificate</summary>
+      <div class="row" style="margin-bottom:10px">
+        <label>OTA <input id="ota" type="file" accept="application/octet-stream"></label>
+        <button class="sm primary" onclick="uploadOta()">Upload &amp; Restart</button>
+      </div>
+      <div class="row">
         <label>crt <input id="aacrt" type="file"></label>
         <label>key <input id="aakey" type="file"></label>
-        <button class="go" onclick="uploadAaCert()">Install Cert</button>
+        <button class="sm" onclick="uploadAaCert()">Install Cert</button>
       </div>
     </details>
-    <hr style="border:0;border-top:1px solid var(--border);margin:12px 0">
+
+    <div id="msg" class="toast"></div>
+  </section>
+
+  <section class="card full">
+    <div class="card-head">
+      <h2>Media · YouTube</h2>
+      <span class="card-sub" id="yt_meta">Standby</span>
+    </div>
     <div class="row">
-      <label>OTA Firmware <input id="ota" type="file" accept="application/octet-stream"></label>
-      <button class="go" onclick="uploadOta()">Upload &amp; Restart</button>
+      <input id="yt_input" placeholder="Search YouTube or paste URL…" style="flex:1;min-width:220px" onkeydown="if(event.key==='Enter')ytSubmit()">
+      <button class="primary" onclick="ytSearch()">Search</button>
+      <button onclick="ytPlayUrl()">Play URL</button>
     </div>
     <div class="row" style="margin-top:10px">
-      <a class="btn" href="/api/logbundle"><button>Download .log Bundle</button></a>
-      <button onclick="exportSd()">Export Logs to SD</button>
-      <button class="warn" onclick="usbReset()">Restart Bridge</button>
+      <button class="sm" onclick="ytQuick('โหนกระแส')">โหนกระแส</button>
+      <button class="sm" onclick="ytQuick('ข่าวสด')">ข่าวสด</button>
+      <button class="sm" onclick="ytQuick('การ์ตูน')">การ์ตูน</button>
+      <button class="sm" onclick="ytQuick('หนัง')">หนัง</button>
     </div>
-    <div id="msg" class="t" style="margin-top:10px"></div>
-  </div>
-
-  <div class="card full">
-    <h2>Built-in YouTube Remote (Zero Phone App · Runs on OPi via BT Tethering / Hotspot)</h2>
-    <div class="row">
-      <input id="yt_input" placeholder="Search YouTube (Thai/English) or paste URL…" style="flex:1;min-width:220px" onkeydown="if(event.key==='Enter')ytSubmit()">
-      <button class="acc" onclick="ytSearch()">Search</button>
-      <button class="go" onclick="ytPlayUrl()">Play URL</button>
-      <button onclick="ytQuick('โหนกระแส')">โหนกระแส</button>
-      <button onclick="ytQuick('ข่าวสด')">ข่าวสด</button>
-      <button onclick="ytQuick('การ์ตูน')">การ์ตูน</button>
-      <button onclick="ytQuick('หนัง')">หนัง</button>
+    <div class="yt-transport">
+      <div class="row">
+        <button onclick="ytCmd({cmd:'seek_rel',delta_ms:-15000})">−15s</button>
+        <button class="primary" onclick="ytCmd({cmd:'play_pause'})">Play / Pause</button>
+        <button onclick="ytCmd({cmd:'seek_rel',delta_ms:15000})">+15s</button>
+        <button onclick="ytCmd({cmd:'show_overlay'})">Overlay</button>
+        <button onclick="ytCmd({cmd:'enter_fullscreen'})">Full Screen</button>
+        <button class="warn" onclick="ytCmd({cmd:'stop'})">Stop</button>
+      </div>
+      <div class="row">
+        <label>Quality
+          <select id="yt_quality" onchange="ytCmd({cmd:'set_quality',quality:this.value})">
+            <option value="auto">Auto</option>
+            <option value="360p">360p</option>
+            <option value="480p">480p</option>
+          </select>
+        </label>
+        <button class="sm" onclick="ytCmd({cmd:'update_engine'})">Update Engine</button>
+      </div>
     </div>
-    <div class="row" style="margin-top:8px">
-      <button onclick="ytCmd({cmd:'seek_rel',delta_ms:-15000})">-15s</button>
-      <button class="acc" onclick="ytCmd({cmd:'play_pause'})">Play / Pause</button>
-      <button onclick="ytCmd({cmd:'seek_rel',delta_ms:15000})">+15s</button>
-      <button onclick="ytCmd({cmd:'show_overlay'})">Show 5s Overlay</button>
-      <button class="go" onclick="ytCmd({cmd:'enter_fullscreen'})">Full Screen</button>
-      <button class="warn" onclick="ytCmd({cmd:'stop'})">Stop</button>
-      <label>Quality
-        <select id="yt_quality" onchange="ytCmd({cmd:'set_quality',quality:this.value})">
-          <option value="auto">Auto (360p Baseline on PAN)</option>
-          <option value="360p">360p Smooth</option>
-          <option value="480p">480p Sharp</option>
-        </select>
-      </label>
-      <button onclick="ytCmd({cmd:'update_engine'})">Update yt-dlp</button>
-    </div>
-    <div id="yt_meta" class="t" style="margin-top:8px">Built-in YouTube standby</div>
     <div id="yt_results" class="yt-list"></div>
-  </div>
+  </section>
 
   <details class="adv">
-    <summary>Advanced &amp; Protocol Diagnostics</summary>
+    <summary>System &amp; Protocol Diagnostics</summary>
     <div class="adv-grid">
       <div>
-        <div class="card">
-          <h2>Raw Telemetry &amp; USB Mode</h2>
+        <div class="card" style="background:var(--surface-2)">
+          <div class="card-head"><h2>Raw Telemetry &amp; USB Mode</h2></div>
           <dl id="status"></dl>
           <div class="row" style="margin-top:12px">
-            <button onclick="setMode('carplay')">CarPlay Mode</button>
-            <button onclick="setMode('dev')">Dev Gadget Mode</button>
+            <button class="sm" onclick="setMode('carplay')">CarPlay Mode</button>
+            <button class="sm" onclick="setMode('dev')">Dev Gadget Mode</button>
           </div>
         </div>
-        <div class="card" style="margin-top:14px">
-          <h2>CarPlay Protocol Knobs (/data/carplay.conf)</h2>
+        <div class="card" style="margin-top:14px;background:var(--surface-2)">
+          <div class="card-head"><h2>CarPlay Protocol (/data/carplay.conf)</h2></div>
           <div class="row">
             <label><input id="cp_auto_step" type="checkbox"> Auto-Step 4 Profiles</label>
             <label><input id="cp_ungated" type="checkbox"> Ungated 0x4E0C..0B</label>
-            <label><input id="cp_trans_only" type="checkbox"> 0x4E0C UUID Only</label>
+            <label><input id="cp_trans_only" type="checkbox"> UUID Only</label>
             <label><input id="cp_udid24" type="checkbox"> 24-Hex UDID</label>
-            <label><input id="cp_auth_setup" type="checkbox"> MFi-SAP /auth-setup</label>
+            <label><input id="cp_auth_setup" type="checkbox"> MFi-SAP</label>
           </div>
           <div class="row" style="margin-top:8px">
-            <label><input id="cp_old_scheme" type="checkbox"> USB Single-Reset (old_scheme_first)</label>
-            <label><input id="cp_ncm_ntb" type="checkbox"> NCM iPhone NTB (12288/15224)</label>
-            <label><input id="cp_ncm_defer" type="checkbox"> Defer NCM Until iAP2 Ready</label>
-            <label><input id="cp_hub_min" type="checkbox"> Minimal Hub Quirks (skip 0424:4501)</label>
+            <label><input id="cp_old_scheme" type="checkbox"> Single-Reset</label>
+            <label><input id="cp_ncm_ntb" type="checkbox"> NCM iPhone NTB</label>
+            <label><input id="cp_ncm_defer" type="checkbox"> Defer NCM</label>
+            <label><input id="cp_hub_min" type="checkbox"> Minimal Quirks</label>
           </div>
           <div class="row" style="margin-top:8px">
-            <label><input id="cp_auth_first" type="checkbox"> Auth First (AIS §12→§13)</label>
+            <label><input id="cp_auth_first" type="checkbox"> Auth First</label>
             <label><input id="cp_pwr_split" type="checkbox"> Split 0xAE01</label>
-            <label><input id="cp_dhcp" type="checkbox"> NCM DHCP Server/Client</label>
-            <label><input id="cp_sync_scr" type="checkbox"> 2-Step Screen Sync</label>
-            <label><input id="cp_defer_scr" type="checkbox"> Defer Screen Until UI</label>
+            <label><input id="cp_dhcp" type="checkbox"> NCM DHCP</label>
+            <label><input id="cp_sync_scr" type="checkbox"> 2-Step Sync</label>
+            <label><input id="cp_defer_scr" type="checkbox"> Defer Screen</label>
             <label><input id="cp_post_4e0e" type="checkbox"> Post-Power 0x4E0E</label>
-            <label><input id="cp_audio" type="checkbox"> MainAudio RTP</label>
+            <label><input id="cp_audio" type="checkbox"> MainAudio</label>
             <label><input id="cp_mic" type="checkbox"> Car Mic</label>
             <label><input id="cp_direct" type="checkbox"> Direct Dial</label>
           </div>
-          <div id="cp_profile_note" class="t mono" style="margin-top:10px;font-size:12px">v0.8.12 Auto-Step (schema 56, 4 profiles): P0 carlinkitFull (single-reset + NTB 12288/15224 + defer NCM post-auth + minimal quirks) · P1 singleReset+fastNcm · P2 stdReset+ncmDefer · P3 ntbIphoneOnly-control</div>
+          <div id="cp_profile_note" class="t mono" style="margin-top:10px;font-size:11.5px">v0.8.20 Auto-Step (schema 56, 4 profiles)</div>
           <div class="row" style="margin-top:10px">
-            <label>Invite wait ms <input id="cp_wait" type="number" style="width:72px"></label>
+            <label>Wait ms <input id="cp_wait" type="number" style="width:72px"></label>
             <label>Power mA <input id="cp_pwr" type="number" style="width:72px"></label>
-            <button class="go" onclick="saveCpCfg(true, false)">Save &amp; Restart</button>
-            <button class="warn" onclick="saveCpCfg(true, true)">Reset Auto-Step</button>
+            <button class="sm primary" onclick="saveCpCfg(true, false)">Save &amp; Restart</button>
+            <button class="sm warn" onclick="saveCpCfg(true, true)">Reset</button>
           </div>
         </div>
       </div>
 
-      <div class="card">
-        <h2>Live Log &amp; Protocol Captures
-          <button style="float:right;margin-left:6px" onclick="document.getElementById('log').innerHTML=''">Clear</button>
-          <button style="float:right;margin-left:6px" onclick="toggleAuxLog('/api/carplay/usbmon')">USBMON.log</button>
-          <button style="float:right" onclick="toggleAuxLog('/api/carplay/log')">CARPLAY.log</button>
-        </h2>
+      <div class="card" style="background:var(--surface-2)">
+        <div class="card-head">
+          <h2>Live Console</h2>
+          <div class="row">
+            <button class="sm" onclick="toggleAuxLog('/api/carplay/log')">CARPLAY</button>
+            <button class="sm" onclick="toggleAuxLog('/api/carplay/usbmon')">USBMON</button>
+            <button class="sm" onclick="document.getElementById('log').innerHTML=''">Clear</button>
+          </div>
+        </div>
         <div id="cplog"></div>
         <div id="log"></div>
       </div>
@@ -238,11 +511,17 @@ const $ = s => document.querySelector(s);
 const fmtKeys = ["version","usb_mode","usb_role","phase","carplay_stage","carplay_error","role_switch_ms","fps","cpu_temp_c","wifi_clients","uptime_s"];
 function fmtUp(s){ s = Math.max(0, Math.floor(s||0)); const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), sec=s%60; return (h?h+'h ':'')+m+'m '+sec+'s'; }
 function fmtMs(ms){ const s=Math.max(0,Math.floor((ms||0)/1000)), h=Math.floor(s/3600), m=Math.floor((s%3600)/60), sec=String(s%60).padStart(2,'0'); return h?`${h}:${String(m).padStart(2,'0')}:${sec}`:`${m}:${sec}`; }
+function syncPresetHighlight(w, margin){
+  $('#pre_800_r').classList.toggle('active', w < 1280 && margin > 0);
+  $('#pre_800_f').classList.toggle('active', w < 1280 && margin === 0);
+  $('#pre_720_r').classList.toggle('active', w >= 1280 && margin > 0);
+  $('#pre_720_f').classList.toggle('active', w >= 1280 && margin === 0);
+}
 function renderWifiBand(wb){
   const b = (wb && wb.band) ? String(wb.band) : '5g';
   const ch = (wb && wb.channel) ? wb.channel : (b==='5g'?149:6);
-  $('#bandpill').textContent = `wifi: ${b.toUpperCase()} ch ${ch}`;
-  $('#band_lbl').textContent = `Wi-Fi Band: ${b.toUpperCase()} (ch ${ch})`;
+  $('#bandpill').textContent = `${b.toUpperCase()} · ch ${ch}`;
+  $('#band_lbl').textContent = `${b.toUpperCase()} · ch ${ch}`;
   $('#btn_24g').classList.toggle('active', b==='2.4g');
   $('#btn_5g_149').classList.toggle('active', b==='5g' && ch===149);
   $('#btn_5g_36').classList.toggle('active', b==='5g' && ch===36);
@@ -250,22 +529,22 @@ function renderWifiBand(wb){
 function renderWifiMode(wm){
   if(!wm) return;
   const m = wm.mode === 'hotspot' ? 'Hotspot Client' : 'OPi AP';
-  $('#wifimode_status').textContent = `Mode: ${m} · SSID: ${wm.ssid || '—'} · IP: ${wm.ip || '—'} · BT PAN: ${wm.bnep_up ? (wm.bnep_ip || 'up') : 'down'} · Route: ${wm.route_dev || 'offline'}`;
+  $('#wifimode_status').textContent = `${m} · ${wm.ssid || '—'} · ${wm.ip || '—'} · PAN ${wm.bnep_up ? (wm.bnep_ip || 'up') : 'down'} · ${wm.route_dev || 'offline'}`;
   $('#btn_mode_ap').classList.toggle('active', wm.mode !== 'hotspot');
 }
 let lastYtKey = '';
 function renderYoutube(y){
   y = y || {};
-  $('#netpill').textContent = y.online ? `net: ${y.net_source || 'online'}` : 'net: offline';
+  $('#netpill').textContent = y.online ? `${y.net_source || 'online'}` : 'offline';
   $('#netpill').classList.toggle('live', !!y.online);
   if (y.quality && $('#yt_quality').value !== y.quality) $('#yt_quality').value = y.quality;
   const meta = $('#yt_meta');
-  const st = y.updating_engine ? `Updating yt-dlp: ${y.update_status || 'downloading…'}` :
+  const st = y.updating_engine ? `Updating engine: ${y.update_status || 'downloading…'}` :
     y.searching ? `Searching "${y.query || ''}"…` :
     y.loading ? `Buffering ${y.title || y.video_id || 'stream'}…` :
-    y.active ? `${y.playing === false ? 'Paused' : 'Playing'} (${y.codec_label || 'H.264'}) · ${y.title || 'YouTube'} · ${y.channel || '—'} · ${fmtMs(y.position_ms)}/${fmtMs(y.duration_ms)} · ${y.width||0}x${y.height||0}` :
-    `Ready (${y.net_source || 'Offline'}${y.route_dev ? ' via ' + y.route_dev : ''})${y.update_status ? ' · ' + y.update_status : ''}`;
-  meta.textContent = y.last_error ? `${st} · Error: ${y.last_error}` : st;
+    y.active ? `${y.playing === false ? 'Paused' : 'Playing'} · ${y.title || 'YouTube'} · ${fmtMs(y.position_ms)} / ${fmtMs(y.duration_ms)}` :
+    `Ready · ${y.net_source || 'Offline'}${y.route_dev ? ' (' + y.route_dev + ')' : ''}${y.update_status ? ' · ' + y.update_status : ''}`;
+  meta.textContent = y.last_error ? `${st} · ${y.last_error}` : st;
 
   const results = y.results || [];
   const key = JSON.stringify(results.map(r => r.video_id + '|' + r.title));
@@ -305,33 +584,32 @@ function renderYoutube(y){
 async function refresh(){
   try{
     const t = await (await fetch('/api/status')).json();
-    $('#ver').textContent = 'v' + (t.version || '0.8.12');
+    $('#ver').textContent = 'v' + (t.version || '0.8.20');
     $('#phase').textContent = t.phase;
     $('#mode').textContent = t.usb_mode;
     const aa = t.aa || {};
-    $('#aapill').textContent = 'aa: ' + (aa.state || '—');
-    $('#panpill').textContent = aa.bt_pan_connected ? `pan: ${aa.bt_pan_iface || 'bnep0'}` : (aa.bt_connected_device ? `bt: ${aa.bt_connected_device}` : (aa.bt_ready ? 'bt: ready' : 'bt: off'));
-    $('#panpill').classList.toggle('live', !!aa.bt_pan_connected);
+    $('#aapill').textContent = 'AA ' + (aa.state || '—');
+    $('#panpill').textContent = aa.bt_pan_connected ? `PAN ${aa.bt_pan_iface || 'bnep0'}` : (aa.bt_connected_device ? `BT ${aa.bt_connected_device}` : (aa.bt_ready ? 'BT ready' : 'BT off'));
+    $('#panpill').classList.toggle('live', !!aa.bt_pan_connected || !!aa.bt_connected_device);
     renderWifiBand(t.wifi_band);
     renderYoutube(t.youtube);
-    $('#k_cp').textContent = `${t.carplay_stage || '—'} (${t.usb_role || '—'})`;
-    $('#k_aa').textContent = aa.phone_name ? `${aa.phone_name} (${aa.state})` : (aa.state || 'waiting');
-    $('#k_temp').textContent = t.cpu_temp_c != null ? `${t.cpu_temp_c.toFixed(1)} °C` : 'n/a';
+    $('#k_cp').textContent = `${t.carplay_stage || '—'} · ${t.usb_role || '—'}`;
+    $('#k_aa').textContent = aa.phone_name ? `${aa.phone_name}` : (aa.state || 'Waiting');
+    $('#k_temp').textContent = t.cpu_temp_c != null ? `${t.cpu_temp_c.toFixed(1)} °C` : '—';
     const wb = t.wifi_band || {};
-    $('#k_wifi').textContent = `${(wb.band||'5g').toUpperCase()} ch${wb.channel||149} · ${t.wifi_clients ?? 0} cli · ${fmtUp(t.uptime_s)}`;
+    $('#k_wifi').textContent = `${(wb.band||'5g').toUpperCase()} ch${wb.channel||149} · ${fmtUp(t.uptime_s)}`;
     const errBox = $('#cp_err_box');
-    if (t.carplay_error) { errBox.style.display = 'block'; errBox.textContent = 'CarPlay notice: ' + t.carplay_error; }
+    if (t.carplay_error) { errBox.style.display = 'block'; errBox.textContent = t.carplay_error; }
     else { errBox.style.display = 'none'; }
     const dl = fmtKeys.map(k=>`<dt>${k}</dt><dd>${escapeHtml(String(t[k]??'—'))}</dd>`).join('')
       + `<dt>ring</dt><dd>${t.ring.depth} / ok ${t.ring.delivered} / drop ${t.ring.dropped}</dd>`;
     $('#status').innerHTML = dl;
     $('#aastatus').innerHTML = [
-      ['TLS Cert', aa.cert_installed ? 'installed ✓' : 'missing (!)' ],
-      ['Transport', aa.transport || 'USB-A / Wireless :5288'],
-      ['Bluetooth / PAN', `${aa.bt_connected_device || (aa.bt_ready ? 'ready' : 'off')} · ${aa.bt_pan_connected ? ('PAN ' + (aa.bt_pan_iface || 'bnep0')) : 'PAN down'}`],
-      ['BT PAN Error', aa.bt_pan_last_error || 'none'],
+      ['TLS Cert', aa.cert_installed ? 'Installed' : 'Missing' ],
+      ['Transport', aa.transport || 'Wireless :5288'],
+      ['Bluetooth / PAN', `${aa.bt_connected_device || (aa.bt_ready ? 'Ready' : 'Off')} · ${aa.bt_pan_connected ? (aa.bt_pan_iface || 'bnep0') : 'No PAN'}`],
       ['Video / Audio / Mic', `${aa.frames_forwarded ?? 0} / ${aa.audio_chunks_forwarded ?? 0} / ${aa.mic_chunks_forwarded ?? 0}`],
-      ['Last AA Error', aa.last_error || 'none']
+      ['Status Note', aa.bt_pan_last_error || aa.last_error || 'Nominal']
     ].map(([k,v])=>`<dt>${k}</dt><dd>${escapeHtml(String(v??'—'))}</dd>`).join('');
   }catch(e){}
 }
@@ -340,6 +618,7 @@ async function loadCfg(){
     const c = await (await fetch('/api/config')).json();
     $('#fps').value=c.fps; $('#dpi').value=c.aa_dpi; $('#margin_px').value=c.margin_px ?? 80;
     $('#res').value = (c.screen_w>=1280)?'1280x720':'800x480';
+    syncPresetHighlight(c.screen_w||800, c.margin_px ?? 80);
   }catch(e){}
   try{
     const cp = await (await fetch('/api/carplay/config')).json();
@@ -377,7 +656,7 @@ async function loadAutoStep(){
     const a = await (await fetch('/api/carplay/autostep')).json();
     const state = a.locked ? 'LOCKED' : (a.in_flight ? 'in-flight' : 'idle');
     const list = (a.profiles || []).map(p => `P${p.index} ${p.name}`).join(' · ');
-    $('#cp_profile_note').textContent = `v${a.version || '0.8.12'} schema=${a.schema} · active P${a.profile} (${a.profile_name}) [${state}]` + (list ? ` · ${list}` : '');
+    $('#cp_profile_note').textContent = `v${a.version || '0.8.20'} schema=${a.schema} · active P${a.profile} (${a.profile_name}) [${state}]` + (list ? ` · ${list}` : '');
   }catch(e){}
 }
 async function saveCpCfg(restart, resetAuto){
@@ -406,7 +685,7 @@ async function saveCpCfg(restart, resetAuto){
     restart: !!restart
   };
   const r = await fetch('/api/carplay/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
-  msg(r.ok ? 'saved /data/carplay.conf' + (resetAuto?' (auto-step reset)':'') + (restart?' (restarting…)':'') : ('error: '+await r.text()));
+  msg(r.ok ? 'Saved carplay.conf' + (resetAuto?' (reset)':'') + (restart?' · restarting…':'') : ('Error: '+await r.text()));
   if(r.ok) loadAutoStep();
 }
 let lastAuxUrl = '';
@@ -418,19 +697,22 @@ async function toggleAuxLog(url){
   el.textContent = 'Loading ' + url + '…';
   try { el.textContent = await (await fetch(url)).text(); el.scrollTop = el.scrollHeight; } catch(e){ el.textContent = String(e); }
 }
-async function patch(obj){ const r = await fetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(obj)});
-  msg(r.ok?'saved (reconnecting AA if active)':('config error: '+await r.text())); }
+async function patch(obj){
+  const r = await fetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(obj)});
+  msg(r.ok?'Display settings updated':'Config error: '+await r.text());
+}
 function patchRes(v){ const [w,h]=v.split('x').map(Number); patch({screen_w:w,screen_h:h}); }
 function applyDisplayPreset(w,h,fps,dpi,margin_px){
   $('#res').value = (w>=1280)?'1280x720':'800x480';
   $('#fps').value = String(fps);
   $('#dpi').value = String(dpi);
   $('#margin_px').value = String(margin_px);
+  syncPresetHighlight(w, margin_px);
   patch({screen_w:w,screen_h:h,fps:fps,aa_dpi:dpi,margin_px:margin_px});
 }
 async function uploadAaCert(){
   const c=$('#aacrt').files[0], k=$('#aakey').files[0];
-  if(!c||!k){msg('pick both headunit.crt and headunit.key');return;}
+  if(!c||!k){msg('Select both headunit.crt and headunit.key');return;}
   const fd=new FormData(); fd.append('crt',c); fd.append('key',k);
   const r=await fetch('/api/aa/cert',{method:'POST',body:fd}); msg(await r.text()); refresh();
 }
@@ -440,57 +722,57 @@ async function dialAa(){
   msg(await r.text());
 }
 async function setWifiBand(band, channel){
-  msg(`Switching Wi-Fi band to ${band.toUpperCase()} ch ${channel}…`);
+  msg(`Switching Wi-Fi to ${band.toUpperCase()} ch ${channel}…`);
   try{
     const r=await fetch('/api/wifi/band',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({band,channel})});
     if(r.ok){
       const wb=await r.json();
       renderWifiBand(wb);
-      msg(`Wi-Fi band switched to ${(wb.band||band).toUpperCase()} (ch ${wb.channel||channel})`);
+      msg(`Wi-Fi switched to ${(wb.band||band).toUpperCase()} ch ${wb.channel||channel}`);
     } else {
-      msg('wifi band error: '+await r.text());
+      msg('Wi-Fi band error: '+await r.text());
     }
-  }catch(e){ msg('wifi band error: '+e); }
+  }catch(e){ msg('Wi-Fi band error: '+e); }
 }
 async function setWifiModeAp(){
-  msg('Switching wlan0 to OPi AP mode…');
+  msg('Switching to OPi AP mode…');
   try{
     const r=await fetch('/api/wifi/mode',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({mode:'ap'})});
-    msg(r.ok ? 'Switched wlan0 to OPi-CP2AA AP mode' : ('wifi mode error: '+await r.text()));
+    msg(r.ok ? 'Switched to OPi-CP2AA AP mode' : ('Wi-Fi mode error: '+await r.text()));
     loadWifiAndYoutube();
-  }catch(e){ msg('wifi mode error: '+e); }
+  }catch(e){ msg('Wi-Fi mode error: '+e); }
 }
 async function setWifiModeHotspot(){
   const ssid=$('#hs_ssid').value.trim(), psk=$('#hs_psk').value;
-  if(!ssid){ msg('enter phone hotspot SSID'); return; }
-  msg(`Connecting wlan0 to hotspot "${ssid}"…`);
+  if(!ssid){ msg('Enter hotspot SSID'); return; }
+  msg(`Connecting to "${ssid}"…`);
   try{
     const r=await fetch('/api/wifi/mode',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({mode:'hotspot',ssid,psk})});
-    msg(r.ok ? `Connected wlan0 to "${ssid}"` : ('wifi mode error: '+await r.text()));
+    msg(r.ok ? `Connected to "${ssid}"` : ('Wi-Fi mode error: '+await r.text()));
     loadWifiAndYoutube();
-  }catch(e){ msg('wifi mode error: '+e); }
+  }catch(e){ msg('Wi-Fi mode error: '+e); }
 }
 async function ytCmd(cmd){
   try{
     const r=await fetch('/api/youtube/control',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(cmd)});
     if(r.ok){ renderYoutube(await r.json()); }
-    else { msg('youtube: '+await r.text()); }
-  }catch(e){ msg('youtube error: '+e); }
+    else { msg('YouTube: '+await r.text()); }
+  }catch(e){ msg('YouTube error: '+e); }
 }
 function ytSubmit(){
   const v = $('#yt_input').value.trim();
-  if(!v){ msg('enter YouTube URL or search query'); return; }
+  if(!v){ msg('Enter YouTube URL or search query'); return; }
   if(/^https?:\/\//i.test(v) || v.includes('youtu')){ ytCmd({cmd:'play_url', url:v}); }
   else { ytCmd({cmd:'search', query:v}); }
 }
 function ytPlayUrl(){
   const v = $('#yt_input').value.trim();
-  if(!v){ msg('enter YouTube URL'); return; }
+  if(!v){ msg('Enter YouTube URL'); return; }
   ytCmd({cmd:'play_url', url:v});
 }
 function ytSearch(){
   const v = $('#yt_input').value.trim();
-  if(!v){ msg('enter search query'); return; }
+  if(!v){ msg('Enter search query'); return; }
   ytCmd({cmd:'search', query:v});
 }
 function ytQuick(q){
@@ -498,20 +780,20 @@ function ytQuick(q){
   ytCmd({cmd:'search', query:q});
 }
 async function retryBtPan(){
-  msg('Requesting Bluetooth PAN Tethering connect…');
+  msg('Connecting Bluetooth PAN…');
   try{
     const r=await fetch('/api/bt/pan-retry',{method:'POST'});
     msg(await r.text());
     setTimeout(refresh, 800);
-  }catch(e){ msg('bt pan retry error: '+e); }
+  }catch(e){ msg('BT PAN error: '+e); }
 }
 async function usbReset(){ msg(await (await fetch('/api/usb/reset',{method:'POST'})).text()); }
 async function exportSd(){ msg('Exporting logs… Keep power connected.'); msg(await (await fetch('/api/logs/export-sd',{method:'POST'})).text()); }
 async function setMode(m){ const r=await fetch('/api/usb/mode',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({mode:m})}); msg(await r.text()); }
 async function uploadOta(){
-  const f=$('#ota').files[0]; if(!f){msg('pick cp2aa-daemon binary first');return;}
+  const f=$('#ota').files[0]; if(!f){msg('Select cp2aa-daemon binary first');return;}
   const fd=new FormData(); fd.append('bin',f);
-  msg('uploading '+f.name+'…');
+  msg('Uploading '+f.name+'…');
   const r=await fetch('/api/ota',{method:'POST',body:fd});
   msg(await r.text());
   setTimeout(()=>{ loadCfg(); refresh(); }, 2500);
@@ -530,7 +812,7 @@ function escapeHtml(s){ return (s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'
 function connect(){
   const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/api/logs/ws');
   ws.onopen=()=>{ $('#conn').textContent='live'; $('#conn').classList.add('live'); };
-  ws.onclose=()=>{ $('#conn').textContent='reconnecting…'; $('#conn').classList.remove('live'); setTimeout(connect,1500); };
+  ws.onclose=()=>{ $('#conn').textContent='reconnecting'; $('#conn').classList.remove('live'); setTimeout(connect,1500); };
   ws.onmessage=e=>{ try{ const o=JSON.parse(e.data); if(o.message!==undefined) addLine(o); }catch(_){} };
 }
 refresh(); loadCfg(); connect(); setInterval(refresh,1000);

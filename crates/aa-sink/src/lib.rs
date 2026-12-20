@@ -5,6 +5,7 @@
 pub mod aoa;
 pub mod bt_wireless;
 pub mod frame;
+pub mod msbc;
 pub mod proto;
 pub mod runner;
 pub mod session;

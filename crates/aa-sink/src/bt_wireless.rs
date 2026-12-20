@@ -89,6 +89,21 @@ pub fn sco_fallback_tx_samples(mtu: usize) -> usize {
     (mtu / 2).clamp(24, 120)
 }
 
+/// Duration of `samples` at 8 kHz CVSD mono PCM (`120 samples = 15 ms`).
+pub fn sco_packet_duration(samples: usize) -> Duration {
+    Duration::from_micros((samples as u64).saturating_mul(125))
+}
+
+/// Count saturated (`i16::MAX` / `i16::MIN`) S16LE samples in a PCM buffer.
+pub fn sco_clipped_samples(pcm: &[u8]) -> usize {
+    pcm.chunks_exact(2)
+        .filter(|c| {
+            let s = i16::from_le_bytes([c[0], c[1]]);
+            s == i16::MAX || s == i16::MIN
+        })
+        .count()
+}
+
 /// Peak absolute sample amplitude in an even-length `s16le` PCM buffer (`0..=32768`).
 pub fn pcm_s16le_peak(bytes: &[u8]) -> u16 {
     bytes
@@ -165,7 +180,11 @@ impl ScoEndianDetector {
             return self.decision;
         }
         let (be_peak, le_peak, be_diff, le_diff) = pcm_s16_endian_stats(pcm);
-        if be_peak < Self::MIN_SIGNAL_PEAK && le_peak < Self::MIN_SIGNAL_PEAK {
+        let pairs = pcm.len() / 2;
+        if (be_peak < Self::MIN_SIGNAL_PEAK && le_peak < Self::MIN_SIGNAL_PEAK)
+            || (be_diff == 0 && le_diff == 0)
+            || (pairs > 0 && sco_clipped_samples(pcm).saturating_mul(2) >= pairs)
+        {
             return None;
         }
         self.samples += 1;
@@ -202,6 +221,31 @@ fn sco_hex_preview(bytes: &[u8], max_len: usize) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+/// Partition BlueZ adapters into `(preferred, demoted)`.
+/// Whenever at least one USB Bluetooth dongle (`is_usb == true`, e.g. TP-Link UB500 / RTL8761BU)
+/// is present, prefer ONLY the USB adapter(s) and demote onboard UART Bluetooth (UWE5622) so the
+/// onboard radio is 100% dedicated to 5 GHz Wi-Fi AP and all HFP/mSBC/PAN traffic runs on USB BT.
+/// When no USB dongle is present, keep all adapters (seamless fallback to onboard Bluetooth).
+pub fn select_preferred_bt_adapters(adapters: &[(String, bool)]) -> (Vec<String>, Vec<String>) {
+    let has_usb = adapters.iter().any(|(_, is_usb)| *is_usb);
+    if !has_usb {
+        return (
+            adapters.iter().map(|(p, _)| p.clone()).collect(),
+            Vec::new(),
+        );
+    }
+    let mut preferred = Vec::new();
+    let mut demoted = Vec::new();
+    for (path, is_usb) in adapters {
+        if *is_usb {
+            preferred.push(path.clone());
+        } else {
+            demoted.push(path.clone());
+        }
+    }
+    (preferred, demoted)
 }
 
 pub const AA_SDP_RECORD: &str = concat!(
@@ -589,6 +633,7 @@ pub fn run_aa_rfcomm_loop_with_options<S: Read + Write>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HfpSlcStage {
     WaitBrsfOk,
+    WaitBacOk,
     WaitCindSpecOk,
     WaitCindReadOk,
     WaitCmerOk,
@@ -605,6 +650,7 @@ pub struct HfpHfClient {
     stage: HfpSlcStage,
     ag_features: u32,
     three_way: bool,
+    selected_codec: u8,
 }
 
 impl Default for HfpHfClient {
@@ -614,13 +660,17 @@ impl Default for HfpHfClient {
             stage: HfpSlcStage::WaitBrsfOk,
             ag_features: 0,
             three_way: false,
+            selected_codec: 1,
         }
     }
 }
 
 impl HfpHfClient {
     pub fn initial_command(&self) -> &'static [u8] {
-        b"AT+BRSF=48\r"
+        // Bit 4 (16): Remote volume control
+        // Bit 5 (32): Enhanced call status
+        // Bit 7 (128): Codec negotiation (CVSD=1, mSBC=2)
+        b"AT+BRSF=176\r"
     }
 
     pub fn is_ready(&self) -> bool {
@@ -639,6 +689,10 @@ impl HfpHfClient {
 
     pub fn ag_features(&self) -> u32 {
         self.ag_features
+    }
+
+    pub fn selected_codec(&self) -> u8 {
+        self.selected_codec
     }
 
     /// Feed incoming AT result/unsolicited bytes from the Phone Audio Gateway.
@@ -665,10 +719,20 @@ impl HfpHfClient {
                 .strip_prefix("+BCS:")
                 .or_else(|| line.strip_prefix("+bcs:"))
             {
-                let id = rest.trim();
-                if !id.is_empty() {
-                    tracing::info!(codec_id = id, "bt: HFP codec negotiation AT+BCS");
-                    out.extend_from_slice(format!("AT+BCS={id}\r").as_bytes());
+                let id_str = rest.trim();
+                match id_str.parse::<u8>() {
+                    Ok(id @ (1 | 2)) => {
+                        self.selected_codec = id;
+                        tracing::info!(codec_id = id, "bt: HFP codec negotiation AT+BCS");
+                        out.extend_from_slice(format!("AT+BCS={id}\r").as_bytes());
+                    }
+                    _ => {
+                        tracing::warn!(
+                            codec_id = id_str,
+                            "bt: HFP unsupported +BCS codec; re-advertising AT+BAC=1,2"
+                        );
+                        out.extend_from_slice(b"AT+BAC=1,2\r");
+                    }
                 }
             } else if upper == "RING" {
                 tracing::info!("bt: HFP incoming call ring");
@@ -686,6 +750,15 @@ impl HfpHfClient {
             } else if upper == "OK" {
                 match self.stage {
                     HfpSlcStage::WaitBrsfOk => {
+                        if (self.ag_features & (1 << 9)) != 0 {
+                            self.stage = HfpSlcStage::WaitBacOk;
+                            out.extend_from_slice(b"AT+BAC=1,2\r");
+                        } else {
+                            self.stage = HfpSlcStage::WaitCindSpecOk;
+                            out.extend_from_slice(b"AT+CIND=?\r");
+                        }
+                    }
+                    HfpSlcStage::WaitBacOk => {
                         self.stage = HfpSlcStage::WaitCindSpecOk;
                         out.extend_from_slice(b"AT+CIND=?\r");
                     }
@@ -1095,7 +1168,17 @@ fn iface_is_link_up(dir: &Path) -> bool {
     oper != "down" && (carrier == "1" || oper == "up")
 }
 
-/// Detect whether any BlueZ PAN `bnep*` interface (or bridged `br-pan`) exists and has link/up state in `sys_class_net`.
+fn is_bt_pan_sysfs_iface(sys_class_net: &Path, name: &str) -> bool {
+    if name.starts_with("bnep") {
+        return true;
+    }
+    std::fs::read_to_string(sys_class_net.join(name).join("uevent"))
+        .map(|s| s.lines().any(|line| line.trim() == "DEVTYPE=bluetooth"))
+        .unwrap_or(false)
+}
+
+/// Detect whether any BlueZ PAN `bnep*` (or udev-renamed `DEVTYPE=bluetooth`, or bridged `br-pan`)
+/// interface exists and has link/up state in `sys_class_net`.
 pub fn detect_bt_pan_iface(sys_class_net: &Path) -> Option<String> {
     let Ok(entries) = std::fs::read_dir(sys_class_net) else {
         return None;
@@ -1103,7 +1186,7 @@ pub fn detect_bt_pan_iface(sys_class_net: &Path) -> Option<String> {
     let mut names: Vec<String> = entries
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.starts_with("bnep"))
+        .filter(|n| is_bt_pan_sysfs_iface(sys_class_net, n))
         .collect();
     names.sort();
     for name in &names {
@@ -1177,6 +1260,8 @@ mod linux {
     const AA_PROFILE_PATH: &str = "/org/cp2aa/profile/aa";
     const HFP_PROFILE_PATH: &str = "/org/cp2aa/profile/hfp";
 
+    type HfpCodecs = Arc<Mutex<HashMap<String, u8>>>;
+
     #[derive(Clone)]
     struct BluezShared {
         conn: zbus::Connection,
@@ -1185,6 +1270,7 @@ mod linux {
         aa_active: Arc<AtomicBool>,
         hfp_active: Arc<AtomicBool>,
         hfp_gen: Arc<AtomicU64>,
+        hfp_codecs: HfpCodecs,
         session_connected: Arc<AtomicBool>,
         last_aa_rx_ms: Arc<AtomicU64>,
         pan_retry_requested: Arc<AtomicBool>,
@@ -1441,6 +1527,13 @@ mod linux {
                                     Ok(0) => break,
                                     Ok(n) => {
                                         let (reply, slc_done) = hfp.feed(&buf[..n]);
+                                        // Publish negotiated codec BEFORE sending AT+BCS ACK so the
+                                        // deferred SCO accept sees the new codec immediately.
+                                        shared
+                                            .hfp_codecs
+                                            .lock()
+                                            .unwrap()
+                                            .insert(dev_label.clone(), hfp.selected_codec());
                                         if slc_done {
                                             tracing::info!(
                                                 device = %dev_label,
@@ -1546,11 +1639,13 @@ mod linux {
         bt_notify: Arc<tokio::sync::Notify>,
         stop: Arc<AtomicBool>,
     ) {
+        let hfp_codecs: HfpCodecs = Arc::new(Mutex::new(HashMap::new()));
         let sco_ring = audio_ring.clone();
         let sco_stop = stop.clone();
+        let sco_codecs = hfp_codecs.clone();
         let _ = std::thread::Builder::new()
             .name("cp2aa-bt-sco".into())
-            .spawn(move || run_sco_audio_bridge(sco_ring, sco_stop));
+            .spawn(move || run_sco_audio_bridge(sco_ring, sco_stop, sco_codecs));
 
         let _ = std::thread::Builder::new()
             .name("cp2aa-aa-bt".into())
@@ -1572,6 +1667,7 @@ mod linux {
                             pan_retry_requested.clone(),
                             aa_reconnect_requested.clone(),
                             bt_notify.clone(),
+                            hfp_codecs.clone(),
                             stop.clone(),
                         )
                         .await
@@ -1623,18 +1719,521 @@ mod linux {
         }
     }
 
+    static SCO_CALL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
     struct CallActiveGuard(AudioRing);
 
     impl Drop for CallActiveGuard {
         fn drop(&mut self) {
+            SCO_CALL_ACTIVE.store(false, Ordering::Relaxed);
             self.0.set_call_active(false);
         }
     }
 
-    fn run_sco_audio_bridge(audio_ring: AudioRing, stop: Arc<AtomicBool>) {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum MsbcTransportMode {
+        TransparentMsbc,
+        ControllerPcm16k { swap_bytes: bool },
+    }
+
+    /// Classify a 240-byte (7.5 ms @ 16 kHz mono S16) SCO packet as valid
+    /// controller-decoded 16 kHz linear PCM when a controller ignores
+    /// BT_VOICE=0x0003 transparent mode. Rejects silence, clipped `ff7f`
+    /// saturation, and non-240-byte packets. Returns `Some(swap_bytes)`.
+    pub(super) fn classify_controller_pcm16k_packet(
+        pkt: &[u8],
+        be_pk: u16,
+        le_pk: u16,
+        be_diff: u32,
+        le_diff: u32,
+        clipped: usize,
+    ) -> Option<bool> {
+        if pkt.len() != 240 || clipped >= 20 {
+            return None;
+        }
+        if le_pk > 32 && le_pk < 32_700 && le_diff > 0 && le_diff.saturating_mul(2) < be_diff {
+            return Some(false);
+        }
+        if be_pk > 32 && be_pk < 32_700 && be_diff > 0 && be_diff.saturating_mul(2) < le_diff {
+            return Some(true);
+        }
+        None
+    }
+
+    /// Repacketizes continuous 60-byte H2-framed mSBC encoder output into exact controller
+    /// SCO packet sizes (e.g. `72` bytes for Realtek RTL8761BU / TP-Link UB500 USB Alt 3,
+    /// `60` bytes for Alt 6, `48`/`24` bytes for Alt 2/1). Every 5 × 72-byte packets = 360 bytes
+    /// = 6 exact 60-byte mSBC frames with zero drift or framing corruption.
+    #[derive(Default)]
+    pub(super) struct MsbcTxPacketizer {
+        buf: std::collections::VecDeque<u8>,
+    }
+
+    impl MsbcTxPacketizer {
+        pub(super) fn push_frame(&mut self, frame: &[u8; 60]) {
+            self.buf.extend(frame.iter().copied());
+        }
+
+        pub(super) fn len(&self) -> usize {
+            self.buf.len()
+        }
+
+        pub(super) fn pop_packet(&mut self, pkt_len: usize) -> Option<Vec<u8>> {
+            if pkt_len == 0 || self.buf.len() < pkt_len {
+                return None;
+            }
+            Some(self.buf.drain(..pkt_len).collect())
+        }
+
+        pub(super) fn clear(&mut self) {
+            self.buf.clear();
+        }
+    }
+
+    fn run_msbc_audio_bridge(
+        fd: libc::c_int,
+        mtu: usize,
+        peer: &str,
+        ring: &AudioRing,
+        stop: &AtomicBool,
+    ) {
+        let Some(mut codec) = crate::msbc::Codec::new() else {
+            tracing::warn!("bt: cannot allocate mSBC codec");
+            return;
+        };
+        let _call_guard = CallActiveGuard(ring.clone());
+        SCO_CALL_ACTIVE.store(true, Ordering::Relaxed);
+        ring.clear_call_buffers();
+        ring.set_call_active(true);
+        tracing::info!(
+            peer,
+            mtu,
+            "bt: mSBC transparent SCO connected; software 16kHz duplex codec"
+        );
+        let mut deframer = crate::msbc::Deframer::default();
+        let mut swapped_deframer = crate::msbc::Deframer::default();
+        let mut tx_fifo = MsbcTxPacketizer::default();
+        let mut rx_buf = [0u8; 1024];
+        let mut pending: Option<(Vec<u8>, usize)> = None;
+        let mut tx_pkt_len = 60usize.min(mtu.max(24));
+        let mut last_tx_at = Instant::now();
+        let mut last_rx_at: Option<Instant> = None;
+        let mut mode = MsbcTransportMode::TransparentMsbc;
+        let mut rx_pkts = 0u64;
+        let mut rx_nonzero_pkts = 0u64;
+        let mut rx_clipped_samples = 0u64;
+        let mut rx_first_len = 0usize;
+        let mut rx_min_len = usize::MAX;
+        let mut rx_max_len = 0usize;
+        let mut rx_be_peak = 0u16;
+        let mut rx_le_peak = 0u16;
+        let mut last_be_diff = 0u32;
+        let mut last_le_diff = 0u32;
+        let mut rx_frames = 0u64;
+        let mut rx_invalid = 0u64;
+        let mut rx_pcm_pkts = 0u64;
+        let mut swapped_h2_hits = 0u64;
+        let mut rx_bytes = 0u64;
+        let mut tx_pkts = 0u64;
+        let mut tx_frames = 0u64;
+        let mut tx_bytes = 0u64;
+        let mut rx_peak = 0u16;
+        let mut tx_peak = 0u16;
+        let mut logged_rx = false;
+        let mut logged_first_pkt = false;
+        let mut logged_first_nonzero = false;
+        let mut pcm_candidate_pkts = 0u32;
+        let mut pcm_le_votes = 0u32;
+        let mut pcm_be_votes = 0u32;
+        let queue_tx_packet = |mode: MsbcTransportMode,
+                               pkt_len: usize,
+                               codec: &mut crate::msbc::Codec,
+                               tx_fifo: &mut MsbcTxPacketizer,
+                               tx_frames: &mut u64,
+                               tx_peak: &mut u16|
+         -> Option<Vec<u8>> {
+            match mode {
+                MsbcTransportMode::TransparentMsbc => {
+                    while tx_fifo.len() < pkt_len {
+                        let pcm = ring.pull_call_mic_16k();
+                        *tx_peak =
+                            (*tx_peak).max(pcm.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0));
+                        let packet = codec.encode(&pcm)?;
+                        tx_fifo.push_frame(&packet);
+                        *tx_frames += 1;
+                    }
+                    tx_fifo.pop_packet(pkt_len)
+                }
+                MsbcTransportMode::ControllerPcm16k { swap_bytes } => {
+                    let pcm = ring.pull_call_mic_16k();
+                    *tx_peak =
+                        (*tx_peak).max(pcm.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0));
+                    let mut bytes = Vec::with_capacity(240);
+                    for sample in pcm {
+                        let pair = if swap_bytes {
+                            sample.to_be_bytes()
+                        } else {
+                            sample.to_le_bytes()
+                        };
+                        bytes.extend_from_slice(&pair);
+                    }
+                    *tx_frames += 1;
+                    Some(bytes)
+                }
+            }
+        };
+        while !stop.load(Ordering::Relaxed) {
+            let tx_interval = match mode {
+                // mSBC air stream is 8,000 B/s = 125 us/byte (60 B = 7.5 ms, 72 B = 9.0 ms).
+                MsbcTransportMode::TransparentMsbc => {
+                    Duration::from_micros((tx_pkt_len as u64).saturating_mul(125))
+                }
+                MsbcTransportMode::ControllerPcm16k { .. } => Duration::from_micros(7500),
+            };
+            // Once the controller is delivering RX SCO packets, clock TX strictly 1-for-1 on RX.
+            // Only fall back to a timer if RX stalls for >= 60 ms (prevents 9 ms timer racing
+            // 9.1 ms USB ISO RX packets and transmitting at 1.9x speed).
+            let rx_stalled = last_rx_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(60));
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN | if pending.is_some() { libc::POLLOUT } else { 0 },
+                revents: 0,
+            };
+            let timeout = if rx_stalled {
+                tx_interval
+                    .saturating_sub(last_tx_at.elapsed())
+                    .as_millis()
+                    .clamp(1, 10) as i32
+            } else {
+                20
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            let mut rx_triggered_tx = false;
+            if pfd.revents & libc::POLLIN != 0 {
+                let n = unsafe {
+                    libc::recv(
+                        fd,
+                        rx_buf.as_mut_ptr().cast(),
+                        rx_buf.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if n == 0 {
+                    break;
+                }
+                if n > 0 {
+                    last_rx_at = Some(Instant::now());
+                    let rx_len = n as usize;
+                    let pkt = &rx_buf[..rx_len];
+                    rx_pkts += 1;
+                    rx_bytes += rx_len as u64;
+                    if rx_pkts == 1 {
+                        rx_first_len = rx_len;
+                    }
+                    rx_min_len = rx_min_len.min(rx_len);
+                    rx_max_len = rx_max_len.max(rx_len);
+                    let even_pkt = &pkt[..(rx_len & !1)];
+                    let clipped = sco_clipped_samples(even_pkt);
+                    rx_clipped_samples += clipped as u64;
+                    let (be_pk, le_pk, be_diff, le_diff) = pcm_s16_endian_stats(even_pkt);
+                    rx_be_peak = rx_be_peak.max(be_pk);
+                    rx_le_peak = rx_le_peak.max(le_pk);
+                    last_be_diff = be_diff;
+                    last_le_diff = le_diff;
+                    if !logged_first_pkt {
+                        logged_first_pkt = true;
+                        tracing::info!(
+                            peer,
+                            bytes = rx_len,
+                            be_peak = be_pk,
+                            le_peak = le_pk,
+                            be_diff,
+                            le_diff,
+                            clipped,
+                            hex = %sco_hex_preview(pkt, 32),
+                            "bt: mSBC first RX packet"
+                        );
+                    }
+                    if be_pk > 0 || le_pk > 0 {
+                        rx_nonzero_pkts += 1;
+                        if !logged_first_nonzero {
+                            logged_first_nonzero = true;
+                            tracing::info!(
+                                peer,
+                                pkt_idx = rx_pkts,
+                                bytes = rx_len,
+                                be_peak = be_pk,
+                                le_peak = le_pk,
+                                be_diff,
+                                le_diff,
+                                clipped,
+                                hex = %sco_hex_preview(pkt, 32),
+                                "bt: mSBC first non-zero RX packet"
+                            );
+                        }
+                    }
+                    match mode {
+                        MsbcTransportMode::TransparentMsbc => {
+                            if (24..=mtu).contains(&rx_len) && rx_len != tx_pkt_len {
+                                tracing::info!(
+                                    peer,
+                                    prev_tx_pkt_len = tx_pkt_len,
+                                    new_tx_pkt_len = rx_len,
+                                    "bt: mSBC matching TX SCO packet size to controller RX size"
+                                );
+                                tx_pkt_len = rx_len;
+                            }
+                            for packet in deframer.push(pkt) {
+                                if let Some(pcm) = codec.decode(&packet) {
+                                    rx_frames += 1;
+                                    let peak =
+                                        pcm.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
+                                    rx_peak = rx_peak.max(peak);
+                                    if peak > 0 && !logged_rx {
+                                        logged_rx = true;
+                                        tracing::info!(
+                                            peer,
+                                            peak,
+                                            rx_frames,
+                                            "bt: mSBC first decoded voice"
+                                        );
+                                    }
+                                    let bytes: Vec<u8> =
+                                        pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+                                    ring.push_voice_16k_mono_s16le(&bytes);
+                                } else {
+                                    rx_invalid += 1;
+                                }
+                            }
+                            if rx_frames == 0 {
+                                // Check whether a 16-bit byte-swapped view carries H2 mSBC headers.
+                                if rx_len >= 2 {
+                                    let mut swapped = vec![0u8; even_pkt.len()];
+                                    for (dst, src) in
+                                        swapped.chunks_exact_mut(2).zip(even_pkt.chunks_exact(2))
+                                    {
+                                        dst[0] = src[1];
+                                        dst[1] = src[0];
+                                    }
+                                    let hits = swapped_deframer.push(&swapped).len() as u64;
+                                    if hits > 0 {
+                                        let prev = swapped_h2_hits;
+                                        swapped_h2_hits += hits;
+                                        if prev == 0 {
+                                            tracing::info!(
+                                                peer,
+                                                pkt_idx = rx_pkts,
+                                                hits,
+                                                "bt: mSBC detected byte-swapped H2 frames"
+                                            );
+                                        }
+                                    }
+                                }
+                                if let Some(swap_bytes) = classify_controller_pcm16k_packet(
+                                    even_pkt, be_pk, le_pk, be_diff, le_diff, clipped,
+                                ) {
+                                    pcm_candidate_pkts += 1;
+                                    if swap_bytes {
+                                        pcm_be_votes += 1;
+                                    } else {
+                                        pcm_le_votes += 1;
+                                    }
+                                }
+                                if rx_pkts >= 16 && pcm_candidate_pkts >= 6 {
+                                    let swap_bytes = pcm_be_votes > pcm_le_votes;
+                                    mode = MsbcTransportMode::ControllerPcm16k { swap_bytes };
+                                    pending = None;
+                                    tx_fifo.clear();
+                                    tracing::info!(
+                                        peer,
+                                        swap_bytes,
+                                        pcm_candidate_pkts,
+                                        pcm_le_votes,
+                                        pcm_be_votes,
+                                        be_peak = be_pk,
+                                        le_peak = le_pk,
+                                        be_diff,
+                                        le_diff,
+                                        hex = %sco_hex_preview(pkt, 32),
+                                        "bt: mSBC controller delivered decoded 16kHz PCM; switching to 16kHz PCM duplex"
+                                    );
+                                }
+                            }
+                        }
+                        MsbcTransportMode::ControllerPcm16k { swap_bytes } => {
+                            if !even_pkt.is_empty() {
+                                rx_pcm_pkts += 1;
+                                if swap_bytes {
+                                    let mut pcm_le = vec![0u8; even_pkt.len()];
+                                    for (dst, src) in
+                                        pcm_le.chunks_exact_mut(2).zip(even_pkt.chunks_exact(2))
+                                    {
+                                        dst[0] = src[1];
+                                        dst[1] = src[0];
+                                    }
+                                    rx_peak = rx_peak.max(be_pk);
+                                    ring.push_voice_16k_mono_s16le(&pcm_le);
+                                } else {
+                                    rx_peak = rx_peak.max(le_pk);
+                                    ring.push_voice_16k_mono_s16le(even_pkt);
+                                }
+                                if rx_peak > 0 && !logged_rx {
+                                    logged_rx = true;
+                                    tracing::info!(
+                                        peer,
+                                        peak = rx_peak,
+                                        rx_pcm_pkts,
+                                        swap_bytes,
+                                        "bt: mSBC controller-PCM first voice forwarded"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    // RX-clocked TX (1-for-1 per RX packet): eliminates crystal drift and
+                    // matches USB ISO Alt-setting packet framing (e.g. 72 B on RTL8761BU ALT3).
+                    if pending.is_none() {
+                        let Some(tx_pkt) = queue_tx_packet(
+                            mode,
+                            tx_pkt_len,
+                            &mut codec,
+                            &mut tx_fifo,
+                            &mut tx_frames,
+                            &mut tx_peak,
+                        ) else {
+                            tracing::warn!("bt: mSBC encode failed");
+                            break;
+                        };
+                        pending = Some((tx_pkt, 0));
+                        rx_triggered_tx = true;
+                    }
+                } else {
+                    let e = std::io::Error::last_os_error();
+                    if !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) {
+                        break;
+                    }
+                }
+            }
+            // Fallback timer TX ONLY if RX has not arrived yet or stalled >= 60 ms.
+            let rx_stalled_now =
+                last_rx_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(60));
+            if pending.is_none()
+                && !rx_triggered_tx
+                && rx_stalled_now
+                && last_tx_at.elapsed() >= tx_interval
+            {
+                let Some(tx_pkt) = queue_tx_packet(
+                    mode,
+                    tx_pkt_len,
+                    &mut codec,
+                    &mut tx_fifo,
+                    &mut tx_frames,
+                    &mut tx_peak,
+                ) else {
+                    tracing::warn!("bt: mSBC encode failed");
+                    break;
+                };
+                pending = Some((tx_pkt, 0));
+            }
+            if pending.is_some() && (rx_triggered_tx || pfd.revents & libc::POLLOUT != 0) {
+                if let Some((packet, offset)) = pending.as_mut() {
+                    let end = (*offset + mtu).min(packet.len());
+                    let n = unsafe {
+                        libc::send(
+                            fd,
+                            packet[*offset..end].as_ptr().cast(),
+                            end - *offset,
+                            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                        )
+                    };
+                    match n.cmp(&0) {
+                        std::cmp::Ordering::Greater => {
+                            *offset += n as usize;
+                            tx_bytes += n as u64;
+                            last_tx_at = Instant::now();
+                            if *offset == packet.len() {
+                                tx_pkts += 1;
+                                pending = None;
+                            }
+                        }
+                        std::cmp::Ordering::Less => {
+                            let e = std::io::Error::last_os_error();
+                            if !matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                            ) {
+                                break;
+                            }
+                        }
+                        std::cmp::Ordering::Equal => {
+                            break;
+                        }
+                    }
+                }
+            }
+            if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                break;
+            }
+        }
+        let min_len = if rx_min_len == usize::MAX {
+            0
+        } else {
+            rx_min_len
+        };
+        tracing::info!(
+            peer,
+            mode = ?mode,
+            rx_pkts,
+            rx_bytes,
+            rx_first_len,
+            rx_min_len = min_len,
+            rx_max_len,
+            rx_nonzero_pkts,
+            rx_clipped_samples,
+            rx_be_peak,
+            rx_le_peak,
+            last_be_diff,
+            last_le_diff,
+            rx_frames,
+            rx_invalid,
+            rx_pcm_pkts,
+            swapped_h2_hits,
+            rx_peak,
+            tx_pkts,
+            tx_pkt_len,
+            tx_frames,
+            tx_bytes,
+            tx_peak,
+            "bt: mSBC SCO closed"
+        );
+        if rx_bytes > 0 && rx_frames == 0 && rx_pcm_pkts == 0 {
+            tracing::warn!(
+                peer,
+                rx_bytes,
+                rx_pkts,
+                rx_nonzero_pkts,
+                rx_clipped_samples,
+                rx_be_peak,
+                rx_le_peak,
+                "bt: mSBC received no valid H2 frames or 16kHz PCM; controller transport requires investigation"
+            );
+        }
+    }
+
+    fn run_sco_audio_bridge(audio_ring: AudioRing, stop: Arc<AtomicBool>, codecs: HfpCodecs) {
         const BTPROTO_SCO: libc::c_int = 2;
         const SOL_BLUETOOTH: libc::c_int = 274;
         const BT_VOICE: libc::c_int = 11;
+        const BT_DEFER_SETUP: libc::c_int = 7;
         const BT_VOICE_CVSD_16BIT: u16 = 0x0060;
         const SOL_SCO: libc::c_int = 17;
         const SCO_OPTIONS: libc::c_int = 1;
@@ -1691,7 +2290,23 @@ mod linux {
                 continue;
             }
 
-            // On Linux 6.12+, setsockopt(BT_VOICE) requires BT_BOUND/BT_CONNECT2 state (post-bind, pre-listen).
+            // Without deferred setup Linux accepts inbound SCO using hdev->voice_setting,
+            // not this socket's BT_VOICE. Defer until the accepted socket has CVSD/mSBC set.
+            let defer: libc::c_int = 1;
+            if unsafe {
+                libc::setsockopt(
+                    listen_fd,
+                    SOL_BLUETOOTH,
+                    BT_DEFER_SETUP,
+                    (&defer as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&defer) as libc::socklen_t,
+                )
+            } < 0
+            {
+                tracing::warn!(err = %std::io::Error::last_os_error(), "bt: SCO deferred setup failed");
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
             let listen_voice = BtVoice {
                 setting: BT_VOICE_CVSD_16BIT,
             };
@@ -1705,7 +2320,7 @@ mod linux {
                 )
             };
             if listen_voice_rc < 0 {
-                tracing::warn!(
+                tracing::debug!(
                     err = %std::io::Error::last_os_error(),
                     "bt: setsockopt listen BT_VOICE CVSD failed"
                 );
@@ -1759,6 +2374,60 @@ mod linux {
                     continue;
                 }
                 let _conn_guard = FdGuard(conn_fd);
+                let peer_mac = format_bdaddr_le(&peer.sco_bdaddr);
+                let codec = codecs.lock().unwrap().get(&peer_mac).copied().unwrap_or(1);
+                let connection_voice = BtVoice {
+                    setting: if codec == 2 {
+                        0x0003
+                    } else {
+                        BT_VOICE_CVSD_16BIT
+                    },
+                };
+                if unsafe {
+                    libc::setsockopt(
+                        conn_fd,
+                        SOL_BLUETOOTH,
+                        BT_VOICE,
+                        (&connection_voice as *const BtVoice).cast(),
+                        std::mem::size_of::<BtVoice>() as libc::socklen_t,
+                    )
+                } < 0
+                {
+                    tracing::warn!(codec, err = %std::io::Error::last_os_error(), "bt: deferred SCO voice setup failed");
+                    continue;
+                }
+                let mut setup_byte = 0u8;
+                if unsafe {
+                    libc::recv(
+                        conn_fd,
+                        (&mut setup_byte as *mut u8).cast(),
+                        1,
+                        libc::MSG_DONTWAIT,
+                    )
+                } < 0
+                {
+                    tracing::warn!(err = %std::io::Error::last_os_error(), "bt: deferred SCO accept failed");
+                    continue;
+                }
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut connected = false;
+                while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    let mut ready = libc::pollfd {
+                        fd: conn_fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    if unsafe { libc::poll(&mut ready, 1, 100) } > 0 {
+                        connected = ready.revents & libc::POLLOUT != 0
+                            && ready.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)
+                                == 0;
+                        break;
+                    }
+                }
+                if !connected {
+                    tracing::warn!("bt: deferred SCO connection did not become ready");
+                    continue;
+                }
 
                 let mut actual_voice = BtVoice { setting: 0xffff };
                 let mut voice_len = std::mem::size_of::<BtVoice>() as libc::socklen_t;
@@ -1790,7 +2459,13 @@ mod linux {
                     )
                 };
                 let mtu = sanitize_sco_mtu(opts.mtu);
-                let peer_mac = format_bdaddr_le(&peer.sco_bdaddr);
+                tracing::info!(peer = %peer_mac, codec, mtu,
+                    voice_setting = %format_args!("0x{:04x}", actual_voice.setting),
+                    "bt: accepted negotiated SCO transport");
+                if codec == 2 {
+                    run_msbc_audio_bridge(conn_fd, mtu, &peer_mac, &audio_ring, &stop);
+                    continue;
+                }
 
                 let _call_guard = CallActiveGuard(audio_ring.clone());
                 audio_ring.clear_call_buffers();
@@ -1807,6 +2482,7 @@ mod linux {
                 let mut rx_pkts = 0u64;
                 let mut rx_bytes = 0u64;
                 let mut rx_nonzero_pkts = 0u64;
+                let mut rx_clipped_samples = 0u64;
                 let mut rx_peak = 0u16;
                 let mut rx_be_peak = 0u16;
                 let mut rx_le_peak = 0u16;
@@ -1820,18 +2496,14 @@ mod linux {
                 let mut tx_peak = 0u16;
                 let mut last_tx_at = Instant::now();
                 let send_sco_tx = |samples: usize,
-                                   swap_bytes: bool,
                                    tx_pkts: &mut u64,
                                    tx_bytes: &mut u64,
                                    tx_nonzero_pkts: &mut u64,
                                    tx_peak: &mut u16,
                                    last_tx_at: &mut Instant|
                  -> bool {
-                    let mut tx_pcm = audio_ring.pull_mic_8k_mono_s16le(samples);
+                    let tx_pcm = audio_ring.pull_mic_8k_mono_s16le(samples);
                     let pk = pcm_s16le_peak(&tx_pcm);
-                    if swap_bytes {
-                        swap_pcm_s16_bytes(&mut tx_pcm);
-                    }
                     let sent = unsafe {
                         libc::send(
                             conn_fd,
@@ -1876,7 +2548,12 @@ mod linux {
                         events: libc::POLLIN,
                         revents: 0,
                     };
-                    let rc = unsafe { libc::poll(&mut cpfd, 1, 20) };
+                    let packet_duration = sco_packet_duration(sco_fallback_tx_samples(mtu));
+                    let wait_ms = packet_duration
+                        .saturating_sub(last_tx_at.elapsed())
+                        .as_millis()
+                        .clamp(1, 20) as i32;
+                    let rc = unsafe { libc::poll(&mut cpfd, 1, wait_ms) };
                     if rc < 0 {
                         let err = std::io::Error::last_os_error();
                         if err.kind() == std::io::ErrorKind::Interrupted {
@@ -1911,6 +2588,7 @@ mod linux {
                                 rx_pkts += 1;
                                 rx_bytes += rx_len as u64;
                                 let pkt = &mut rx_buf[..rx_len];
+                                rx_clipped_samples += sco_clipped_samples(pkt) as u64;
                                 let (be_pk, le_pk, be_diff, le_diff) = pcm_s16_endian_stats(pkt);
                                 rx_be_peak = rx_be_peak.max(be_pk);
                                 rx_le_peak = rx_le_peak.max(le_pk);
@@ -1934,19 +2612,16 @@ mod linux {
                                     }
                                 }
                                 let prev_decision = endian_detector.decision();
-                                let swap_bytes = endian_detector.feed(pkt).unwrap_or(false);
+                                let suggested_swap = endian_detector.feed(pkt).unwrap_or(false);
                                 if prev_decision.is_none() && endian_detector.decision().is_some() {
                                     let (be_diff_avg, le_diff_avg) = endian_detector.averages();
                                     tracing::info!(
                                         peer = %peer_mac,
-                                        swap_bytes,
+                                        suggested_swap,
                                         be_diff_avg,
                                         le_diff_avg,
-                                        "bt: HFP SCO endianness detected"
+                                        "bt: HFP SCO endianness diagnostic (PCM remains S16LE)"
                                     );
-                                }
-                                if swap_bytes {
-                                    swap_pcm_s16_bytes(pkt);
                                 }
                                 let pk = pcm_s16le_peak(pkt);
                                 if pk > 0 {
@@ -1964,10 +2639,8 @@ mod linux {
                                 audio_ring.push_voice_8k_mono_s16le(pkt);
                             }
                             let tx_samples = (rx_len / 2).clamp(24, mtu / 2);
-                            let swap_bytes = endian_detector.decision().unwrap_or(false);
                             if !send_sco_tx(
                                 tx_samples,
-                                swap_bytes,
                                 &mut tx_pkts,
                                 &mut tx_bytes,
                                 &mut tx_nonzero_pkts,
@@ -1980,10 +2653,9 @@ mod linux {
                         }
                     }
                     if !tx_sent_this_iter
-                        && last_tx_at.elapsed() >= Duration::from_millis(20)
+                        && last_tx_at.elapsed() >= packet_duration
                         && !send_sco_tx(
                             sco_fallback_tx_samples(mtu),
-                            endian_detector.decision().unwrap_or(false),
                             &mut tx_pkts,
                             &mut tx_bytes,
                             &mut tx_nonzero_pkts,
@@ -1999,12 +2671,13 @@ mod linux {
                     rx_pkts,
                     rx_bytes,
                     rx_nonzero_pkts,
+                    rx_clipped_samples,
                     rx_peak,
                     rx_be_peak,
                     rx_le_peak,
                     rx_be_diff = last_be_diff,
                     rx_le_diff = last_le_diff,
-                    sco_swap_bytes = endian_detector.decision().unwrap_or(false),
+                    sco_swap_bytes = false,
                     tx_pkts,
                     tx_bytes,
                     tx_nonzero_pkts,
@@ -2136,6 +2809,7 @@ mod linux {
         pan_retry_requested: Arc<AtomicBool>,
         aa_reconnect_requested: Arc<AtomicBool>,
         bt_notify: Arc<tokio::sync::Notify>,
+        hfp_codecs: HfpCodecs,
         stop: Arc<AtomicBool>,
     ) -> Result<()> {
         let conn = zbus::Connection::system().await?;
@@ -2146,6 +2820,7 @@ mod linux {
             aa_active: Arc::new(AtomicBool::new(false)),
             hfp_active: Arc::new(AtomicBool::new(false)),
             hfp_gen: Arc::new(AtomicU64::new(0)),
+            hfp_codecs,
             session_connected: session_connected.clone(),
             last_aa_rx_ms,
             pan_retry_requested,
@@ -2243,11 +2918,11 @@ mod linux {
             poll_state.was_aa_streaming = aa_streaming;
 
             let aa_busy = aa_streaming || aa_session_up || shared.aa_active.load(Ordering::Relaxed);
-            // Block unsolicited NAP attempts only while BT AA RFCOMM Wi-Fi handover is in flight;
-            // once TCP `:5288` projection streams (`VideoStarted`), allow NAP immediately even if
-            // the phone keeps the RFCOMM fd open.
+            // Block unsolicited NAP attempts while BT AA RFCOMM Wi-Fi handover is in flight OR
+            // while an active HFP SCO call is running (avoids BNEP L2CAP storms competing with call audio).
             let aa_handover_active =
-                shared.aa_active.load(Ordering::Relaxed) && !aa_streaming && !aa_session_up;
+                (shared.aa_active.load(Ordering::Relaxed) && !aa_streaming && !aa_session_up)
+                    || SCO_CALL_ACTIVE.load(Ordering::Relaxed);
             let certs_ready = aa_wireless_certs_ready(&status.lock().unwrap());
             if !certs_ready {
                 was_paused_no_cert = true;
@@ -2369,7 +3044,7 @@ mod linux {
         hfp_opts.insert("Name", Value::from("Hands-Free unit"));
         hfp_opts.insert("AutoConnect", Value::from(true));
         hfp_opts.insert("Version", Value::from(0x0107u16));
-        hfp_opts.insert("Features", Value::from(0x0010u16));
+        hfp_opts.insert("Features", Value::from(0x0030u16));
         hfp_opts.insert("RequireAuthentication", Value::from(false));
         hfp_opts.insert("RequireAuthorization", Value::from(false));
         let _ = conn
@@ -2409,6 +3084,62 @@ mod linux {
             )
             .await?;
         Ok(reply.body().deserialize()?)
+    }
+
+    fn is_usb_bluetooth_adapter(adapter_path: &str) -> bool {
+        let adapter = adapter_path.rsplit('/').next().unwrap_or("hci0");
+        let dev_path = Path::new("/sys/class/bluetooth")
+            .join(adapter)
+            .join("device");
+        std::fs::canonicalize(dev_path)
+            .ok()
+            .and_then(|p| p.to_str().map(|s| s.contains("/usb")))
+            .unwrap_or(false)
+    }
+
+    async fn apply_car_audio_class(adapter_path: &str) {
+        let adapter = adapter_path.rsplit('/').next().unwrap_or("hci0");
+        if let Some(idx) = adapter.strip_prefix("hci") {
+            let mut cmd = tokio::process::Command::new("btmgmt");
+            cmd.args(["--index", idx, "class", "4", "32"])
+                .kill_on_drop(true);
+            let _ = tokio::time::timeout(Duration::from_secs(1), cmd.output()).await;
+        }
+        let mut hci_cmd = tokio::process::Command::new("hciconfig");
+        hci_cmd
+            .args([adapter, "class", "0x260420", "piscan"])
+            .kill_on_drop(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), hci_cmd.output()).await;
+    }
+
+    async fn demote_onboard_adapter(conn: &zbus::Connection, path: &str) {
+        let _ = set_dbus_prop(
+            conn,
+            "org.bluez",
+            path,
+            "org.bluez.Adapter1",
+            "Discoverable",
+            Value::from(false),
+        )
+        .await;
+        let _ = set_dbus_prop(
+            conn,
+            "org.bluez",
+            path,
+            "org.bluez.Adapter1",
+            "Pairable",
+            Value::from(false),
+        )
+        .await;
+        let _ = set_dbus_prop(
+            conn,
+            "org.bluez",
+            path,
+            "org.bluez.Adapter1",
+            "Powered",
+            Value::from(false),
+        )
+        .await;
     }
 
     async fn sync_br_pan_mac_with_adapter(adapter_path: &str) {
@@ -2522,6 +3253,7 @@ mod linux {
         )
         .await;
         sync_br_pan_mac_with_adapter(path).await;
+        apply_car_audio_class(path).await;
         if let Err(e) = conn
             .call_method(
                 Some("org.bluez"),
@@ -2544,18 +3276,28 @@ mod linux {
     }
 
     async fn configure_adapters(conn: &zbus::Connection) -> Result<Vec<String>> {
-        let mut adapters = Vec::new();
+        let mut discovered = Vec::new();
         if let Ok(objs) = get_managed_objects(conn).await {
             for (path, ifaces) in objs {
                 if ifaces.contains_key("org.bluez.Adapter1") {
-                    adapters.push(path.to_string());
+                    let p = path.to_string();
+                    let is_usb = is_usb_bluetooth_adapter(&p);
+                    discovered.push((p, is_usb));
                 }
             }
         }
-        for path in &adapters {
+        let (preferred, demoted) = select_preferred_bt_adapters(&discovered);
+        for path in &demoted {
+            tracing::info!(
+                adapter = %path,
+                "bt: USB Bluetooth dongle present; powering down onboard adapter to dedicate UWE5622 to Wi-Fi"
+            );
+            demote_onboard_adapter(conn, path).await;
+        }
+        for path in &preferred {
             configure_adapter(conn, path).await;
         }
-        Ok(adapters)
+        Ok(preferred)
     }
 
     fn prop_bool(props: &HashMap<String, OwnedValue>, key: &str) -> bool {
@@ -2739,15 +3481,37 @@ mod linux {
         let mut candidates = Vec::new();
         let mut seen_paths = std::collections::HashSet::new();
 
+        let mut discovered_adapters = Vec::new();
+        for (path, ifaces) in &objs {
+            if ifaces.contains_key("org.bluez.Adapter1") {
+                let path_str = path.to_string();
+                let is_usb = is_usb_bluetooth_adapter(&path_str);
+                discovered_adapters.push((path_str, is_usb));
+            }
+        }
+        let (preferred_list, demoted_list) = select_preferred_bt_adapters(&discovered_adapters);
+        let preferred_set: std::collections::HashSet<String> = preferred_list.into_iter().collect();
+        let demoted_set: std::collections::HashSet<String> = demoted_list.into_iter().collect();
+
         for (path, ifaces) in &objs {
             let Some(adapter) = ifaces.get("org.bluez.Adapter1") else {
                 continue;
             };
             let path_str = path.to_string();
-            seen_adapters.insert(path_str.clone());
             let powered = prop_bool(adapter, "Powered");
             let discoverable = prop_bool(adapter, "Discoverable");
             let pairable = prop_bool(adapter, "Pairable");
+            if demoted_set.contains(&path_str) {
+                if powered || discoverable || pairable {
+                    tracing::info!(
+                        adapter = %path_str,
+                        "bt: USB Bluetooth adapter active; powering down onboard adapter"
+                    );
+                    demote_onboard_adapter(conn, &path_str).await;
+                }
+                continue;
+            }
+            seen_adapters.insert(path_str.clone());
             if powered {
                 any_adapter_powered = true;
             }
@@ -2755,6 +3519,7 @@ mod linux {
             if newly_seen || !powered || !discoverable || !pairable {
                 tracing::info!(
                     adapter = %path_str,
+                    usb_bt = is_usb_bluetooth_adapter(&path_str),
                     newly_seen,
                     powered,
                     discoverable,
@@ -2773,13 +3538,20 @@ mod linux {
             let Some(dev) = ifaces.get("org.bluez.Device1") else {
                 continue;
             };
+            let path_str = path.to_string();
+            if !preferred_set.is_empty()
+                && !preferred_set
+                    .iter()
+                    .any(|ap| path_str.starts_with(&format!("{ap}/")))
+            {
+                continue;
+            }
             let paired = prop_bool(dev, "Paired");
             let trusted = prop_bool(dev, "Trusted");
             let connected = prop_bool(dev, "Connected");
             let label = prop_str(dev, "Alias")
                 .or_else(|| prop_str(dev, "Name"))
                 .or_else(|| prop_str(dev, "Address"));
-            let path_str = path.to_string();
             seen_paths.insert(path_str.clone());
 
             let prev_connected = state
@@ -3317,15 +4089,19 @@ mod tests {
 
     #[test]
     fn hfp_hf_client_completes_slc_with_and_without_three_way_and_codec() {
-        // Case 1: AG advertises 3-way calling (bit 0 = 1 in +BRSF: 1023) -> runs AT+CHLD=?
+        // Case 1: AG advertises 3-way calling + codec negotiation (bit 0 & bit 9 in +BRSF: 1023)
         let mut hfp = HfpHfClient::default();
-        assert_eq!(hfp.initial_command(), b"AT+BRSF=48\r");
+        assert_eq!(hfp.initial_command(), b"AT+BRSF=176\r");
         assert!(!hfp.is_ready());
 
         let (reply, done) = hfp.feed(b"\r\n+BRSF: 1023\r\n\r\nOK\r\n");
         assert!(!done);
         assert!(hfp.three_way());
         assert_eq!(hfp.ag_features(), 1023);
+        assert_eq!(reply, b"AT+BAC=1,2\r");
+
+        let (reply, done) = hfp.feed(b"\r\nOK\r\n");
+        assert!(!done);
         assert_eq!(reply, b"AT+CIND=?\r");
 
         let (reply, done) = hfp.feed(b"\r\n+CIND: (\"service\",(0,1))\r\n\r\nOK\r\n");
@@ -4291,5 +5067,129 @@ bluetoothd: bnep0 final 7
         .unwrap();
         assert!(parked.tx.is_empty());
         assert!(stages.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn msbc_controller_pcm16k_classifier_accepts_sine_and_rejects_silence_or_clipped() {
+        let mut le_sine = Vec::with_capacity(240);
+        let mut be_sine = Vec::with_capacity(240);
+        for i in 0..120 {
+            let s =
+                ((2.0 * std::f64::consts::PI * 400.0 * i as f64 / 16000.0).sin() * 6000.0) as i16;
+            le_sine.extend_from_slice(&s.to_le_bytes());
+            be_sine.extend_from_slice(&s.to_be_bytes());
+        }
+        let (be_pk, le_pk, be_diff, le_diff) = pcm_s16_endian_stats(&le_sine);
+        assert_eq!(
+            super::linux::classify_controller_pcm16k_packet(
+                &le_sine,
+                be_pk,
+                le_pk,
+                be_diff,
+                le_diff,
+                sco_clipped_samples(&le_sine),
+            ),
+            Some(false)
+        );
+        let (be_pk, le_pk, be_diff, le_diff) = pcm_s16_endian_stats(&be_sine);
+        assert_eq!(
+            super::linux::classify_controller_pcm16k_packet(
+                &be_sine,
+                be_pk,
+                le_pk,
+                be_diff,
+                le_diff,
+                sco_clipped_samples(&be_sine),
+            ),
+            Some(true)
+        );
+        let zeros = vec![0u8; 240];
+        let (be_pk, le_pk, be_diff, le_diff) = pcm_s16_endian_stats(&zeros);
+        assert_eq!(
+            super::linux::classify_controller_pcm16k_packet(
+                &zeros,
+                be_pk,
+                le_pk,
+                be_diff,
+                le_diff,
+                sco_clipped_samples(&zeros),
+            ),
+            None
+        );
+        let mut clipped = Vec::with_capacity(240);
+        for _ in 0..120 {
+            clipped.extend_from_slice(&[0xff, 0x7f]);
+        }
+        let (be_pk, le_pk, be_diff, le_diff) = pcm_s16_endian_stats(&clipped);
+        assert_eq!(
+            super::linux::classify_controller_pcm16k_packet(
+                &clipped,
+                be_pk,
+                le_pk,
+                be_diff,
+                le_diff,
+                sco_clipped_samples(&clipped),
+            ),
+            None
+        );
+        assert_eq!(
+            super::linux::classify_controller_pcm16k_packet(&le_sine[..60], 1000, 1000, 500, 10, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn preferred_bt_adapters_picks_usb_dongle_and_demotes_onboard_uart() {
+        let (pref, dem) =
+            super::select_preferred_bt_adapters(&[("/org/bluez/hci0".to_string(), false)]);
+        assert_eq!(pref, vec!["/org/bluez/hci0"]);
+        assert!(dem.is_empty());
+
+        let (pref, dem) = super::select_preferred_bt_adapters(&[
+            ("/org/bluez/hci0".to_string(), false),
+            ("/org/bluez/hci1".to_string(), true),
+        ]);
+        assert_eq!(pref, vec!["/org/bluez/hci1"]);
+        assert_eq!(dem, vec!["/org/bluez/hci0"]);
+
+        let (pref, dem) =
+            super::select_preferred_bt_adapters(&[("/org/bluez/hci0".to_string(), true)]);
+        assert_eq!(pref, vec!["/org/bluez/hci0"]);
+        assert!(dem.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn msbc_tx_packetizer_rechunks_60_byte_frames_into_72_byte_alt3_packets() {
+        let mut enc = crate::msbc::Codec::new().unwrap();
+        let mut dec = crate::msbc::Codec::new().unwrap();
+        let mut deframer = crate::msbc::Deframer::default();
+        let mut tx = super::linux::MsbcTxPacketizer::default();
+        let mut decoded_frames = 0usize;
+        let mut decoded_peak = 0u16;
+        // 6 mSBC frames (360 bytes) -> exact 5 × 72-byte USB Alt 3 SCO packets.
+        for frame in 0..6 {
+            let pcm = std::array::from_fn(|i| {
+                ((2.0 * std::f64::consts::PI * 400.0 * (frame * 120 + i) as f64 / 16000.0).sin()
+                    * 6000.0) as i16
+            });
+            tx.push_frame(&enc.encode(&pcm).unwrap());
+        }
+        let mut sent_pkts = 0usize;
+        while let Some(pkt) = tx.pop_packet(72) {
+            assert_eq!(pkt.len(), 72);
+            sent_pkts += 1;
+            for f in deframer.push(&pkt) {
+                let pcm = dec.decode(&f).unwrap();
+                decoded_frames += 1;
+                decoded_peak =
+                    decoded_peak.max(pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0));
+            }
+        }
+        assert_eq!(sent_pkts, 5);
+        assert_eq!(tx.len(), 0);
+        assert_eq!(decoded_frames, 6);
+        assert!((1000..15000).contains(&decoded_peak));
     }
 }

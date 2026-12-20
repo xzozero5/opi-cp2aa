@@ -1802,6 +1802,24 @@ fn run_playback_worker_with_net(
     cached_extract: Option<ExtractedMedia>,
     net: NetRouteInfo,
 ) {
+    run_playback_attempt(core, my_gen, url, start_ms, cached_extract, net, false);
+}
+
+fn should_retry_rejected_stream(error: &str, already_retried: bool) -> bool {
+    !already_retried
+        && error.contains("read FLV header")
+        && (error.contains("HTTP error 403") || error.contains("Server returned 403"))
+}
+
+fn run_playback_attempt(
+    core: Arc<EngineCore>,
+    my_gen: u64,
+    url: String,
+    start_ms: u64,
+    cached_extract: Option<ExtractedMedia>,
+    net: NetRouteInfo,
+    force_ytdlp: bool,
+) {
     if let Err(msg) = require_online_route(&net) {
         if is_gen_current(&core, my_gen) {
             tracing::warn!(
@@ -1825,41 +1843,60 @@ fn run_playback_worker_with_net(
         ipv4_only,
     });
 
-    let extracted = match cached_extract {
-        Some(ex) => ex,
-        None => {
-            let hit = cache_key
-                .as_ref()
-                .and_then(|k| core.extract_cache.lock().unwrap().get(k, Instant::now()));
-            match hit {
-                Some(ex) => ex,
-                None => match extract_stream(&core, my_gen, &url, quality, is_bnep, ipv4_only) {
-                    Ok(ex) => {
-                        if !ex.stream.is_live {
-                            if let Some(vid) = url_vid.clone().or_else(|| ex.video_id.clone()) {
-                                let k = ExtractCacheKey {
-                                    video_id: vid,
-                                    quality,
-                                    ipv4_only,
-                                };
-                                core.extract_cache.lock().unwrap().put(
-                                    k,
-                                    ex.clone(),
-                                    Instant::now(),
-                                );
+    let extracted = if force_ytdlp {
+        // Native player can report OK yet hand out an immediately rejected CDN URL.
+        // Bypass both extraction caches and the native clients for this single retry.
+        match extract_via_yt_dlp(&core, my_gen, &url, quality, is_bnep, ipv4_only) {
+            Ok(ex) => ex,
+            Err(e) => {
+                if is_gen_current(&core, my_gen) {
+                    core.state.lock().unwrap().last_error = Some(format!("{e:#}"));
+                    core.stop_all();
+                }
+                return;
+            }
+        }
+    } else {
+        match cached_extract {
+            Some(ex) => ex,
+            None => {
+                let hit = cache_key
+                    .as_ref()
+                    .and_then(|k| core.extract_cache.lock().unwrap().get(k, Instant::now()));
+                match hit {
+                    Some(ex) => ex,
+                    None => {
+                        match extract_stream(&core, my_gen, &url, quality, is_bnep, ipv4_only) {
+                            Ok(ex) => {
+                                if !ex.stream.is_live {
+                                    if let Some(vid) =
+                                        url_vid.clone().or_else(|| ex.video_id.clone())
+                                    {
+                                        let k = ExtractCacheKey {
+                                            video_id: vid,
+                                            quality,
+                                            ipv4_only,
+                                        };
+                                        core.extract_cache.lock().unwrap().put(
+                                            k,
+                                            ex.clone(),
+                                            Instant::now(),
+                                        );
+                                    }
+                                }
+                                ex
+                            }
+                            Err(e) => {
+                                if is_gen_current(&core, my_gen) {
+                                    tracing::warn!("youtube extract failed: {e:#}");
+                                    core.state.lock().unwrap().last_error = Some(format!("{e:#}"));
+                                    core.stop_all();
+                                }
+                                return;
                             }
                         }
-                        ex
                     }
-                    Err(e) => {
-                        if is_gen_current(&core, my_gen) {
-                            tracing::warn!("youtube extract failed: {e:#}");
-                            core.state.lock().unwrap().last_error = Some(format!("{e:#}"));
-                            core.stop_all();
-                        }
-                        return;
-                    }
-                },
+                }
             }
         }
     };
@@ -1931,6 +1968,15 @@ fn run_playback_worker_with_net(
     }
 
     let ffmpeg_args = build_ffmpeg_args_with_net(&extracted.stream, &sock_path, start_ms, is_bnep);
+    tracing::info!(
+        route = ?net.route_dev,
+        is_bnep,
+        width = extracted.stream.width,
+        height = extracted.stream.height,
+        zero_copy = extracted.stream.zero_copy,
+        start_ms,
+        "youtube: playback pipeline starting"
+    );
     let mut cmd = Command::new("ffmpeg");
     cmd.args(&ffmpeg_args)
         .stdin(Stdio::null())
@@ -2001,6 +2047,7 @@ fn run_playback_worker_with_net(
     });
 
     let stream_res = read_flv_stream(&core, &pacer, my_gen, stdout, start_ms, dual_copyts);
+    let mut retry_rejected_stream = false;
     if let Err(ref e) = stream_res {
         pacer.cancel();
         if is_gen_current(&core, my_gen) {
@@ -2015,6 +2062,7 @@ fn run_playback_worker_with_net(
             } else {
                 format!("{e:#} ({extra})")
             };
+            retry_rejected_stream = should_retry_rejected_stream(&msg, force_ytdlp);
             tracing::warn!("youtube stream error: {msg}");
             core.state.lock().unwrap().last_error = Some(msg);
         }
@@ -2028,6 +2076,13 @@ fn run_playback_worker_with_net(
     pacer.cancel();
     if let Some(j) = audio_join {
         let _ = j.join();
+    }
+    if retry_rejected_stream && is_gen_current(&core, my_gen) {
+        core.reap_if_gen(my_gen);
+        core.state.lock().unwrap().last_error = None;
+        tracing::info!("youtube: retrying rejected startup URL once via yt-dlp");
+        run_playback_attempt(core, my_gen, url, start_ms, None, net, true);
+        return;
     }
     if is_gen_current(&core, my_gen) {
         core.stop_all();
@@ -2475,6 +2530,13 @@ impl AvPacer {
                                         audio_consumed_bytes.saturating_add(drop_bytes as u64);
                                 }
                             }
+                            tracing::info!(
+                                waited_ms = since.elapsed().as_millis() as u64,
+                                video_frames = g.video_frames.len(),
+                                video_buffer_ms = g.video_span_ms(),
+                                audio_buffer_ms = g.audio_buffered_ms(),
+                                "youtube: buffered playback ready"
+                            );
                             phase = Phase::Playing {
                                 wall_origin: Instant::now(),
                                 media_origin_ms,
@@ -2558,6 +2620,14 @@ impl AvPacer {
                             {
                                 let start = *underrun_since.get_or_insert(now);
                                 if now.duration_since(start) >= self.underrun_rebuffer {
+                                    tracing::info!(
+                                        video_starved,
+                                        audio_starved,
+                                        video_frames = g.video_frames.len(),
+                                        video_buffer_ms = g.video_span_ms(),
+                                        audio_buffer_ms = g.audio_buffered_ms(),
+                                        "youtube: input starvation; rebuffering"
+                                    );
                                     entered_rebuffer = true;
                                     phase = Phase::Buffering {
                                         target_ms: self.rebuffer_ms,
@@ -5089,6 +5159,21 @@ impl AvcAuNormalizer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recorded_cdn_rejection_retries_once_without_retrying_other_failures() {
+        let recorded = "read FLV header: failed to fill whole buffer ([https] HTTP error 403 Forbidden: Server returned 403 Forbidden (access denied))";
+        assert!(super::should_retry_rejected_stream(recorded, false));
+        assert!(!super::should_retry_rejected_stream(recorded, true));
+        assert!(!super::should_retry_rejected_stream(
+            "read FLV header: connection timed out",
+            false
+        ));
+        assert!(!super::should_retry_rejected_stream(
+            "read FLV tag: HTTP error 403",
+            false
+        ));
+    }
+
     use super::*;
     use std::io::Cursor;
 

@@ -1,4 +1,22 @@
-# MG3 In-Car & Desk Testing Guide (`v0.8.5`)
+# v0.8.14 mSBC call test
+
+Forget/re-pair OPi-CP2AA once to refresh cached wideband HFP features. Select the Bluetooth car route. Test a normal phone call and Discord for at least 30 seconds in each direction. Confirm logs select codec 2 and report valid mSBC RX frames plus nonzero microphone TX. CVSD selection still uses the controller path that was unusable in the v0.8.13 evidence. This software candidate needs hardware acceptance.
+
+# MG3 In-Car & Desk Testing Guide (`v0.8.14` candidate)
+
+## v0.8.13 call audio and stutter evidence
+
+The v0.8.14 candidate retains the v0.8.13 telemetry below and adds software mSBC. A passing image check does not establish in-car audio acceptance.
+
+1. Verify the Web status version is 0.8.14. During a normal phone call, select OPi-CP2AA as the phone audio route. Have the remote caller speak while confirming car-speaker output, then speak toward the car microphone and have the remote caller confirm the return audio. Keep the call for at least 30 seconds. Repeat with Discord and repeat after hanging up/reconnecting.
+2. Play YouTube at 360p and 480p, then pause/resume and seek. Note approximate clock times of visible stutters, freezes, unexpected disconnections and whether sound also stops. The signed-URL startup rejection now has a single yt-dlp fallback; playback success still depends on the upstream service and network.
+3. Logs collect automatically on `/data`: `CP2AA-HEALTH.log` (+ `.previous`), daemon, CarPlay, USB snapshots and USBMON. Health records boot ID/kernel uptime to survive wall-clock correction, network byte/error/drop counters, Wi-Fi station retry/rate/signal, CPU/memory/temperature, USB enumeration and pipeline queue state. No conversation payload is recorded. Current plus previous health files are capped at 4 MiB total.
+4. Download the Web diagnostic log bundle after reproducing, or run `./scripts/cp2aa.ps1 export-logs` while connected to the board. Explicit export copies health logs as `health.log` and `health.previous.log` into `CP2AA-TEST`. Removing the card also preserves `/data` logs for read-only extraction; no manual export is required for that method.
+5. Correlate `youtube: input starvation; rebuffering` with health network counters/CPU; `video: no frame available for car delivery` with source/queue and intentional pauses; `VIDEO transport write slow` with USB/NCM status and USBMON completions. Static AA screens or source changes can naturally have frame gaps. Health sampling cannot capture the final instant of an abrupt power cut; existing synchronized USB fault snapshots remain useful.
+
+Wireless AA video enters the board over Wi-Fi (wired AA uses USB-A). CarPlay video/audio travels to the head unit over USB0 NCM. Bluetooth carries HFP call audio and optional PAN internet; YouTube downloaded through PAN can be bandwidth constrained, but the old logs do not prove this caused the reported stutter.
+
+## Historical v0.8.5 baseline
 
 Hardware verification workflow for **Orange Pi Zero 2 (`Allwinner H616`)** -> **2019 MG3 (`Desay SV AS22`)** + **Android Phone** (Zero Phone App Needed).
 

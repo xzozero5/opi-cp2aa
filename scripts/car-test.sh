@@ -33,6 +33,8 @@ case "${1:-start}" in
         cp /data/logs/CP2AA-USBMON.log "$OUT/usbmon.log" 2>/dev/null || true
         cp /data/carplay-auto.state "$OUT/carplay-auto.state" 2>/dev/null || true
         cp /data/logs/CP2AA-DIAG.txt "$OUT/boot-diagnostics.txt" 2>/dev/null || true
+        cp /data/logs/CP2AA-HEALTH.log "$OUT/health.log" 2>/dev/null || true
+        cp /data/logs/CP2AA-HEALTH.log.previous "$OUT/health.previous.log" 2>/dev/null || true
         curl --max-time 20 -fsS http://127.0.0.1/api/logbundle -o "$OUT/bundle.log" || true
         curl --max-time 5 -fsS http://127.0.0.1/api/status -o "$OUT/status.json" || true
         sync

@@ -2221,6 +2221,13 @@ fn open_main_audio_stream(
     carplog_deferred(format!(
         "audio stream connected ({label}) -> car dataPort={audio_data_port} controlPort={car_rtcp:?}"
     ));
+    // Refresh the car's H.264 decoder with a fresh IDR whenever MainAudio switches between
+    // media and telephony/speechRecognition so Desay SV never freezes on a stale frame.
+    events_state.force_keyframe.store(true, Ordering::Relaxed);
+    events_state
+        .force_keyframe_notify
+        .store(true, Ordering::Relaxed);
+    events_state.notify_waker();
     Some(stream_stop)
 }
 
@@ -2307,6 +2314,7 @@ pub struct Client {
     claim_audio: bool,
     mic_enabled: bool,
     active_mic_spec: Option<CarMicSpec>,
+    touch_uuids: Vec<String>,
     events: Arc<EventState>,
     _discovery: Option<mdns::CarPlayDiscovery>,
     _dhcp: Option<DhcpHandle>,
@@ -2666,6 +2674,7 @@ impl Client {
 
         let claim_audio = cfg.audio;
         let (touch_specs, media_specs) = parse_hid_specs(&info, width, height);
+        let touch_uuids: Vec<String> = touch_specs.iter().map(|t| t.uuid.clone()).collect();
         let events_sock = tcp(with_port(peer, event_port))?;
         let events_state = Arc::new(EventState::default());
         events_state
@@ -2797,7 +2806,7 @@ impl Client {
             Instant::now() - Duration::from_secs(1)
         };
 
-        Ok(Self {
+        let mut client = Self {
             control,
             screen,
             display_id,
@@ -2814,6 +2823,7 @@ impl Client {
             claim_audio,
             mic_enabled: cfg.mic,
             active_mic_spec: None,
+            touch_uuids,
             events: events_state,
             _discovery: discovery,
             _dhcp: dhcp,
@@ -2828,7 +2838,11 @@ impl Client {
             height,
             stats_keepalive,
             last_feedback,
-        })
+        };
+        if !peer.ip().is_loopback() && client.screen.is_some() {
+            client.wake_touch_hid();
+        }
+        Ok(client)
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
@@ -2871,16 +2885,26 @@ impl Client {
     /// Seamlessly swap `MainAudio` (`type=100`) between output-only `media` (`48 kHz` stereo) and
     /// bidirectional `speechRecognition` / `telephony` (`input=true` car microphone RTP -> AA).
     fn try_open_mic_stream(&mut self, spec: CarMicSpec) -> bool {
+        // Keep appStateID=2 (phoneCall) = 0 in modesChanged for telephony calls:
+        // Desay SV AS22 (AirPlay/210.81) locks out CarPlay HID touchscreen while phoneCall=1
+        // and sends MainScreen Take(1) ~10s after phoneCall returns to 0, kicking CarPlay back
+        // to the car's Home menu. SETUP / with audioType="telephony" (input=true) opens the
+        // full-duplex 16 kHz mic+speaker RTP stream cleanly without triggering that lockout.
+        let modes_voice_state = if spec.voice_state == VOICE_PHONE_CALL {
+            VOICE_NONE
+        } else {
+            spec.voice_state
+        };
         self.events
             .voice_state
-            .store(spec.voice_state, Ordering::Relaxed);
+            .store(modes_voice_state, Ordering::Relaxed);
         let _ = self.control.request_with_timeout(
             "POST",
             "/command",
             Some(build_modes_changed(
                 self.events.screen_owned_by_car.load(Ordering::Relaxed),
                 self.claim_audio,
-                spec.voice_state,
+                modes_voice_state,
                 self.events.screen_borrowed.load(Ordering::Relaxed),
                 self.events.audio_borrowed.load(Ordering::Relaxed),
                 self.events.audio_deferred.load(Ordering::Relaxed),
@@ -2904,6 +2928,31 @@ impl Client {
         false
     }
 
+    /// Re-assert standard CarPlay HID touchscreen input mode (`hidSetInputMode`, `inputMode=0`)
+    /// so Desay SV AS22 keeps routing touch events both on initial launch and across
+    /// `MainAudio` `media <-> telephony` stream transitions during calls.
+    fn wake_touch_hid(&mut self) {
+        if self.touch_uuids.is_empty() {
+            return;
+        }
+        let uuids = self.touch_uuids.clone();
+        for uuid in uuids {
+            let cmd = dict([
+                ("type", text("hidSetInputMode")),
+                (
+                    "params",
+                    dict([("uuid", text(&uuid)), ("inputMode", number(0))]),
+                ),
+            ]);
+            let _ = self.control.request_with_timeout(
+                "POST",
+                "/command",
+                Some(cmd),
+                Duration::from_millis(400),
+            );
+        }
+    }
+
     fn switch_audio_mode(&mut self, want: Option<CarMicSpec>) {
         if let Some(old_stop) = self.audio_stream_stop.take() {
             old_stop.store(true, Ordering::Relaxed);
@@ -2917,6 +2966,7 @@ impl Client {
 
         if let Some(spec) = want {
             if self.try_open_mic_stream(spec) {
+                self.wake_touch_hid();
                 return;
             }
             if spec.audio_type == "telephony" {
@@ -2928,6 +2978,7 @@ impl Client {
                 if let Some(speech) = self.speech_mic_spec {
                     if !same_mic_spec(Some(speech), Some(spec)) && self.try_open_mic_stream(speech)
                     {
+                        self.wake_touch_hid();
                         return;
                     }
                 }
@@ -2966,6 +3017,7 @@ impl Client {
             &self.events,
             &self.workers.0,
         );
+        self.wake_touch_hid();
     }
 
     /// Write bytes to the `dataPort` TCP screen stream, clearing the local video channel on
@@ -2974,7 +3026,17 @@ impl Client {
         let Some(ref mut scr) = self.screen else {
             return Ok(false);
         };
-        match scr.write_all(data) {
+        let started = Instant::now();
+        let result = scr.write_all(data);
+        if started.elapsed() >= Duration::from_millis(100) {
+            carplog_deferred(format!(
+                "VIDEO transport write slow context={context} bytes={} elapsed_ms={} ok={}",
+                data.len(),
+                started.elapsed().as_millis(),
+                result.is_ok()
+            ));
+        }
+        match result {
             Ok(()) => Ok(true),
             Err(err)
                 if matches!(
@@ -4014,6 +4076,7 @@ mod tests {
             claim_audio: true,
             mic_enabled: false,
             active_mic_spec: None,
+            touch_uuids: Vec::new(),
             events,
             _discovery: None,
             _dhcp: None,

@@ -79,6 +79,19 @@ pub enum ProbeOutcome {
 
 type DevKey = (u8, u8, u16, u16);
 
+/// Ignore USB hubs, Linux root hubs, and USB Bluetooth dongles (e.g. TP-Link UB500 `2357:0604`,
+/// ASUS USB-BT500 `0b05:190e`, Realtek `0bda:8771`, CSR `0a12:0001`, or Wireless Controller
+/// class `0xE0`) so AOA2 probing never sends vendor requests to a Bluetooth adapter.
+pub(crate) fn is_ignored_usb_device(class_code: u8, vid: u16, pid: u16) -> bool {
+    class_code == 0x09
+        || class_code == 0xE0
+        || vid == 0x1d6b
+        || matches!(
+            (vid, pid),
+            (0x2357, 0x0604) | (0x0b05, 0x190e) | (0x0bda, 0x8771) | (0x0a12, 0x0001)
+        )
+}
+
 #[derive(Default)]
 pub struct UsbProber {
     rejected: HashSet<DevKey>,
@@ -98,7 +111,7 @@ impl UsbProber {
             let Ok(dd) = dev.device_descriptor() else {
                 continue;
             };
-            if dd.class_code() == 0x09 || dd.vendor_id() == 0x1d6b {
+            if is_ignored_usb_device(dd.class_code(), dd.vendor_id(), dd.product_id()) {
                 continue;
             }
             let key = (
@@ -126,7 +139,7 @@ impl UsbProber {
             let Ok(dd) = dev.device_descriptor() else {
                 continue;
             };
-            if dd.class_code() == 0x09 || dd.vendor_id() == 0x1d6b {
+            if is_ignored_usb_device(dd.class_code(), dd.vendor_id(), dd.product_id()) {
                 continue;
             }
             let key = (
@@ -315,5 +328,27 @@ impl Accessory {
             off += n;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_ignored_usb_device;
+
+    #[test]
+    fn usb_prober_ignores_bluetooth_dongles_and_hubs_but_not_android_phones() {
+        // TP-Link UB500 (RTL8761BU)
+        assert!(is_ignored_usb_device(0xE0, 0x2357, 0x0604));
+        assert!(is_ignored_usb_device(0x00, 0x2357, 0x0604));
+        // ASUS USB-BT500, Realtek generic, CSR8510, any Wireless Controller class 0xE0
+        assert!(is_ignored_usb_device(0x00, 0x0b05, 0x190e));
+        assert!(is_ignored_usb_device(0x00, 0x0bda, 0x8771));
+        assert!(is_ignored_usb_device(0xE0, 0x8087, 0x0029));
+        // Hubs & root hubs
+        assert!(is_ignored_usb_device(0x09, 0x0424, 0x4501));
+        assert!(is_ignored_usb_device(0x00, 0x1d6b, 0x0002));
+        // Android phones (OPPO Find N6, Google AOA2) must NOT be ignored
+        assert!(!is_ignored_usb_device(0x00, 0x22d9, 0x2764));
+        assert!(!is_ignored_usb_device(0x00, 0x18d1, 0x2d00));
     }
 }

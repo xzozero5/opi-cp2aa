@@ -43,6 +43,7 @@ struct Inner {
     mic_pos_q16: u64,
     mic_prev: i16,
     mic_has_prev: bool,
+    call_mic_primed: bool,
     media_chunks_in: u64,
     voice_chunks_in: u64,
     rtp_packets_out: u64,
@@ -66,6 +67,7 @@ impl Default for Inner {
             mic_pos_q16: 0,
             mic_prev: 0,
             mic_has_prev: false,
+            call_mic_primed: false,
             media_chunks_in: 0,
             voice_chunks_in: 0,
             rtp_packets_out: 0,
@@ -93,9 +95,11 @@ impl AudioRing {
         let prev = self.mic_requested.swap(open, Ordering::Relaxed);
         if prev != open {
             let mut g = self.inner.lock().unwrap();
-            g.mic_16k.clear();
-            g.mic_pos_q16 = 0;
-            g.mic_has_prev = false;
+            if !self.is_call_active() {
+                g.mic_16k.clear();
+                g.mic_pos_q16 = 0;
+                g.mic_has_prev = false;
+            }
         }
     }
 
@@ -105,13 +109,14 @@ impl AudioRing {
 
     /// Set whether a Bluetooth HFP SCO VoIP/phone call (e.g. Discord, LINE, GSM) is active.
     pub fn set_call_active(&self, active: bool) {
+        let mut g = self.inner.lock().unwrap();
         let prev = self.call_active.swap(active, Ordering::Relaxed);
         if prev != active {
-            let mut g = self.inner.lock().unwrap();
             g.mic_16k.clear();
             g.mic_pos_q16 = 0;
             g.mic_has_prev = false;
             g.last_sco_rx_sample = 0;
+            g.call_mic_primed = false;
         }
     }
 
@@ -265,6 +270,11 @@ impl AudioRing {
     /// Android Auto `CH_MIC` (`MEDIA_DATA`). Returns `None` when empty.
     pub fn pull_mic_16k_mono_s16le(&self, max_samples: usize) -> Option<Vec<u8>> {
         let mut g = self.inner.lock().unwrap();
+        // SCO and AA used to race to drain the same car-mic queue. During calls the
+        // Bluetooth uplink owns it; AA voice recognition must not steal those samples.
+        if self.is_call_active() {
+            return None;
+        }
         let n = g.mic_16k.len().min(max_samples.max(1));
         if n == 0 {
             return None;
@@ -305,6 +315,37 @@ impl AudioRing {
         out
     }
 
+    /// Fixed-rate 16 kHz microphone capture owned by the negotiated mSBC SCO link.
+    /// Uses a 30 ms (480-sample) jitter pre-roll so 20 ms CarPlay mic RTP bursts never
+    /// inject mid-frame zero-padding into 7.5 ms (120-sample) mSBC frames, and trims
+    /// excess backlog above 100 ms to keep duplex call latency low (~35 ms).
+    pub fn pull_call_mic_16k(&self) -> [i16; 120] {
+        const PREROLL_SAMPLES: usize = 480; // 30 ms @ 16 kHz (1.5 CarPlay 20 ms packets)
+        const MAX_BACKLOG_SAMPLES: usize = 1_600; // 100 ms @ 16 kHz
+        const TARGET_TRIM_SAMPLES: usize = 640; // 40 ms @ 16 kHz
+        let mut g = self.inner.lock().unwrap();
+        if g.mic_16k.len() > MAX_BACKLOG_SAMPLES {
+            let drop_n = g.mic_16k.len() - TARGET_TRIM_SAMPLES;
+            g.mic_16k.drain(..drop_n);
+        }
+        if !g.call_mic_primed {
+            if g.mic_16k.len() < PREROLL_SAMPLES {
+                return [0i16; 120];
+            }
+            g.call_mic_primed = true;
+        }
+        if g.mic_16k.len() < 120 {
+            g.call_mic_primed = false;
+            return [0i16; 120];
+        }
+        let mut pcm = [0i16; 120];
+        for sample in &mut pcm {
+            *sample = g.mic_16k.pop_front().unwrap_or(0);
+        }
+        g.mic_chunks_out += 1;
+        pcm
+    }
+
     /// Clear voice/microphone resampler queues at the start or end of a call without disturbing
     /// buffered stereo media PCM or `call_active` state.
     pub fn clear_call_buffers(&self) {
@@ -316,6 +357,7 @@ impl AudioRing {
         g.has_curr = false;
         g.resample_pos_q16 = 0;
         g.mic_has_prev = false;
+        g.call_mic_primed = false;
     }
 
     pub fn clear(&self) {
@@ -607,6 +649,46 @@ mod tests {
         assert_eq!(i16::from_le_bytes([sco_tx[2], sco_tx[3]]), -600);
         assert_eq!(i16::from_le_bytes([sco_tx[4], sco_tx[5]]), 0);
         assert_eq!(i16::from_le_bytes([sco_tx[6], sco_tx[7]]), 0);
+    }
+
+    #[test]
+    fn sco_call_owns_mic_even_when_aa_opens_and_closes_capture() {
+        let ring = AudioRing::new();
+        ring.set_call_active(true);
+        ring.push_mic_s16be(&[0x12, 0x34, 0x12, 0x34, 0xed, 0xcc, 0xed, 0xcc], 16_000, 1);
+        ring.set_mic_requested(true);
+        assert!(ring.pull_mic_16k_mono_s16le(320).is_none());
+        ring.set_mic_requested(false);
+        assert_eq!(ring.pull_mic_8k_mono_s16le(2), [0x34, 0x12, 0xcc, 0xed]);
+        ring.set_call_active(false);
+        ring.set_mic_requested(true);
+        ring.push_mic_s16be(&[0x12, 0x34], 16_000, 1);
+        assert_eq!(ring.pull_mic_16k_mono_s16le(1).unwrap(), [0x34, 0x12]);
+    }
+
+    #[test]
+    fn msbc_microphone_keeps_16k_samples_and_pads_only_underflow() {
+        let ring = AudioRing::new();
+        ring.set_call_active(true);
+        // Below 30 ms (480-sample) jitter pre-roll -> outputs silence without draining prematurely
+        ring.push_mic_s16be(&[0x12, 0x34, 0xed, 0xcc], 16_000, 1);
+        assert!(ring.pull_mic_16k_mono_s16le(120).is_none());
+        assert!(ring.pull_call_mic_16k().iter().all(|s| *s == 0));
+
+        // Push enough samples to satisfy the 480-sample pre-roll
+        let mut fill = Vec::with_capacity(478 * 2);
+        for i in 0..478i16 {
+            fill.extend_from_slice(&(i + 1).to_be_bytes());
+        }
+        ring.push_mic_s16be(&fill, 16_000, 1);
+        let pcm = ring.pull_call_mic_16k();
+        assert_eq!(&pcm[..4], &[0x1234, -0x1234, 1, 2]);
+        // Drain remaining 3 full 120-sample frames, then underflow cleanly returns silence
+        for _ in 0..3 {
+            let f = ring.pull_call_mic_16k();
+            assert!(f.iter().any(|&s| s != 0));
+        }
+        assert!(ring.pull_call_mic_16k().iter().all(|s| *s == 0));
     }
 
     #[test]

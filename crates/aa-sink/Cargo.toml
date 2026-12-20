@@ -25,3 +25,6 @@ zbus.workspace = true
 
 [dev-dependencies]
 rcgen = "0.13"
+
+[build-dependencies]
+cc = "1"

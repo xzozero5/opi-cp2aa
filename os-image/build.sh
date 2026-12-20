@@ -20,6 +20,10 @@ cp "$WORK/os-image/config/dts/"*.dts "$ARMBIAN/userpatches/overlay/"
 install -m 0755 "$WORK/scripts/car-test.sh" \
     "$ARMBIAN/userpatches/overlay/rootfs/usr/local/sbin/cp2aa-car-test"
 mkdir -p "$ARMBIAN/userpatches/overlay/rootfs/usr/share/cp2aa"
+mkdir -p "$ARMBIAN/userpatches/overlay/rootfs/usr/share/licenses/cp2aa/google-libsbc"
+install -m 0644 "$WORK/crates/aa-sink/vendor/google-libsbc/LICENSE" \
+    "$WORK/crates/aa-sink/vendor/google-libsbc/UPSTREAM.md" \
+    "$ARMBIAN/userpatches/overlay/rootfs/usr/share/licenses/cp2aa/google-libsbc/"
 if [ -f "$WORK/dist/aa-cert/headunit.crt" ] && [ -f "$WORK/dist/aa-cert/headunit.key" ]; then
     mkdir -p "$ARMBIAN/userpatches/overlay/rootfs/etc/cp2aa/aa"
     install -m 0644 "$WORK/dist/aa-cert/headunit.crt" \

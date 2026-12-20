@@ -37,7 +37,24 @@ grep -qx 'rootfstype=ext4' "$verify_dir/boot/armbianEnv.txt"
 cmp "$workspace/dist/cp2aa-daemon" "$root/usr/local/bin/cp2aa-daemon"
 cmp "$workspace/dist/cp2aa-ctl" "$root/usr/local/bin/cp2aa-ctl"
 cmp "$workspace/scripts/car-test.sh" "$root/usr/local/sbin/cp2aa-car-test"
+cmp "$workspace/os-image/overlay/usr/local/sbin/cp2aa-selftest" "$root/usr/local/sbin/cp2aa-selftest"
+cmp "$workspace/os-image/overlay/usr/local/sbin/cp2aa-bt-init" "$root/usr/local/sbin/cp2aa-bt-init"
+cmp "$workspace/os-image/overlay/etc/modprobe.d/cp2aa-btusb.conf" "$root/etc/modprobe.d/cp2aa-btusb.conf"
+cmp "$workspace/os-image/overlay/etc/udev/rules.d/85-cp2aa-btusb.rules" "$root/etc/udev/rules.d/85-cp2aa-btusb.rules"
+cmp "$workspace/os-image/overlay/lib/firmware/rtl_bt/rtl8761bu_fw.bin" "$root/lib/firmware/rtl_bt/rtl8761bu_fw.bin"
+cmp "$workspace/os-image/overlay/lib/firmware/rtl_bt/rtl8761bu_config.bin" "$root/lib/firmware/rtl_bt/rtl8761bu_config.bin"
+cmp "$workspace/os-image/overlay/lib/firmware/rtl_bt/rtl8761b_fw.bin" "$root/lib/firmware/rtl_bt/rtl8761b_fw.bin"
+cmp "$workspace/os-image/overlay/lib/firmware/rtl_bt/rtl8761b_config.bin" "$root/lib/firmware/rtl_bt/rtl8761b_config.bin"
+cmp "$workspace/crates/aa-sink/vendor/google-libsbc/LICENSE" "$root/usr/share/licenses/cp2aa/google-libsbc/LICENSE"
 grep -Fq "OPi-CP2AA v$expected_version Production Appliance ROM" "$verify_dir/boot/CP2AA-RELEASE.txt"
+cmp "$verify_dir/boot/CP2AA-RELEASE.txt" "$root/usr/share/cp2aa/RELEASE.txt"
+# Verify the hashes recorded INSIDE the image as well as comparing external binaries.
+# Previous releases carried a new version label with stale hashes from the base image.
+for binary in cp2aa-daemon cp2aa-ctl; do
+    recorded=$(awk -v bin="$binary" '$2 ~ ("/" bin "$") { print $1 }' "$root/usr/share/cp2aa/RELEASE.txt")
+    actual=$(sha256sum "$root/usr/local/bin/$binary" | cut -d ' ' -f1)
+    test "$recorded" = "$actual"
+done
 grep -qx 'CP2AA_ARGS=--test-pattern' "$root/usr/share/cp2aa/daemon.env.default"
 grep -q 'daemon.env.default' "$root/usr/local/sbin/cp2aa-data-init"
 verify_v06_common() {
@@ -188,12 +205,11 @@ case "$expected_version" in
         test "$(stat -c %a "$root/etc/systemd/system/aw859a-bluetooth.service.d/10-cp2aa-addr.conf")" = 644
         grep -q 'cp2aa-bt-addr-fix' "$root/etc/systemd/system/aw859a-bluetooth.service.d/10-cp2aa-addr.conf"
         grep -q 'modprobe bnep' "$root/usr/local/sbin/cp2aa-bt-init"
-        grep -q 'sleep 1.5' "$root/usr/local/sbin/cp2aa-bt-init"
+        grep -q 'modprobe btusb' "$root/usr/local/sbin/cp2aa-bt-init"
         grep -q 'br-pan' "$root/usr/local/sbin/cp2aa-bt-init"
         grep -q 'logger -t cp2aa-bt-init' "$root/usr/local/sbin/cp2aa-bt-init"
-        grep -q 'btmgmt --index 0 class 4 32' "$root/usr/local/sbin/cp2aa-bt-init"
-        grep -q 'hciconfig hci0 class 0x260420' "$root/usr/local/sbin/cp2aa-bt-init"
-        ! grep -q 'btmgmt --index 0 power off' "$root/usr/local/sbin/cp2aa-bt-init"
+        grep -q 'class 4 32' "$root/usr/local/sbin/cp2aa-bt-init"
+        grep -q 'class 0x260420' "$root/usr/local/sbin/cp2aa-bt-init"
         ! grep -q 'btmgmt --index 0 power on' "$root/usr/local/sbin/cp2aa-bt-init"
         ! grep -q 'btmgmt --index 0 bredr on' "$root/usr/local/sbin/cp2aa-bt-init"
         grep -q '/sys/class/addr_mgt/addr_bt' "$root/usr/local/sbin/cp2aa-selftest"

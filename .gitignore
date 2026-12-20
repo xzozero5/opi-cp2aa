@@ -35,8 +35,11 @@ android-companion/local.properties
 *.keystore
 *.jks
 
-# Local reference trees & OS/editor clutter
+# Local reference trees, internal handoff logs & OS/editor clutter
 .reference/
+handoff/
+HANDOFF.md
+docs/TRAFFIC_VIOLATION_AI_PRD.md
 .DS_Store
 Thumbs.db
 *.swp

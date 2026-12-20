@@ -390,6 +390,8 @@ fn run(
     let mut touch = ClearTouchGuard { aa, down: false };
     let mut yt_wake_suppress_up = false;
     let mut was_live_streaming = false;
+    let mut last_video_delivery = std::time::Instant::now();
+    let mut last_gap_log = std::time::Instant::now() - Duration::from_secs(2);
     while !session_stop.load(Ordering::Relaxed) && !daemon_stop.load(Ordering::Relaxed) {
         car.maintain()?;
         if aa.is_some_and(AaBridgeHandle::take_exited_to_native) {
@@ -474,8 +476,30 @@ fn run(
                     };
                     car.send_frame(&next_frame.data, next_frame.pts_90khz, next_frame.is_idr)?;
                 }
+                last_video_delivery = std::time::Instant::now();
+            } else {
+                let expects_frames = match ring.active_source() {
+                    bridge_core::ring::VideoSource::Youtube => {
+                        youtube.is_some_and(|y| y.status().playing)
+                    }
+                    bridge_core::ring::VideoSource::AndroidAuto => aa_streaming,
+                    _ => false,
+                };
+                if expects_frames
+                    && last_video_delivery.elapsed() >= Duration::from_millis(250)
+                    && last_gap_log.elapsed() >= Duration::from_secs(2)
+                {
+                    tracing::info!(
+                        source = ?ring.active_source(),
+                        gap_ms = last_video_delivery.elapsed().as_millis() as u64,
+                        ring_depth = ring.stats().depth,
+                        "video: no frame available for car delivery"
+                    );
+                    last_gap_log = std::time::Instant::now();
+                }
             }
         } else {
+            last_video_delivery = std::time::Instant::now();
             touch.clear_if_down();
             yt_wake_suppress_up = false;
             std::thread::sleep(Duration::from_millis(10));
